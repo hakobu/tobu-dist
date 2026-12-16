@@ -91,6 +91,15 @@ void ReadOnlyMappedFile::Reset() noexcept {
 #endif
 }
 
+void ReadOnlyMappedFile::DropPageCache() const noexcept {
+#if !defined(_WIN32)
+  if (data_ != nullptr && size_ > 0)
+    (void)::madvise(const_cast<std::uint8_t*>(data_), size_, MADV_DONTNEED);
+  if (fd_ >= 0)
+    (void)::posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+}
+
 void ReadOnlyMappedFile::Close() noexcept {
 #if defined(_WIN32)
   if (data_ != nullptr)

@@ -104,6 +104,14 @@ GgufReader& GgufReader::operator=(GgufReader&& other) noexcept {
   return *this;
 }
 
+void GgufReader::DropPageCache() const noexcept {
+  mapping_.DropPageCache();
+  for (const auto& shard : shards_) {
+    if (shard)
+      shard->DropPageCache();
+  }
+}
+
 std::unique_ptr<GgufReader> GgufReader::OpenFile(
     const std::filesystem::path& path, std::string* error_msg,
     GgufOpenOptions options) {

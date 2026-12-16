@@ -64,14 +64,14 @@ struct Prompt {
 /// `kLow` limits both sides of the resized image to 512 pixels, which is at
 /// most 16 x 16 merged tokens, unless the model's minimum size is larger. It
 /// never exceeds the `kAuto` size. `kAuto` uses the model's full range.
-/// tobu: `max_pixels` limits the pixels after scaling (default as in gufo 16.7 MP; production profile: 1 MP = 1,024 tokens).
+/// tobu: `max_pixels` begrenzt die Pixel nach dem Skalieren (Vorgabe wie Gufo 16,7 MP; Produktionsrechner: 1 MP = 1.024 Tokens).
 [[nodiscard]] core::Image ResizeImage(
     const core::Image& image, tokenization_iq::ChatMessage::ImageDetail detail,
     std::uint32_t max_pixels = 16777216);
 
-/// tobu: prompt from already scaled images and the token offsets of their first image token. The server renders the
-/// template and tokenizes itself (image pads already expanded to gh*gw); identities as in gufo's Prepare (same
-/// hash sequence: version, encoder identity, per image offset/height/width/pixels).
+/// tobu: Prompt aus bereits skalierten Bildern und den Token-Offsets ihres ersten Bild-Tokens. Der Server rendert die
+/// Vorlage und tokenisiert selbst (Bild-Pads schon auf gh*gw erweitert); Identitäten wie Gufos Prepare (gleiche
+/// Hash-Folge: Version, Encoder-Identität, je Bild Offset/Höhe/Breite/Pixel).
 struct PlacedImage {
   std::shared_ptr<const core::Image> pixels;
   std::uint32_t offset{0};

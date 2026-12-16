@@ -33,9 +33,38 @@ constexpr std::size_t GdnRollbackRowFloats(std::uint32_t row,
   return row == 0 ? std::size_t{v_heads} * dim * dim
                   : std::size_t{k_heads} * dim + v_heads * (dim + 2);
 }
+/// Upstream gufo #1453 (286ddd48, MIT): batched GDN rollback inputs across all
+/// linear-attention layers in a single GPU launch.
+struct GdnRestoreLayers {
+  static constexpr int kMax = 48;
+  float* state[kMax]{};
+  RollbackRows rows[kMax]{};
+  float* conv[kMax]{};
+  const float* conv_src[kMax]{};
+  int count{0};
+};
+
+bool IsWave32Device();
+
+bool RestoreGdnLayers(const GdnRestoreLayers& layers, std::uint32_t keep,
+                      std::uint32_t k_heads, std::uint32_t v_heads,
+                      std::uint32_t conv_elems, hipStream_t stream);
+
 void RestoreGdnState(float* state, RollbackRows snapshots, std::uint32_t keep,
                      std::uint32_t k_heads, std::uint32_t v_heads,
                      hipStream_t stream);
+
+/// Upstream gufo #1433 (f0733481, MIT): read-only decode weight prefetch into
+/// MALL (Infinity Cache) while short latency-bound kernels run.
+struct PrefetchRanges {
+  static constexpr int kMax = 4;
+  const void* data[kMax]{};
+  std::size_t bytes[kMax]{};
+  int count{0};
+};
+
+void PrefetchRangesKernelLaunch(const PrefetchRanges& ranges,
+                                std::uint32_t blocks, hipStream_t stream);
 
 /// GGUF type ids the runtime accepts for the small-matrix and lookup paths.
 enum class WeightType : std::uint32_t {
@@ -60,6 +89,12 @@ enum class WeightType : std::uint32_t {
 void EmbedTokens(const void* table, WeightType type, const std::int32_t* tokens,
                  float* res, std::uint32_t n_tokens, std::uint32_t hidden,
                  std::uint32_t streams, hipStream_t stream);
+
+/// Gathers `n_rows` quantized PLE n-gram rows from GPU-resident `table`
+/// (IQ4_NL / Q8_0 / BF16) into contiguous F32 `out[n_rows][row_dim]`.
+void PleGather(const void* table, WeightType type, const std::uint32_t* rows,
+               float* out, std::uint32_t n_rows, std::uint32_t row_dim,
+               hipStream_t stream);
 
 /// out[t][d] = rmsnorm(x[t][d]) * gamma[d]; `groups` independent norms of
 /// `dim/groups` elements each share the gamma row. gamma may be null.
@@ -141,6 +176,15 @@ struct HcFusedMix {
   std::uint32_t rank;
   float eps;
   float scale;  ///< the SiLU input scale, 1 / streams
+  /// Upstream gufo #1459 (MIT): optional fused MoeEpilogue inputs producing
+  /// `moe_block_out` (== `block_out`) before HcCombine inside the same launch.
+  const float* moe_out{nullptr};
+  const float* moe_weights{nullptr};
+  const float* moe_shared{nullptr};
+  const float* moe_gate{nullptr};
+  std::uint32_t moe_gate_stride{0};
+  std::uint32_t moe_k{0};
+  float* moe_block_out{nullptr};
 };
 /// Device bytes of HcMixQ8Fused's counters and intermediates. Allocate them
 /// zeroed once; every launch leaves its counters zero again, so captured
@@ -247,10 +291,11 @@ void W8A8GemmWave64(const void* w, const void* x_tiled, float* out,
                     std::size_t batch, std::size_t m, std::size_t k,
                     hipStream_t stream);
 
-/// Q8_0 HC down projection [320,10240], SiLU(x / 4), then F16 output.
+/// Q8_0 HC down projection [rank,hc_dim], SiLU(x / 4), then F16 output.
 /// Matches the separate operators' rounding. Supports at least 96 tokens.
 bool HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
-                   std::uint32_t n_tokens, hipStream_t stream);
+                   std::uint32_t n_tokens, hipStream_t stream,
+                   std::uint32_t rank = 320, std::uint32_t hc_dim = 10240);
 
 /// Stacked Q8_0 QKV projection [13312,2560], head normalization and RoPE.
 /// Writes Q/gates in F32 and K/V caches in F16, preserving separate rounding.
@@ -265,7 +310,9 @@ bool AttentionF16Gemm(const void* weights, const __half* input,
                       float theta, float eps, hipStream_t stream,
                       const qwen_iq::vision::DeviceRope* rope = nullptr,
                       const YarnRope& yarn = {},
-                      WeightType type = WeightType::kQ8_0);
+                      WeightType type = WeightType::kQ8_0,
+                      std::uint32_t num_heads = 24,
+                      std::uint32_t hidden = 2560);
 
 /// Exact Q8_0 HC up projection and F16-input mixer for the Flash Next
 /// 2560-hidden, rank-320 geometry. Returns false below 96 tokens or for other
@@ -449,6 +496,48 @@ struct GdnCheckpoint {
 /// cannot be queued. `convolved`
 /// consumes convolution rows already in conv_scratch; it requires null
 /// speculative snapshots.
+/// Upstream gufo #1459 (MIT): chained GDN recurrent state ring.
+inline constexpr std::uint32_t kGdnChainSlots = 24;
+inline constexpr std::uint32_t kGdnChainRows = 16;
+static_assert(kGdnChainSlots >= kGdnChainRows + 8);
+struct GdnChainWords {
+  std::uint32_t conv{0};   ///< pending conv rollback keep (1..7), or 0
+  std::uint32_t start{0};  ///< first ring slot of the chain
+  std::uint32_t rows{0};   ///< update rows in the chain
+  std::uint32_t flush{0};  ///< non-zero: write replayed base state back to S
+};
+
+struct GdnChainLayers {
+  static constexpr int kMax = 64;
+  float* state[kMax]{};
+  const float* ring[kMax]{};
+  int count{0};
+};
+
+void ApplyGdnChains(const GdnChainLayers& layers, std::uint32_t start,
+                    std::uint32_t rows, std::uint32_t k_heads,
+                    std::uint32_t v_heads, hipStream_t stream);
+
+/// Optional fused alpha/beta projection inside GdnDecodeFusedKernel.
+struct GdnAlphaBeta {
+  const void* w{nullptr};
+  WeightType type{WeightType::kF32};
+  const float* x{nullptr};
+  float* out{nullptr};
+  std::uint32_t k{0};
+};
+
+/// Deferred rollback or chained recurrent state consumed by GdnDecodeFusedKernel.
+struct GdnPending {
+  const std::uint32_t* keep{nullptr};       ///< device word: pending rollback keep, or 0
+  const RollbackRows* state_rows{nullptr};  ///< device pointer to layer's state_snapshots
+  const RollbackRows* conv_rows{nullptr};   ///< device pointer to layer's conv_snapshots
+  const GdnChainWords* chain{nullptr};      ///< device word: chained state ring
+  float* ring{nullptr};                     ///< [kGdnChainSlots][update row]
+};
+
+std::size_t GdnFusedStateBytes();
+
 bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
                    std::uint32_t z_stride, const float* alpha_beta,
                    const float* conv_w, const float* a, const float* dt,
@@ -461,7 +550,8 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
                    bool convolved, float eps, hipStream_t stream,
                    __half* out_half = nullptr, GdnCheckpoint checkpoint = {},
                    std::uint32_t out_half_stride = 0, void* out_q8_1 = nullptr,
-                   hipEvent_t z_ready = nullptr);
+                   hipEvent_t z_ready = nullptr, void* fused_state = nullptr,
+                   GdnAlphaBeta projection = {}, GdnPending pending = {});
 
 /// Private rows for one request in a decode batch. Scratch regions and all
 /// recurrent/history/rollback buffers must be disjoint between requests.
@@ -638,12 +728,19 @@ void ExpertCounts(const std::int32_t* ids, std::uint32_t* counts,
 
 /// Softmax over `n_experts` logits per token (rows `stride` apart), top-k
 /// selection, renormalized weights. ids [t][k] int32, weights [t][k] f32.
-/// tobu (expert usage): `usage` (optional) counts +1 per selected expert (rows from `usage_from`); changes nothing
-/// in ids/weights.
+/// tobu (kaizen 2): `usage` (optional) zählt je gewähltem Experten +1 (Zeilen ab `usage_from`); ändert nichts
+/// an ids/weights.
 void RouterTopK(const float* logits, std::uint32_t stride, std::int32_t* ids,
                 float* weights, std::uint32_t n_tokens, std::uint32_t n_experts,
                 std::uint32_t k, hipStream_t stream,
                 std::uint32_t* usage = nullptr, std::uint32_t usage_from = 0);
+
+/// Upstream gufo #1459 (MIT): fused router GEMV + softmax + top-k in one launch.
+std::size_t RouterFusedStateBytes();
+bool RouterFused(const void* w, WeightType type, const float* x, float* logits,
+                 std::int32_t* ids, float* weights, std::uint32_t n_tokens,
+                 std::uint32_t m, std::uint32_t k, std::uint32_t n_experts,
+                 std::uint32_t top_k, void* state, hipStream_t stream);
 
 /// out[t][i] = sum_s weights[t][s] * expert_out[t*k + s][i]
 ///           + sigmoid(gate[t * gate_stride]) * shared[t][i].
@@ -695,7 +792,7 @@ void ArgmaxConfidence(const float* logits, std::int32_t* row,
 // FP64, matching SamplerState; output values remain the original logits.
 struct GreedyPenaltyRows {
   const sampling::TokenPenalty* penalties;
-  std::uint32_t offsets[8]{};
+  std::uint32_t offsets[9]{};
 };
 struct PenaltyArgmaxCandidate {
   double value;
@@ -741,6 +838,13 @@ void GatherDraftLogits(float* logits, const std::int32_t* table,
 void RemapDraftIds(std::uint32_t* ids, std::uint32_t n, std::uint32_t prefix,
                    const std::int32_t* table, std::uint32_t table_rows,
                    hipStream_t stream);
+
+/// Copies `n_rows` rows of `row_bytes` bytes each from `src` (indexed by
+/// `ids[r]`) contiguously into `dst` (row `r`). Used at load time to pack
+/// Tier-2 Latin/German draft output weights without host round-trips.
+void GatherByteRows(const void* src, void* dst, const std::int32_t* ids,
+                    std::uint32_t n_rows, std::size_t row_bytes,
+                    hipStream_t stream);
 
 /// Number of IDs in each of the two selection buffers.
 std::uint32_t MtpCandidateWorkspaceSize(std::uint32_t vocab);

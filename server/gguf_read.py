@@ -187,9 +187,11 @@ def load_list(h: Header, key: str) -> list | None:
 # or tokenizer.json of the base model. Unknown name = clear error (otherwise silently different tokens).
 PRE = {
     "qwen35": {"regex": r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*"
-                        r"|\s*[\r\n]+|\s+(?!\S)|\s+", "nfc": True},
-    "qwen2": {"regex": r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+"
-                       r"|\s+(?!\S)|\s+", "nfc": True},
+                        r"|\s*[\r\n]+|\s+(?!\S)|\s+", "nfc": True, "ignore_merges": False},
+    "qwen4": {"regex": r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*"
+                       r"|\s*[\r\n]+|\s+(?!\S)|\s+", "nfc": True, "ignore_merges": True},
+    "qwen2": {"regex": r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+"
+                       r"|\s+(?!\S)|\s+", "nfc": True, "ignore_merges": False},
 }
 TOKEN_NORMAL, TOKEN_CONTROL, TOKEN_USER = 1, 3, 4
 
@@ -224,7 +226,8 @@ def tokenizer_json(h: Header) -> dict:
                 {"type": "Split", "pattern": {"Regex": p["regex"]}, "behavior": "Isolated", "invert": False}, bl]},
             "post_processor": bl, "decoder": bl,
             "model": {"type": "BPE", "dropout": None, "unk_token": None, "continuing_subword_prefix": "",
-                      "end_of_word_suffix": "", "fuse_unk": False, "byte_fallback": False, "ignore_merges": False,
+                      "end_of_word_suffix": "", "fuse_unk": False, "byte_fallback": False,
+                      "ignore_merges": bool(p.get("ignore_merges", False)),
                       "vocab": vocab, "merges": [m.split(" ", 1) for m in merges]}}
 
 

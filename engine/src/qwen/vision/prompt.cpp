@@ -280,8 +280,8 @@ core::Image ResizeImage(const core::Image& image,
   return resized;
 }
 
-// tobu: Prepare (renders the template, decodes images) is dropped; with tobu the server renders, the engine receives
-// RGB8 via the IMAGE command and the offsets via VPROMPT.
+// tobu: Prepare (rendert die Vorlage, dekodiert Bilder) entfällt – bei tobu rendert der Server, die Engine bekommt
+// RGB8 über den Befehl IMAGE und die Offsets über VPROMPT (docs/PLAN-vision-flashnext.md §2).
 Prompt BuildPrompt(std::span<const PlacedImage> images,
                    std::string_view encoder_identity,
                    std::uint32_t max_context) {

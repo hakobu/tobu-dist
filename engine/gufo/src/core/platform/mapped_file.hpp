@@ -55,6 +55,10 @@ public:
   /// Valid for the lifetime of this object.
   PlatformFile PlatformHandle() const noexcept;
 
+  /// Advises the OS to drop resident page-cache pages backing this mapping
+  /// (MADV_DONTNEED + POSIX_FADV_DONTNEED). Safe to call after uploading to GPU.
+  void DropPageCache() const noexcept;
+
   void Close() noexcept;
 
 private:

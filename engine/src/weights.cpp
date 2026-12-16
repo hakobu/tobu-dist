@@ -131,23 +131,47 @@ struct Binder {
     return t;
   }
 
+  static TensorRef SliceRows(const TensorRef& src, std::uint64_t row_offset,
+                             std::uint64_t row_count) noexcept {
+    if (src.empty()) {
+      return {};
+    }
+    TensorRef t = src;
+    const std::size_t byte_offset = row_offset * src.RowBytes();
+    t.data = static_cast<const std::uint8_t*>(src.data) + byte_offset;
+    t.file_offset = src.file_offset + byte_offset;
+    t.rows = row_count;
+    return t;
+  }
+
   HcMixer Mixer(const std::string& prefix, const Config& c, bool with_inject) {
     HcMixer m;
     const std::uint64_t hc_dim = c.HcDim();
     m.norm = Get(prefix + "_norm.weight", hc_dim, 1, 1, {GgmlType::kF32});
-    m.down =
-        Get(prefix + "_down.weight", hc_dim, c.hc_low_rank, 1,
-            {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32,
-             GgmlType::kQ4_K, GgmlType::kQ6_K});
+    const auto down_types = {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16,
+                             GgmlType::kF32,  GgmlType::kQ4_K, GgmlType::kQ6_K};
+    TensorRef merged;
+    if (with_inject) {
+      merged = Get(prefix + "_down_inject.weight", hc_dim,
+                   c.hc_low_rank + c.hc_count, 1, down_types,
+                   /*required=*/false);
+    }
+    if (!merged.empty()) {
+      m.down = SliceRows(merged, 0, c.hc_low_rank);
+      m.inject = SliceRows(merged, c.hc_low_rank, c.hc_count);
+    } else {
+      m.down = Get(prefix + "_down.weight", hc_dim, c.hc_low_rank, 1,
+                   down_types);
+      if (with_inject) {
+        m.inject = Get(prefix + "_inject.weight", hc_dim, c.hc_count, 1,
+                       {GgmlType::kF32, GgmlType::kQ8_0, GgmlType::kBF16,
+                        GgmlType::kF16, GgmlType::kQ4_K});
+      }
+    }
     m.up =
         Get(prefix + "_up.weight", c.hc_low_rank, hc_dim, 1,
             {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32,
-             GgmlType::kQ5_0});
-    if (with_inject) {
-      m.inject = Get(prefix + "_inject.weight", hc_dim, c.hc_count, 1,
-                     {GgmlType::kF32, GgmlType::kQ8_0, GgmlType::kBF16,
-                      GgmlType::kQ4_K});
-    }
+             GgmlType::kQ5_0, GgmlType::kQ4_K});
     return m;
   }
 
@@ -170,16 +194,35 @@ struct Binder {
     l.hc_ffn = Mixer(p + "hc_ffn", c, true);
 
     if (linear) {
-      l.ssm_qkv =
-          Get(p + "attn_qkv.weight", hidden, c.SsmConvChannels(), 1, dense);
-      l.ssm_gate =
-          Get(p + "attn_gate.weight", hidden, c.SsmValueDim(), 1, dense);
+      const TensorRef qkv_gate = Get(p + "attn_qkv_gate.weight", hidden,
+                                     c.SsmConvChannels() + c.SsmValueDim(), 1,
+                                     dense, /*required=*/false);
+      if (!qkv_gate.empty()) {
+        l.ssm_qkv = SliceRows(qkv_gate, 0, c.SsmConvChannels());
+        l.ssm_gate = SliceRows(qkv_gate, c.SsmConvChannels(), c.SsmValueDim());
+      } else {
+        l.ssm_qkv =
+            Get(p + "attn_qkv.weight", hidden, c.SsmConvChannels(), 1, dense);
+        l.ssm_gate =
+            Get(p + "attn_gate.weight", hidden, c.SsmValueDim(), 1, dense);
+      }
       l.ssm_conv1d = Get(p + "ssm_conv1d.weight", c.ssm_conv_kernel,
                          c.SsmConvChannels(), 1, {GgmlType::kF32});
-      l.ssm_alpha = Get(p + "ssm_alpha.weight", hidden, c.ssm_num_v_heads, 1,
-                        {GgmlType::kF32, GgmlType::kBF16, GgmlType::kQ8_0});
-      l.ssm_beta = Get(p + "ssm_beta.weight", hidden, c.ssm_num_v_heads, 1,
-                       {GgmlType::kF32, GgmlType::kBF16, GgmlType::kQ8_0});
+      const auto ab_types = {GgmlType::kF32, GgmlType::kBF16, GgmlType::kQ8_0};
+      const TensorRef beta_alpha = Get(p + "ssm_beta_alpha.weight", hidden,
+                                       2 * c.ssm_num_v_heads, 1, ab_types,
+                                       /*required=*/false);
+      if (!beta_alpha.empty()) {
+        // Qwen4 GGUFs pack [beta ; alpha] along rows (see llama.cpp qwen4exp).
+        l.ssm_beta = SliceRows(beta_alpha, 0, c.ssm_num_v_heads);
+        l.ssm_alpha =
+            SliceRows(beta_alpha, c.ssm_num_v_heads, c.ssm_num_v_heads);
+      } else {
+        l.ssm_alpha =
+            Get(p + "ssm_alpha.weight", hidden, c.ssm_num_v_heads, 1, ab_types);
+        l.ssm_beta =
+            Get(p + "ssm_beta.weight", hidden, c.ssm_num_v_heads, 1, ab_types);
+      }
       l.ssm_dt =
           Get(p + "ssm_dt.bias", c.ssm_num_v_heads, 1, 1, {GgmlType::kF32});
       l.ssm_a = Get(p + "ssm_a", c.ssm_num_v_heads, 1, 1, {GgmlType::kF32});
@@ -218,11 +261,11 @@ struct Binder {
       l.ple_norm_conv =
           Get(p + "ple_norm_conv.weight", hc_dim, 1, 1, {GgmlType::kF32});
       l.ple_conv1d = Get(p + "ple_conv1d.weight", c.ple_conv_kernel, hc_dim, 1,
-                         {GgmlType::kF32}, /*required=*/false);
+                         {GgmlType::kF32, GgmlType::kF16}, /*required=*/false);
       if (l.ple_conv1d.data == nullptr) {
         // The 2026-11 Unsloth export renames the PLE conv to `ple_convNd`.
         l.ple_conv1d = Get(p + "ple_convNd.weight", c.ple_conv_kernel, hc_dim,
-                           1, {GgmlType::kF32});
+                           1, {GgmlType::kF32, GgmlType::kF16});
       }
     }
 
@@ -276,10 +319,11 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
   ModelWeights w;
   w.config = *config;
   const Config& c = w.config;
-  // IQ4_XS joins the dense list for the 2026-11 UD re-release's quantized
-  // token_embd; the scalar RowElement path decodes it inline.
-  const auto dense = {GgmlType::kQ8_0, GgmlType::kQ6_K, GgmlType::kBF16,
-                      GgmlType::kF16, GgmlType::kF32, GgmlType::kIQ4_XS};
+  // IQ4_XS/IQ4_NL join the dense list for UD quantized token_embd; the scalar
+  // RowElement path decodes them inline.
+  const auto dense = {GgmlType::kQ8_0,   GgmlType::kQ6_K, GgmlType::kBF16,
+                      GgmlType::kF16,    GgmlType::kF32,  GgmlType::kIQ4_XS,
+                      GgmlType::kIQ4_NL};
 
   {
     // The vocabulary is the embedding row count; no metadata key carries it.

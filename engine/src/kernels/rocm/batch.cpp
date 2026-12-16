@@ -48,8 +48,12 @@ WeightType EmbeddingType(core::GgmlType type) {
       return WeightType::kF16;
     case core::GgmlType::kQ8_0:
       return WeightType::kQ8_0;
+    case core::GgmlType::kIQ4_NL:
+      return WeightType::kIQ4_NL;
     case core::GgmlType::kIQ4_XS:
       return WeightType::kIQ4_XS;
+    case core::GgmlType::kQ6_K:  // token_embd lookup (TOB-87)
+      return WeightType::kQ6_K;
     case core::GgmlType::kF32:
       return WeightType::kF32;
     default:
@@ -183,6 +187,7 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
                                std::string* error) const {
   const Config& c = config();
   DropReadyQ8();
+  ++logit_epoch_;
   if (!has_mtp() || items.empty() || items.size() > kBatchSessions) {
     return Fail(error, "invalid MTP body batch");
   }
@@ -488,12 +493,14 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
     for (const auto& item : items) {
       if (!item.session->CheckCancellation(nullptr))
         continue;
+      const std::uint8_t tier =
+          item.output.draft_latin && !model_->draft_latin_output().empty()
+              ? 2U
+              : (UseDraftSubset(*item.session, item.output.draft_subset) ? 1U
+                                                                         : 0U);
       if (!MtpHead(head, item.session->mtp_.h, item.output.token != nullptr,
                    item.output.candidates != nullptr,
-                   UseDraftSubset(*item.session, item.output.draft_subset)
-                       ? item.session
-                       : nullptr,
-                   error) ||
+                   tier == 1 ? item.session : nullptr, tier, error) ||
           !Check(hipStreamSynchronize(stream_), error)) {
         return false;
       }
@@ -510,6 +517,7 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
   if (!AllocateBatch(error)) {
     return false;
   }
+  ++logit_epoch_;
   if (batch_candidates_host_ == nullptr) {
     if (!Check(host_allocations_.Allocate(
                    &batch_candidates_host_,
@@ -678,28 +686,34 @@ bool Executor::QuantizeBatch(const float* x, std::uint32_t rows,
                              std::uint32_t cols, std::string* error) const {
   // Quantize once for all independent rows. The prefill staging allocation
   // is idle during batch decoding; borrow it without adding another buffer.
-  const auto padded = (rows + kDecodeRows - 1) / kDecodeRows * kDecodeRows;
-  const auto bytes = fniq_mmq_q8_1_bytes(padded, cols);
+  const auto bytes = fniq_mmq_q8_1_bytes(rows, cols);
   if (bytes > Q8TiledBytes(options_.max_batch, model_->max_q8_cols()))
     return Fail(error, "batched projection exceeds activation scratch");
   void* quantized = s_.x_q8t;
   q8t_src_ = nullptr;
-  if (padded != rows &&
-      !Check(
-          hipMemsetAsync(static_cast<std::uint8_t*>(quantized) +
-                             fniq_mmq_q8_1_bytes(rows, cols),
-                         0, fniq_mmq_q8_1_bytes(padded - rows, cols), stream_),
-          error))
-    return false;
   return fniq_mmq_quantize_q8_1(x, quantized, rows, cols, stream_) == 0 ||
          Fail(error, "batched activation quantization failed");
 }
 
 bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
                           std::uint32_t rows, std::string* error) const {
-  if (rows <= kDecodeRows || w.type == core::GgmlType::kQ6_K ||
-      w.type == core::GgmlType::kQ4_K || w.type == core::GgmlType::kQ5_0)
+  if (rows <= kDecodeRows || w.type == core::GgmlType::kQ4_K ||
+      w.type == core::GgmlType::kQ5_0)
     return Dense(w, x, out, rows, error);
+  if (w.type == core::GgmlType::kQ6_K) {
+    if (!QuantizeBatch(x, rows, w.cols, error))
+      return false;
+    for (std::uint32_t r = 0; r < rows; r += 32) {
+      const auto count = std::min(32U, rows - r);
+      const auto* input = static_cast<const std::uint8_t*>(s_.x_q8t) +
+                          fniq_mmq_q8_1_bytes(r, w.cols);
+      if (fniq_mmq_dense_vec_preq(static_cast<int>(w.type), w.data, input,
+                                  out + static_cast<std::size_t>(r) * w.rows,
+                                  w.rows, count, w.cols, stream_) != 0)
+        return Fail(error, "batched Q6_K projection failed");
+    }
+    return true;
+  }
   if (w.type != core::GgmlType::kQ8_0) {
     SmallGemm(w.data, EmbeddingType(w.type), x, out, rows, w.rows, w.cols,
               stream_);
@@ -716,16 +730,19 @@ bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
                w.cols, stream_) == 0 ||
            Fail(error, "batched Q8 projection failed");
   };
-  if (w.rows == 320 && w.cols == 10240) {
+  if ((w.rows == 320 && w.cols == 10240) || (w.rows == 256 && w.cols == 8192)) {
     const auto full = rows / kDecodeRows * kDecodeRows;
     return project(0, full) && (full == rows || project(full, rows - full));
   }
   // Three matrix tiles help 33–48 rows; four tiles cost more than two
   // 32-row launches. Small outputs with long K sweeps stay at eight.
+  const bool hidden_cols = w.cols == 2560 || w.cols == 2048;
+  const bool hc_up = (w.cols == 320 && w.rows == 10240) ||
+                     (w.cols == 256 && w.rows == 8192);
   const auto chunk =
-      ((w.cols == 2560 && w.rows >= 1024) || (w.cols == 320 && w.rows == 10240))
-          ? (w.cols == 2560 && w.rows >= 8192 && rows > 32 && rows <= 48 ? 48U
-                                                                         : 32U)
+      ((hidden_cols && w.rows >= 1024) || hc_up)
+          ? (hidden_cols && w.rows >= 8192 && rows > 32 && rows <= 48 ? 48U
+                                                                      : 32U)
           : kDecodeRows;
   if (chunk == 32 && rows >= 64) {
     const auto full = rows / 32 * 32;
@@ -745,17 +762,26 @@ bool Executor::GatedDenseBatch(const DeviceTensor& up, const DeviceTensor& gate,
   const bool q8 = up.type == core::GgmlType::kQ8_0 &&
                   gate.type == core::GgmlType::kQ8_0 && up.rows == gate.rows &&
                   up.cols == gate.cols;
-  if (q8 && !QuantizeBatch(x, rows, up.cols, error))
+  const bool q6k = up.type == core::GgmlType::kQ6_K &&
+                   gate.type == core::GgmlType::kQ6_K && up.rows == gate.rows &&
+                   up.cols == gate.cols;
+  if ((q8 || q6k) && !QuantizeBatch(x, rows, up.cols, error))
     return false;
   for (std::uint32_t r = 0; r < rows; r += kDecodeRows) {
     const auto n = std::min(kDecodeRows, rows - r);
-    if (q8) {
+    if (q8 || q6k) {
       const auto* input = static_cast<const std::uint8_t*>(base.x_q8t) +
                           fniq_mmq_q8_1_bytes(r, up.cols);
-      if (fniq_mmq_q8_0_dense_vec_preq(up.data, gate.data, input,
-                                      out + std::size_t{r} * up.rows, up.rows,
-                                      n, up.cols, stream_) != 0)
-        return Fail(error, "batched gated Q8 projection failed");
+      const int rc =
+          q8 ? fniq_mmq_q8_0_dense_vec_preq(up.data, gate.data, input,
+                                            out + std::size_t{r} * up.rows,
+                                            up.rows, n, up.cols, stream_)
+             : fniq_mmq_dense_gated_vec_preq(
+                   static_cast<int>(up.type), gate.data, up.data, input,
+                   out + std::size_t{r} * up.rows, up.rows, n, up.cols,
+                   stream_);
+      if (rc != 0)
+        return Fail(error, "batched gated projection failed");
     } else {
       UseScratch(RowScratch(base, r));
       const bool ok =
@@ -785,6 +811,7 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
     return false;
   const auto gate_type = l.ffn_gate_exps.type;
   if ((gate_type == core::GgmlType::kQ4_K ||
+       gate_type == core::GgmlType::kQ5_K ||
        gate_type == core::GgmlType::kIQ3_S ||
        gate_type == core::GgmlType::kIQ4_XS ||
        gate_type == core::GgmlType::kIQ3_XXS ||
@@ -834,7 +861,10 @@ bool Executor::ForwardWide(Session& session,
 
 bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                                 std::string* error) const {
+  if (LoopRefuse("eine gebündelte Runde mehrerer Sitzungen", error))
+    return false;
   selected_logits_ = nullptr;
+  ++logit_epoch_;
   wide_rows_ = 0;
   DropReadyQ8();
   const Config& c = config();
@@ -885,6 +915,10 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
   if (!AnyActive(items))
     return true;
   for (const auto& item : items) {
+    if (!MaterializeGdn(*item.session, error))
+      return false;
+  }
+  for (const auto& item : items) {
     auto& session = *item.session;
     if (!session.Cancelled() && session.continuation_hooks_) {
       const auto end =
@@ -929,15 +963,16 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
     const std::uint32_t* position;
     const std::uint32_t* first_block;
   };
-  const auto segments_of = [&](std::size_t i) {
-    std::vector<Segment> out;
+  std::array<std::vector<Segment>, kBatchSessions> item_segments;
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    auto& out = item_segments[i];
     auto& session = *items[i].session;
     const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
     if (!wide) {
       out.push_back({offsets[i], n, session.position_, session.blocks_,
                      sparse[i], complete[i], &session.control_->position,
                      &session.control_->blocks});
-      return out;
+      continue;
     }
     std::uint32_t blocks = session.blocks_;
     for (std::uint32_t first = 0, s = 0; first < n; first += kDecodeRows, ++s) {
@@ -953,11 +988,14 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       if (seg_sparse)
         blocks = seg_complete;
     }
-    return out;
+  }
+  const auto segments_of = [&](std::size_t i) -> const std::vector<Segment>& {
+    return item_segments[i];
   };
   if (!AllocateBatch(error)) {
     return false;
   }
+  ++logit_epoch_;
   if (batch_controls_ == nullptr &&
       !Check(host_allocations_.Allocate(
                  &batch_controls_, kBatchSessions * sizeof(Session::Control)),
@@ -996,20 +1034,26 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
     std::copy(item.tokens.begin(), item.tokens.end(),
               tokens_host_ + offsets[i]);
     if (c.ple_layer >= 0) {
-      ngram_owners_.push_back(
-          {item.tokens.size() * c.ple_heads, &session.ngram_counters_});
+      std::uint32_t* const row_dst =
+          ple_gpu_table_ != nullptr ? ple_rows_host_ : host_rows_.data();
+      if (ple_gpu_table_ != nullptr) {
+        NgramTable::CountGpuGather(item.tokens.size() * c.ple_heads,
+                                   &session.ngram_counters_);
+      } else {
+        ngram_owners_.push_back(
+            {item.tokens.size() * c.ple_heads, &session.ngram_counters_});
+      }
       for (std::size_t t = 0; t < item.tokens.size(); ++t) {
         HashNgramRows(
             c, session.ngram_, item.tokens.subspan(t, 1),
-            std::span(host_rows_)
-                .subspan((offsets[i] + t) * c.ple_heads, c.ple_heads));
+            std::span(row_dst + (offsets[i] + t) * c.ple_heads, c.ple_heads));
         if (item.speculative && t + 1 < item.tokens.size()) {
           session.ngram_snapshots_[t] = session.ngram_;
         }
       }
     }
   }
-  if (c.ple_layer >= 0) {
+  if (c.ple_layer >= 0 && ple_gpu_table_ == nullptr) {
     if (ngram_ == nullptr ||
         !ngram_->StartRead(std::span(host_rows_).first(rows * c.ple_heads),
                            std::span(host_emb_, static_cast<std::size_t>(rows) *
@@ -1070,8 +1114,14 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       if (!AnyActive(items))
         return true;
       const auto& l = layers[il];
-      if (c.IsPleLayer(il) && !WaitPle(error))
-        return false;
+      if (c.IsPleLayer(il)) {
+        if (ple_gpu_table_ != nullptr) {
+          PleGather(ple_gpu_table_, ple_gpu_type_, ple_rows_dev_, base.ple_emb,
+                    rows * c.ple_heads, c.ple_head_dim, stream_);
+        } else if (!WaitPle(error)) {
+          return false;
+        }
+      }
       for (std::size_t i = 0; i < items.size(); ++i) {
         const auto& item = items[i];
         if (item.session->Cancelled() || !c.IsPleLayer(il))
@@ -1106,6 +1156,8 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       if (!HcMixBatch(l.hc_attn, base.res, normed, base.mixed, base.inject,
                       rows, error))
         return false;
+      if (items.size() == 1)
+        ReadTap(il, base.res, base.mixed, rows);
       if (l.linear) {
         if ((!l.ssm_in.empty()
                  ? !DenseBatch(l.ssm_in, base.mixed, base.qkvz, rows, error)
@@ -1275,7 +1327,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       }
     }
     UseScratch(base);
-    return HcMixBatch(model_->hc_head(), base.res, false, base.mixed, nullptr,
+    return HcMixBatch(model_->hc_head(), base.res, normed, base.mixed, nullptr,
                       rows, error) &&
            DenseBatch(model_->output(), base.mixed, batch_logits_, rows, error);
   };
@@ -1300,6 +1352,8 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       items[i].session->blocks_ = complete[i];
     }
   }
+  if (taps_on_ && items.size() == 1)
+    tap_rows_ = std::min(rows, tap_max_rows_);
   batch_rows_ = rows;
   wide_rows_ = wide ? rows : 0;
   return true;

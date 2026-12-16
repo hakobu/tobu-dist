@@ -1,14 +1,14 @@
-// TOB-59: escape hatch of the native tool grammar (gufo JsonConstraint::WithTools, ToolSyntax::unknown_name_escape):
-// a name in no tool list is not bent onto a listed one. Without GPU, without model. From
-// engine (ICU as in test_sampling_ban.cpp):
+// TOB-59: Ausweg der nativen Werkzeug-Grammatik (Gufo JsonConstraint::WithTools, ToolSyntax::unknown_name_escape) –
+// ein Name in keiner Werkzeugliste wird nicht auf einen gelisteten umgebogen. Ohne GPU, ohne Modell. Aus
+// editions/qwen38-flash-next-gfx1151/engine (ICU wie test_sampling_ban.cpp):
 //
 //   clang++ -std=c++20 -O1 -I gufo -I gufo/include -I src -I . -I $ICU/include tobu/test_tool_escape.cpp \
 //     gufo/src/core/json_constraint.cpp gufo/src/core/json_schema_lexeme.cpp gufo/src/core/json_schema_regex.cpp \
 //     -L $ICU/lib -licuuc -licui18n -o /tmp/test_tool_escape && /tmp/test_tool_escape
 //
-// Checked: unknown name -> header allowed, then end (complete); without the escape the same header is rejected
-// (counter-check: bending); a listed name keeps its argument grammar (not complete after the header, call
-// all the way through); a prefix of a listed name is unknown; a named tool (without escape) stays strict.
+// Geprüft: unbekannter Name -> Kopf erlaubt, danach Ende (vollständig); ohne Ausweg wird derselbe Kopf abgelehnt
+// (Gegenprobe: Umbiegen); gelisteter Name behält seine Argument-Grammatik (nach dem Kopf nicht vollständig, Aufruf
+// ganz durch); Präfix eines gelisteten Namens ist unbekannt; benanntes Werkzeug (ohne Ausweg) bleibt streng.
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -26,7 +26,7 @@ static void check(const char* name, bool ok) {
   if (!ok) ++fails;
 }
 
-// State after the text; empty = rejected.
+// Zustand nach dem Text; leer = abgelehnt.
 static JC::State run(const JC& g, const std::string& text) {
   auto st = g.Start();
   for (const unsigned char c : text) {

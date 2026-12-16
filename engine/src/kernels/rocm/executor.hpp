@@ -27,11 +27,13 @@
 #include "kernels/rocm/blaslt.hpp"
 #include "kernels/rocm/device_model.hpp"
 #include "kernels/rocm/kernels.hpp"
+#include "loop_plan.hpp"
 #include "mtp_sampling.hpp"
 #include "ngram.hpp"
 
 namespace gufo::models::flash_next_iq::rocm {
 
+class Dflash;
 class Executor;
 class SnapshotAllocator;
 struct ArgmaxCandidate;
@@ -141,9 +143,18 @@ public:
     return vision_input_.layout();
   }
 
+  [[nodiscard]] bool has_deferred_logits() const noexcept {
+    return deferred_logits_ != nullptr;
+  }
+
 private:
   friend class Executor;
   friend struct PrefillCheckpoint;
+  /// tobu (Looped-Adapter, LoopCD): Denk-Zustand je Position (1 = nach <think>, vor </think>); nur mit
+  /// TOBU_FNX_LOOP_CD_THINK. Je Position überschrieben, daher auch nach verworfenen Entwürfen richtig.
+  std::vector<std::uint8_t> hc_think_;
+  /// tobu (Looped-Adapter, T je Anfrage): Plan, für den die Zustände angelegt sind (Kapazität; inaktiv = T 1).
+  loop::Plan loop_plan_{};
   friend class gufo::models::flash_next_iq::ContinuationAdapter;
   Session() = default;
 
@@ -152,6 +163,7 @@ private:
     float* state{nullptr};         ///< [v_heads][d][d]
     RollbackRows conv_snapshots;   ///< [max_spec-1][kernel-1][channels]
     RollbackRows state_snapshots;  ///< [max_spec-1][v_heads][d][d]
+    float* ring{nullptr};          ///< GdnChainWords update ring [kGdnChainSlots][update row]
   };
   struct AttentionState {
     const qwen_iq::vision::DeviceRope* rope{nullptr};
@@ -168,6 +180,7 @@ private:
     std::uint32_t mtp_position;  ///< first position of the draft batch
     std::int32_t hidden_row;     ///< kept trunk row the draft reads, or -1
     std::uint32_t mtp_blocks;    ///< complete predictor indexer blocks
+    GdnChainWords gdn_chain;     ///< fused GDN chained state ring words
   };
   struct MtpState {
     __half* k_cache{nullptr};
@@ -210,6 +223,8 @@ private:
   std::uint32_t spec_base_{0};    ///< position before the speculative batch
   std::uint32_t spec_tokens_{0};  ///< tokens of the pending speculative batch
   MtpState mtp_;
+  /// Session-private device copy of one deferred frontier logit row (vocab_size floats).
+  float* deferred_logits_{nullptr};
   Control* control_{nullptr};
   std::uint32_t blocks_{0};  ///< host shadow of Control::blocks
   /// Captured decode graphs by batch shape, and the shapes that ran eagerly
@@ -222,6 +237,12 @@ private:
   std::function<bool()> is_cancelled_;
   std::vector<float*> rollback_allocations_;
   std::uint32_t rollback_depth_{0};
+  float* ring_allocation_{nullptr};
+  RollbackRows* rollback_table_{nullptr};
+  mutable std::uint32_t chain_start_{0};
+  mutable std::uint32_t chain_rows_{0};
+  mutable std::uint32_t gdn_conv_pending_{0};
+  mutable bool chain_spec_{false};
   void TrimRollback(std::uint32_t depth) noexcept;
   mutable std::shared_ptr<SnapshotRegistry> snapshots_;
   mutable std::shared_ptr<const SnapshotLineage> snapshot_lineage_;
@@ -295,15 +316,30 @@ public:
       core::SessionMode mode, std::uint32_t max_context,
       std::uint32_t rollback_depth) const noexcept;
   [[nodiscard]] std::size_t DeferredScratchBytes() const;
-  /// tobu (expert usage): expert usage [3 phases: prefill, decode/verify, MTP draft][layer + MTP][expert], active
-  /// with TOBU_FNX_EXPERT_USAGE=1 (otherwise no buffer, no counting). Reads the counts (stream-ordered) and resets them
-  /// on request. Empty when off.
+  /// tobu (TOB-88): aktiver Loop-Plan (inaktiv = T 1).
+  [[nodiscard]] const loop::Plan& LoopPlan() const noexcept { return loop_; }
+  [[nodiscard]] std::uint32_t LoopRank() const noexcept { return loop_rank_; }
+  [[nodiscard]] bool HasLoopAdapter() const noexcept { return loop_params_ != nullptr; }
+  /// Kennung des Loop-Zustands (Plan, Rang, Adapterwerte) für SSD-Snapshots; 0 ohne Plan.
+  [[nodiscard]] std::uint64_t LoopTag() const noexcept { return loop_.Active() ? loop_tag_ : 0; }
+  /// tobu (Looped-Adapter): Satz für T aktivieren (1 = Normalweg, alles leer). Gilt für alle folgenden Forward-
+  /// Durchgänge und für neu angelegte Sitzungen (deren Zustände). Falsch, wenn T nicht geladen ist.
+  bool ActivateLoop(std::uint32_t t) const noexcept;
+  [[nodiscard]] std::uint32_t LoopMaxT() const noexcept { return hc_tmax_; }
+  [[nodiscard]] std::uint32_t LoopDefaultT() const noexcept { return hc_default_t_; }
+  [[nodiscard]] std::uint32_t LoopActiveT() const noexcept { return hc_t_; }
+  /// Adapterwerte zur Laufzeit ersetzen (Training über SCORE): (T-1) × (hc + 2·rank·hc) Floats wie in der Datei.
+  /// Braucht einen beim Start angelegten Adapter (TOBU_FNX_LOOP_ADAPTER oder TOBU_FNX_LOOP_RANK).
+  [[nodiscard]] bool SetLoopAdapter(std::span<const float> params, std::string* error_msg);
+  /// tobu (kaizen 2): Expertennutzung [Phase 3: prefill, decode/prüfen, MTP-Entwurf][Schicht + MTP][Experte], aktiv
+  /// mit TOBU_FNX_EXPERT_USAGE=1 (sonst kein Puffer, keine Zählung). Liest den Stand (stream-geordnet) und setzt ihn
+  /// auf Wunsch zurück. Leer, wenn aus.
   [[nodiscard]] bool ReadExpertUsage(std::vector<std::uint32_t>* out, bool reset,
                                      std::string* error_msg) const;
   [[nodiscard]] std::uint32_t UsageLayers() const noexcept;
-  /// tobu (MTP-head training): teacher data. When set (only in the TEACH command), the prefill computes the MTP block with the full
-  /// body over all rows (instead of only K/V) and, for MTP positions in `spans` ([begin, end) absolute), stores the
-  /// residual before `hc_head` (r, HcDim) and its output (y, hidden) as fp16. Drafts/teacher only, never output.
+  /// tobu (kaizen 1b): Lehrerdaten. Gesetzt (nur im Befehl TEACH), rechnet der Prefill den MTP-Block mit vollem
+  /// Körper über alle Zeilen (statt nur K/V) und legt für MTP-Positionen in `spans` ([Anfang, Ende) absolut) das
+  /// Residuum vor `hc_head` (r, HcDim) und dessen Ausgabe (y, hidden) als fp16 ab. Nur Entwürfe/Lehrer, nie Ausgabe.
   using TeachSink = ::tobu::TeachSink;
   static void SetTeach(TeachSink* sink) noexcept;
 
@@ -360,7 +396,29 @@ public:
   /// Rows a single session may verify at once when every proposal after the
   /// anchor is copied from its history (ForwardWide), or 0 without MTP.
   static constexpr std::uint32_t kWideRows = 64;
+  [[nodiscard]] bool ple_gpu_resident() const noexcept {
+    return ple_gpu_table_ != nullptr;
+  }
+  [[nodiscard]] const std::string& ple_status_reason() const noexcept {
+    return ple_status_reason_;
+  }
+  [[nodiscard]] bool decode_prefetch_enabled() const noexcept {
+    return decode_prefetch_;
+  }
+  [[nodiscard]] bool iq_pair_enabled() const noexcept;
+  [[nodiscard]] bool iq_down_enabled() const noexcept;
+  [[nodiscard]] bool gdn_fused_enabled() const noexcept;
+  [[nodiscard]] bool gdn_chain_enabled() const noexcept;
+  [[nodiscard]] bool hc_moe_fused_enabled() const noexcept;
   [[nodiscard]] std::uint32_t max_copy_rows() const noexcept {
+    const std::uint32_t cap =
+        loop_.Active() ? std::max<std::uint32_t>(1, options_.max_speculative)
+                       : copy_rows_cap_;
+    return has_mtp() ? std::min({kWideRows, options_.max_batch, cap}) : 0;
+  }
+  /// Allocation capacity for wide copy verification (independent of active loop T,
+  /// so a looped slot switching down to T=1 has full target_hidden & wide-segment capacity).
+  [[nodiscard]] std::uint32_t max_copy_rows_capacity() const noexcept {
     return has_mtp() ? std::min({kWideRows, options_.max_batch, copy_rows_cap_})
                      : 0;
   }
@@ -386,13 +444,24 @@ public:
   [[nodiscard]] bool ReadVerificationRows(std::uint32_t row,
                                           std::span<float> logits,
                                           std::string* error_msg) const;
+  /// Downloads the session-private deferred frontier logit row captured by
+  /// Rollback(..., /*defer_to_session=*/true). Immune to cross-slot overwrites.
+  [[nodiscard]] bool ReadDeferredLogits(const Session& session,
+                                        std::span<float> logits,
+                                        std::string* error_msg) const;
+  [[nodiscard]] std::uint64_t logit_epoch() const noexcept {
+    return logit_epoch_;
+  }
 
   /// Keeps the first `keep` (1..n) tokens of the last speculative batch and
   /// discards the rest. If `logits` is supplied, copies the kept frontier
-  /// into it using the same synchronization as rollback.
+  /// into it using the same synchronization as rollback. If `logits` is null
+  /// and `defer_to_session` is true, copies the kept row asynchronously D2D
+  /// into the session's private deferred_logits_ buffer without syncing.
   [[nodiscard]] bool Rollback(Session& session, std::uint32_t keep,
                               std::string* error_msg,
-                              float* logits = nullptr) const;
+                              float* logits = nullptr,
+                              bool defer_to_session = false) const;
 
   /// Runs the draft block over `tokens` (at most max_batch) at the session's
   /// MTP position. The hidden input of token i is the trunk residual of row
@@ -413,6 +482,8 @@ public:
     /// Draft through the small head (the output() prefix plus the
     /// session's draft table) when the model has one.
     bool draft_subset{false};
+    /// Draft through the Tier-2 compacted Latin/German head when available.
+    bool draft_latin{false};
   };
   struct MtpHeadItem {
     Session* session;
@@ -489,6 +560,28 @@ public:
       SnapshotInfo* info, std::string* error_msg, std::uint32_t next_drafts = 0,
       const SnapshotState* deferred = nullptr) const;
 
+  /// tobu (TOB-71): Trunk-Taps für DFlash2. Gesetzt liest jeder Durchgang, der mit CaptureTaps(true) läuft, das
+  /// Residuum nach den genannten Schichten (Mittel der HC-Ströme) in `out` [Tap][max_rows][hidden]; von längeren
+  /// Durchgängen die letzten max_rows Zeilen. Reines Lesen hinter dem Mixer der Folgeschicht, dort ist das Residuum
+  /// auf jedem Weg fertig: kein Trunk-Kernel, keine Route und keine Verschmelzung ändert sich.
+  void SetTaps(std::vector<std::uint32_t> layers, float* out, std::uint32_t max_rows, bool mixed = false) {
+    tap_layers_ = std::move(layers);
+    tap_out_ = out;
+    tap_max_rows_ = max_rows;
+    tap_mixed_ = mixed;
+    taps_on_ = false;
+    tap_rows_ = 0;
+  }
+  void CaptureTaps(bool on) const noexcept {
+    taps_on_ = on && tap_out_ != nullptr;
+    tap_rows_ = 0;
+  }
+  /// Gelesene Zeilen des letzten Durchgangs mit Taps.
+  [[nodiscard]] std::uint32_t TapRows() const noexcept { return tap_rows_; }
+  [[nodiscard]] const float* TapRow(std::uint32_t tap) const noexcept {
+    return tap_out_ + std::size_t{tap} * tap_max_rows_ * config().hidden_size;
+  }
+
   /// Rewinds the draft block's own context.
   void MtpRewind(Session& session, std::uint32_t position) const {
     if (session.continuation_hooks_ && position < session.mtp_.position)
@@ -519,7 +612,22 @@ public:
   [[nodiscard]] bool has_mtp() const noexcept { return model_->has_mtp(); }
 
 private:
+  friend class Dflash;  // tobu (TOB-71): rechnet über Dense/Quantize/GatedDense
   Executor() = default;
+  /// Nach dem attention-Mixer von Schicht `il`: Residuum nach Schicht il - 1 (oder `mixed` vor Attention von `il`) lesen.
+  void ReadTap(std::uint32_t il, const float* res, const float* mixed, std::uint32_t rows) const;
+  [[nodiscard]] bool HasTapAt(std::uint32_t il) const noexcept {
+    for (const auto l : tap_layers_)
+      if (l + 1 == il)
+        return true;
+    return false;
+  }
+  std::vector<std::uint32_t> tap_layers_;
+  float* tap_out_{nullptr};
+  std::uint32_t tap_max_rows_{0};
+  bool tap_mixed_{false};
+  mutable bool taps_on_{false};
+  mutable std::uint32_t tap_rows_{0};
 
   /// Visits every device region of a snapshot in payload order with
   /// (device pointer or null when sizing, payload offset, bytes, name).
@@ -632,17 +740,25 @@ private:
   /// The attention output projection of the gated context rows s_.ctx.
   bool AttentionOutput(const DeviceLayer& l, float* out,
                        std::uint32_t n_tokens, std::string* error_msg) const;
+  /// Upstream gufo #1433 (f0733481, MIT): queues read-only weight warmup on
+  /// prefetch_stream_ into MALL (decode passes only).
+  void Prefetch(std::uint32_t n_tokens, const DeviceTensor* a,
+                std::size_t a_bytes, const DeviceTensor* b = nullptr,
+                std::size_t b_bytes = 0) const;
+  /// Orders the main stream after any queued decode weight prefetches.
+  void JoinPrefetch() const;
   /// Orders the main stream after the work queued on side_stream_.
   bool JoinSide(std::string* error_msg) const;
   bool Moe(const DeviceLayer& l, const float* x, float* out,
            std::uint32_t n_tokens, std::string* error_msg,
-           bool last_only = false) const;
+           bool last_only = false, bool defer_epilogue = false) const;
   /// Whether MoeExperts takes the routed F16 WMMA route, whose epilogue the
   /// following combine absorbs (see Moe).
   bool WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const;
   /// Runs routed experts after the router and shared expert are ready.
   bool MoeExperts(const DeviceLayer& l, const float* x, float* out,
-                  std::uint32_t n_tokens, std::string* error_msg) const;
+                  std::uint32_t n_tokens, std::string* error_msg,
+                  bool defer_epilogue = false) const;
   bool MoeBatch(const DeviceLayer& l, const float* x, float* out,
                 std::uint32_t rows, std::string* error) const;
   /// Whether a draft of `session` requesting the small head gets it.
@@ -658,10 +774,9 @@ private:
   bool DraftLogits(const Session& session, const float* x, float* logits,
                    std::string* error_msg) const;
   /// Selects the greedy token or compact candidates from MTP draft logits.
-  /// With `draft`, the logits come from that session's small head and the
-  /// returned IDs are remapped to token IDs.
+  /// `draft_tier`: 0 = full output, 1 = prefix + session table, 2 = Tier-2 Latin.
   bool MtpHead(const DeviceMixer& head, const float* res, bool token,
-               bool candidates, const Session* draft,
+               bool candidates, const Session* draft, std::uint8_t draft_tier,
                std::string* error_msg) const;
   /// Enqueues one trunk batch (control and token upload through logits).
   bool ForwardBody(Session& session, std::uint32_t n, std::uint32_t n_logits,
@@ -674,7 +789,7 @@ private:
   bool MtpBody(Session& session, std::uint32_t n, std::uint32_t pos, bool token,
                bool candidates, std::string* error_msg, std::uint32_t pool_grid,
                const float* hidden_source, MtpTrace* trace, bool kv_only,
-               bool draft_subset) const;
+               std::uint8_t draft_tier, bool async_kv = false) const;
   /// Runs `body` eagerly, or as the session's captured graph for `key`
   /// when `graph` is set. A prefix may leave its work queued so the host
   /// can wait for disk reads while the GPU computes it.
@@ -699,8 +814,17 @@ private:
   hipEvent_t side_start_{nullptr};
   hipEvent_t side_done_{nullptr};
   mutable bool side_pending_{false};  ///< side_done_ not yet waited on
+  hipStream_t prefetch_stream_{nullptr};
+  hipEvent_t prefetch_fork_{nullptr};
+  hipEvent_t prefetch_done_{nullptr};
+  mutable bool prefetch_pending_{false};
+  bool decode_prefetch_{true};
   hipEvent_t counts_ready_{nullptr};
   hipblasHandle_t blas_{nullptr};
+  hipblasHandle_t side_blas_{nullptr};
+  [[nodiscard]] hipblasHandle_t ActiveBlas() const noexcept {
+    return stream_ == side_stream_ && side_blas_ != nullptr ? side_blas_ : blas_;
+  }
   std::unique_ptr<BlasLt> blaslt_;
 
   // Scratch, sized for max_batch tokens. Names follow reference.cpp.
@@ -841,7 +965,7 @@ private:
   mutable Session::Control* wide_controls_{nullptr};
   /// Rows of the pending wide verification, or 0.
   mutable std::uint32_t wide_rows_{0};
-  std::uint32_t copy_rows_cap_{kWideRows};
+  mutable std::uint32_t copy_rows_cap_{kWideRows};
   /// Compact sampled candidates of a wide verification's rows.
   mutable std::vector<std::vector<sampling::LogitCandidate>> wide_candidates_;
   bool EnsureWideSegments(std::uint32_t segments, std::string* error) const;
@@ -849,6 +973,7 @@ private:
   bool ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                         std::string* error) const;
   mutable const float* selected_logits_{nullptr};
+  mutable std::uint64_t logit_epoch_{0};
   [[nodiscard]] const float* VerificationLogits() const {
     return selected_logits_ != nullptr ? selected_logits_ : s_.logits;
   }
@@ -875,6 +1000,13 @@ private:
   mutable hip::HostAllocations host_allocations_;
   float* host_emb_{nullptr};
   mutable std::vector<std::uint32_t> host_rows_;
+  /// Optional GPU-resident PLE n-gram table (Strix Halo UMA / TOBU_FNX_PLE_GPU):
+  /// eliminates O_DIRECT NVMe reads & enables single-graph 40-layer trunk replay.
+  void* ple_gpu_table_{nullptr};
+  WeightType ple_gpu_type_{WeightType::kIQ4_NL};
+  std::string ple_status_reason_{"no_ngram"};
+  std::uint32_t* ple_rows_host_{nullptr};
+  std::uint32_t* ple_rows_dev_{nullptr};
   mutable std::vector<NgramGatherOwner> ngram_owners_;
   mutable bool ple_pending_{false};
   /// The rows a prefill chunk reads are a pure function of its tokens and
@@ -899,10 +1031,121 @@ private:
   // Pinned host staging the launched (or captured) work reads and writes.
   Session::Control* control_host_{nullptr};
   std::int32_t* tokens_host_{nullptr};
+  Session::Control* mtp_kv_control_host_{nullptr};
+  std::int32_t* mtp_kv_tokens_host_{nullptr};
+  mutable bool mtp_kv_pending_{false};
   std::uint32_t* counts_host_{nullptr};
-  std::uint32_t* usage_{nullptr};  ///< tobu (expert usage): counters on the device, null = off
+  std::uint32_t* usage_{nullptr};  ///< tobu (kaizen 2): Zähler im Gerät, null = aus
+  /// tobu (TOB-88, Experiment): Looped Layers aus TOBU_FNX_LOOP (first:end:T), Standard inaktiv (T = 1, Weg wie
+  /// bisher). Aktiv nur ohne MTP/Spekulation; Sitzungs-Bündel laufen dann je Sitzung nacheinander (engine.cpp),
+  /// Snapshots und Prefill-Checkpoints tragen die Zustände der Wiederholungen mit (WalkSnapshot).
+  mutable loop::Plan loop_{};  ///< aktiver Plan; mit Looped-Adapter je Sitzung umgeschaltet (ActivateLoop)
+  std::uint32_t loop_rank_{0};
+  float* loop_params_{nullptr};  ///< Adapter je Wiederholung t ≥ 1: decay[hc], a[rank][hc], b[hc][rank]; null = ohne
+  float* loop_in_{nullptr};      ///< Eingang des Bereichs h0 [max_batch][hc_dim]
+  float* loop_u_{nullptr};       ///< LoRA-Zwischenwerte [max_batch][rank]
+  mutable std::uint64_t loop_tag_{0};    ///< FNV-1a über Plan, Rang und Adapterwerte (LoopTag)
+  [[nodiscard]] std::uint64_t LoopTagBase() const noexcept;
+  /// Fehler, wenn ein Weg den Loop-Plan nicht kennt (Bündel, Snapshot, Prefill-Checkpoint, Spekulation).
+  bool LoopRefuse(const char* what, std::string* error_msg) const;
+  /// Adapter vor Wiederholung `iteration` ≥ 1 auf s_.res anwenden (nur mit Adapter-Datei).
+  void LoopAdapt(std::uint32_t iteration, std::uint32_t n) const;
+  /// tobu (Experiment): HF-Looped-Adapter (loop_hc.hpp) über TOBU_FNX_LOOP_T (1–3) + TOBU_FNX_LOOP_CKPT. Ohne
+  /// (T = 1) ist alles leer und kein Weg ändert sich. Gewichte f32 im Gerät, A je Schicht geteilt, B je Wiederholung.
+  struct HcLora {
+    bool linear{false};
+    std::uint32_t rank{0};
+    DeviceTensor a_in;          ///< gestapelte A (F16, Prefill) aus dem Schichteingang
+    DeviceTensor a_mid;         ///< A (F16, Prefill) der Ausgangsprojektion (GDN out | Attention o)
+    DeviceTensor a_ffn;         ///< gestapelte A (F16, Prefill): Router, Shared-Expert gate, up
+    DeviceTensor a_down;        ///< A (F16, Prefill) von Shared-Expert down
+    DeviceTensor a_in_q8;       ///< gestapelte A (Q8_0, Decode) — nutzt s_.mixed_q8_1 direkt
+    DeviceTensor a_mid_q8;      ///< A (Q8_0, Decode) — nutzt s_.gdn_q8_1 / s_.ctx_q8_1 direkt
+    DeviceTensor a_ffn_q8;      ///< gestapelte A (Q8_0, Decode) — nutzt s_.mixed_q8_1 direkt
+    DeviceTensor a_down_q8;     ///< A (Q8_0, Decode) — teilt Q8_1 mit shexp_down
+    const __half* b[13]{};          ///< B_eff transponiert [rank][out] in F16 (Prefill hipblasGemmEx)
+    const std::int8_t* b_q8[13]{};  ///< B_eff transponiert [rank][out] in int8 (Decode char4)
+    const float* b_scale[13]{};     ///< per-k-row FP32 Skala zu b_q8
+    std::uint32_t out[13]{};
+  };
+  struct HcMixer {
+    bool present{false};                 ///< false bei sparse mixer_layers (z. B. Qwen4 v4 nur L15/19/23/27)
+    std::uint32_t batch_idx{0};          ///< Index in hc_mix_a_all_
+    DeviceTensor a;                      ///< Fallback [rank][hc] Q8_0 (norm gefaltet), wenn hc_mix_a_all_ leer
+    const __half* b_t{nullptr};          ///< B transponiert [rank][hc] F16 (Prefill/v4 hipblasGemmEx)
+    const std::int8_t* b_q8{nullptr};    ///< B transponiert [rank][hc] int8 (Decode char4)
+    const float* b_scale{nullptr};       ///< per-k-row FP32 Skala zu b_q8
+    std::vector<const float*> g, dk;     ///< je Wiederholung t ≥ 1 (F32)
+  };
+  // Aktiver Satz (mutable: ActivateLoop tauscht ihn je Sitzung gegen den Satz ihres T; T 1 = alles leer).
+  mutable bool hc_{false};
+  mutable bool hc_v4_{false};            ///< Open-Channel v4 (s_hat_mode=rms_match, delta_rms_match=true)
+  mutable DeviceTensor hc_entry_as_, hc_entry_aa_, hc_entry_b_;
+  mutable DeviceTensor hc_mix_a_all_;  ///< gestapelte A·norm aller Kernschichten [active*mixer_rank][hc] Q8_0
+  mutable std::uint32_t hc_mixer_rank_{0};
+  mutable const float* hc_norm_s_{nullptr};
+  mutable const float* hc_norm_a_{nullptr};
+  mutable std::vector<const float*> hc_gs_, hc_gm_;
+  mutable std::vector<HcMixer> hc_mixers_;               ///< je Schicht im Bereich
+  mutable std::vector<std::vector<HcLora>> hc_core_;     ///< [t-1][Schicht im Bereich]
+  mutable std::vector<HcLora> hc_coda_;                  ///< Schichten end … end+coda-1
+  /// Gewichtssätze je T (Index 2, 3): die Durchgangs-Konditionierung hängt von den verbleibenden Durchgängen ab,
+  /// T 2 und T 3 falten also verschiedene LoRA-/Gate-Werte. Der aktive Satz steht in den Feldern oben, sein
+  /// Platz hier ist dann leer (Tausch, keine Kopie).
+  struct HcSet {
+    loop::Plan plan{};
+    std::uint64_t tag{0};
+    bool v4{false};
+    DeviceTensor entry_as, entry_aa, entry_b;
+    DeviceTensor mix_a_all;
+    std::uint32_t mixer_rank{0};
+    const float* norm_s{nullptr};
+    const float* norm_a{nullptr};
+    std::vector<const float*> gs, gm;
+    std::vector<HcMixer> mixers;
+    std::vector<std::vector<HcLora>> core;
+    std::vector<HcLora> coda;
+  };
+  mutable HcSet hc_sets_[4];
+  mutable std::uint32_t hc_t_{1};       ///< T des aktiven Satzes
+  std::uint32_t hc_tmax_{1};            ///< größtes geladenes T (1 = ohne Adapter)
+  std::uint32_t hc_default_t_{1};       ///< TOBU_FNX_LOOP_T (Vorgabe ohne Anfrage-Wert)
+  void SwapHc(HcSet& set) const noexcept;
+  float* hc_m0_{nullptr};    ///< LoopCD: Ausgang des ersten Durchgangs (nur bei ω ≠ 0)
+  float hc_cd_omega_{0.0f};  ///< TOBU_FNX_LOOP_CD_OMEGA (0 = aus)
+  float hc_cd_outlier_{0.0f};  ///< TOBU_FNX_LOOP_CD_OUTLIER: Ausreißer-Schwelle in RMS (0 = keine Maske)
+  std::int32_t hc_think_start_{-1};  ///< TOBU_FNX_LOOP_CD_THINK=<start>,<end>: LoopCD nur auf Denk-Token
+  std::int32_t hc_think_end_{-1};
+  float* hc_cd_mask_{nullptr};       ///< Denk-Maske je Zeile [max_batch]
+  mutable std::vector<float> hc_cd_mask_host_;
+  float* hc_m_{nullptr};   ///< Ausgang der vorigen Wiederholung [max_batch][hc] (nur bei LoopCD oder ohne mix_a_all)
+  float* hc_a_{nullptr};   ///< gebündelte Mixer-A-Ausgaben [max_batch][width*rank*3/2] (klein statt hc)
+  float* hc_b_{nullptr};   ///< Alias auf totes s_.qkvz (sonst [max_batch][hc]), spart 165 MiB Scratch
+  float* hc_u_{nullptr};   ///< Rang-Zwischenwerte [max_batch][256]
+  float* hc_u2_{nullptr};  ///< Rang-Zwischenwerte [max_batch][256]
+  mutable const HcLora* hc_cur_{nullptr};
+  std::FILE* hc_dlog_{nullptr};  ///< TOBU_FNX_LOOP_DELTA_LOG: Änderung je Durchgang und Token (nur Diagnose)
+  mutable std::vector<std::vector<float>> hc_dpass_;  ///< Ausgänge der Durchgänge [T][n·hc] (nur mit hc_dlog_)
+  void HcDeltaGrab(std::uint32_t pass, std::uint32_t n) const;
+  void HcDeltaWrite(std::uint32_t n) const;  ///< LoRA der laufenden Schicht (ForwardBody), sonst null
+  bool SetupHc(std::string* error_msg);
+  [[nodiscard]] const HcLora* HcLoraFor(std::uint32_t il, std::uint32_t iteration) const noexcept;
+  bool HcEntry(std::uint32_t iteration, std::uint32_t n, std::string* error_msg) const;
+  bool HcCrossMix(std::uint32_t step, std::uint32_t iteration, std::uint32_t n, std::string* error_msg,
+                  const float* next_gamma = nullptr, bool* next_normed = nullptr) const;
+  bool HcDenseF16(const DeviceTensor& w, const float* x, float* out, std::uint32_t n, std::string* error_msg) const;
+  bool HcLoraAdd(const DeviceTensor& a_f16, const DeviceTensor& a_q8, const float* x, std::uint32_t n,
+                 std::string* error_msg, const Q8Input* pre_q8 = nullptr) const;
+  bool HcUp(std::uint32_t target, std::uint32_t u_stride, std::uint32_t u_off, float* y, std::uint32_t y_stride,
+            std::uint32_t y_off, std::uint32_t n, std::string* error_msg = nullptr) const;
+  bool HcUpMulti(std::uint32_t u_stride, const std::uint32_t* targets, const std::uint32_t* u_offs,
+                 float* const* ys, const std::uint32_t* y_strides, const std::uint32_t* y_offs,
+                 std::uint32_t count, std::uint32_t n, std::string* error_msg) const;
+  bool HcLinearProject(const DeviceLayer& l, std::uint32_t n, std::string* error_msg) const;
+  bool HcAttentionProject(const DeviceLayer& l, std::uint32_t n, std::string* error_msg) const;
+  bool HcSharedExpert(const DeviceLayer& l, const float* x, std::uint32_t n, std::string* error_msg) const;
   [[nodiscard]] bool TeachCopy(std::uint32_t base, std::uint32_t rows, std::string* error_msg) const;
-  /// Count row for the router output of layer `l` in the current phase, null = off.
+  /// Zählzeile der Router-Ausgabe von Schicht `l` in der aktuellen Phase, null = aus.
   [[nodiscard]] std::uint32_t* UsageRow(const DeviceLayer& l) const noexcept;
   std::int32_t* tiles_host_{nullptr};           ///< routed tile map staging
   mutable std::uint32_t routed_max_rows_{0};    ///< 0 = no readback yet
@@ -968,9 +1211,20 @@ private:
     float* xn{nullptr};
     void* xn_q8{nullptr};
     std::uint32_t n{0};
+    bool moe{false};
   };
   mutable PendingCombine pending_combine_;
-  void* hc_fused_state_{nullptr};  ///< HcMixQ8Fused's counters (zeroed)
+  mutable bool moe_vec_pending_{false};
+  void* hc_fused_state_{nullptr};      ///< HcMixQ8Fused's counters (zeroed)
+  void* gdn_fused_state_{nullptr};     ///< GdnDecodeFused's counters (zeroed)
+  void* router_fused_state_{nullptr};  ///< RouterFused's counters (zeroed)
+  mutable const GdnChainWords* gdn_chain_{nullptr};
+  mutable const RollbackRows* gdn_table_{nullptr};
+  mutable const Session::LinearState* gdn_layers_{nullptr};
+  bool AllocateGdnRing(Session& session, std::string* error_msg) const;
+  bool UploadRollbackTable(Session& session, std::string* error_msg) const;
+  bool MaterializeGdn(const Session& session, std::string* error_msg) const;
+  GdnPending PendingFor(const Session::LinearState& s) const noexcept;
 };
 
 }  // namespace gufo::models::flash_next_iq::rocm

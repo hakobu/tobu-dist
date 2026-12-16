@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <gufo/ext/gguf_reader.hpp>
 #include <memory>
 #include <mutex>
@@ -109,6 +110,28 @@ public:
   [[nodiscard]] std::uint32_t RowDim() const noexcept { return row_dim_; }
   [[nodiscard]] std::uint64_t Rows() const noexcept { return rows_; }
   [[nodiscard]] std::size_t RowBytes() const noexcept { return row_bytes_; }
+  [[nodiscard]] core::GgmlType Type() const noexcept { return type_; }
+  [[nodiscard]] std::uint64_t TotalBytes() const noexcept {
+    return rows_ * static_cast<std::uint64_t>(row_bytes_);
+  }
+
+  /// Streams the complete quantized PLE table in sequential chunks into `sink`
+  /// (for Strix Halo GTT GPU residency). Returns false on I/O or sink failure.
+  [[nodiscard]] bool ReadWholeTable(
+      const std::function<bool(std::uint64_t offset, const void* data,
+                               std::size_t bytes)>& sink);
+
+  /// Stops background NVMe reader threads and frees the CPU row cache after
+  /// the table has been uploaded to GPU GTT.
+  void ReleaseCpuResources();
+
+  /// Records a GPU-resident gather in per-sequence counters (all hits).
+  static void CountGpuGather(std::size_t rows, NgramCounters* owner) noexcept {
+    if (owner != nullptr && rows > 0) {
+      owner->rows_.fetch_add(rows, std::memory_order_relaxed);
+      owner->cache_hits_.fetch_add(rows, std::memory_order_relaxed);
+    }
+  }
 
 private:
   NgramTable() = default;

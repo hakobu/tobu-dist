@@ -375,8 +375,9 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromGguf(
   if (tokenizer == nullptr) {
     return nullptr;
   }
-  if (reader.GetMetadataString("tokenizer.ggml.pre") ==
-      std::optional<std::string_view>{"qwen35"}) {
+  const auto pre = reader.GetMetadataString("tokenizer.ggml.pre");
+  if (pre == std::optional<std::string_view>{"qwen35"} ||
+      pre == std::optional<std::string_view>{"qwen4"}) {
     tokenizer->pre_tokenizer_ = PreTokenizer::kQwen35;
   }
 

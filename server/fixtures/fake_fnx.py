@@ -1,15 +1,16 @@
-"""Stand-in for tobu-fnx for tests without GPU (test_fnx_adapter.py): speaks the framed protocol from
-engine/tobu/tobu_fnx.cpp with a deterministic toy model.
+"""Attrappe von tobu-fnx für Tests ohne GPU (test_fnx_adapter.py): spricht das Rahmenprotokoll aus
+editions/qwen38-flash-next-gfx1151/engine/tobu/tobu_fnx.cpp mit einem deterministischen Spielzeug-Modell.
 
-    python fake_fnx.py [--vocab 1000] [--context 4096]          (stdin/stdout: frames, little endian int32)
+    python fake_fnx.py [--vocab 1000] [--context 4096]          (stdin/stdout: Rahmen, little endian int32)
 
-Model: next token = toy_next(second to last, last) (missing tokens count as 0); EOS = vocab - 1.
-STEP like the real engine greedy and self-drafting (MTP): one round commits 1 + (position % 4) tokens
-(at most max_tokens), stops at EOS (stop = 1, EOS is in the tokens). LOGITS: row with the maximum exactly
-at the greedy token. Additionally, for tests only: 99 HIST -> all tokens in the state (prompt + committed/fed).
-SAVE is missing (status -1); SYNCCP/LOAD/DROP: snapshot = copy of the history up to the boundary. Slots: --sessions N, 14 SELECT k, 15 STEPB (one round per slot like STEP, batched);
-for tests only 98 BATCHES -> [largest batch, number of STEPB]. --delay-ms d: every round takes d ms (GPU time), so that
-parallel slots overlap.
+Modell: nächstes Token = toy_next(vorletztes, letztes) (fehlende Tokens zählen als 0); EOS = vocab - 1.
+STEP wie die echte Engine greedy und selbst entwerfend (MTP): eine Runde schreibt 1 + (Position % 4) Tokens fest
+(höchstens max_tokens), hält beim EOS an (stop = 1, EOS steht in den Tokens). LOGITS: Zeile mit dem Maximum genau
+beim Greedy-Token. Zusätzlich nur für Tests: 99 HIST -> alle Tokens im Zustand (Prompt + festgeschriebene/eingespeiste).
+SAVE fehlt (Status -1); SYNCCP/LOAD/DROP: Snapshot = Kopie des Verlaufs bis zur Grenze. Slots: --sessions N, 14 SELECT k, 15 STEPB (eine Runde je Slot wie STEP, gebündelt);
+nur für Tests 98 BATCHES -> [größtes Bündel, Anzahl STEPB]. --delay-ms d: jede Runde dauert d ms (GPU-Zeit), damit
+parallele Slots sich überlappen. --session-contexts c0,c1,... (TOB-70): Kontext je Session (0 = --context); SYNC/
+SYNCCP/LOAD über den Kontext des Slots -> Status -2; nur für Tests 97 CTX -> Kontext je Session.
 """
 
 from __future__ import annotations
@@ -28,10 +29,10 @@ SELECT, STEPB = 14, 15
 
 
 def toy_next(a: int, b: int, vocab: int) -> int:
-    """Greedy successor of (a, b); the test recomputes the same rule independently."""
+    """Greedy-Nachfolger von (a, b); dieselbe Regel rechnet der Test unabhängig nach."""
     if (3 * a + b) % 41 == 0:
-        return vocab - 1                       # EOS, roughly every 41st position
-    return (7 * a + 13 * b + 5) % (vocab - 1)  # ordinary token (never EOS)
+        return vocab - 1                       # EOS, etwa jede 41. Stelle
+    return (7 * a + 13 * b + 5) % (vocab - 1)  # gewöhnliches Token (nie EOS)
 
 
 def main():
@@ -42,6 +43,11 @@ def main():
     delay = float(args.get("--delay-ms", 0)) / 1000
     inp, out = sys.stdin.buffer, sys.stdout.buffer
     hists: list[list[int]] = [[] for _ in range(int(args.get("--sessions", 1)))]
+    sc = [int(x or 0) for x in args.get("--session-contexts", "").split(",") if args.get("--session-contexts")]
+    if len(sc) > len(hists) or any(c > ctx for c in sc):
+        sys.exit(2)
+    ctxs = [(sc[k] if k < len(sc) and sc[k] else ctx) for k in range(len(hists))]
+    cur = 0
     hist = hists[0]
     big, nb = 0, 0
     snaps: dict[int, list[int]] = {}
@@ -86,17 +92,21 @@ def main():
             return
         cmd, n = struct.unpack("<ii", h)
         data = list(struct.unpack(f"<{n}i", read(4 * n))) if n > 0 else []
-        if cmd == INFO:                        # + state id (16 bytes, fixed)
-            reply(0, [vocab, ctx, 1, eos, len(hist), 0x01020304, 0x05060708, 0x090a0b0c, 0x0d0e0f10])
+        if cmd == INFO:                        # + Zustands-Kennung (16 Bytes, fest) + Capabilities (scoped drop, persist seq, effective_config)
+            reply(0, [vocab, ctx, 1, eos, len(hist), 0x01020304, 0x05060708, 0x090a0b0c, 0x0d0e0f10, 11])
         elif cmd == RESET:
             hist.clear()
             reply(0)
-        elif cmd == 10:                        # CONFIG (grammar/budget/sampling): the stand-in computes greedy only
+        elif cmd == 10:                        # CONFIG (Grammatik/Budget/Sampling): die Attrappe rechnet nur greedy
             raw = struct.pack(f"<{len(data) - 1}i", *data[1:])[:data[0]] if data else b""
-            # test case: a schema with "x-reject" is rejected by the stand-in like the native JsonConstraint (status -3)
+            # Testfall: ein Schema mit "x-reject" lehnt die Attrappe ab wie Gufos JsonConstraint (Status -3)
             reply(-3 if b'"x-reject"' in raw else 0)
-        elif cmd == 11:                        # PEEK: next token without feeding
+        elif cmd == 11:                        # PEEK: nächstes Token ohne Einspeisen
             reply(0, [nxt()])
+        elif cmd in (SYNC, 9) and len(data) - (1 + 2 * data[0] if cmd == 9 else 0) > ctxs[cur]:
+            reply(-2)                          # Prompt passt nicht in den Kontext des Slots
+        elif cmd == 97:
+            reply(0, ctxs)
         elif cmd == SYNC:
             hist[:] = data
             reply(0, [len(hist), 0])
@@ -112,7 +122,7 @@ def main():
                 snaps[k_] = list(ids[:b_])
             reply(0, [len(hist), 0] + [1] * ncp)
         elif cmd == LOAD:
-            if data[0] not in snaps:
+            if data[0] not in snaps or len(snaps[data[0]]) > ctxs[cur]:
                 reply(-1)
                 continue
             hist[:] = snaps[data[0]]
@@ -120,7 +130,7 @@ def main():
         elif cmd == DROP:
             snaps.pop(data[0], None)
             reply(0)
-        elif cmd in (22, 23):                  # PERSIST slot, len, path / LOADFILE len, path (stand-in: JSON of the ids)
+        elif cmd in (22, 23):                  # PERSIST slot, len, path / LOADFILE len, path (Attrappe: JSON der Ids)
             w = data[1:] if cmd == 22 else data
             path = struct.pack(f"<{len(w) - 1}i", *w[1:])[:w[0]].decode()
             if cmd == 22:
@@ -144,7 +154,8 @@ def main():
             if not 0 <= data[0] < len(hists):
                 reply(-1)
                 continue
-            hist = hists[data[0]]
+            cur = data[0]
+            hist = hists[cur]
             reply(0, [len(hist)])
         elif cmd == STEPB:
             k = data[0]
@@ -153,13 +164,13 @@ def main():
                     any(not 0 <= x < len(hists) for x in slots):
                 reply(-1)
                 continue
-            time.sleep(delay)              # one round for all (like the GPU)
+            time.sleep(delay)              # eine Runde für alle (wie die GPU)
             big, nb = max(big, k), nb + 1
             r = []
             for i in range(k):
                 r += [0] + round_(hists[data[1 + 2 * i]], data[2 + 2 * i])
             reply(0, r + [0])
-        elif cmd == 16:                        # USAGE reset: synthetic counters (2 layers x 4 experts)
+        elif cmd == 16:                        # USAGE reset: synthetische Zähler (2 Schichten × 4 Experten)
             reply(0, [2, 4] + list(range(24)))
         elif cmd == BATCHES:
             reply(0, [big, nb])
@@ -167,20 +178,46 @@ def main():
             hist.append(data[0])
             reply(0, [len(hist)])
         elif cmd == LOGITS:
-            row = ((np.arange(vocab) * 37 + len(hist)) % 101).astype(np.float32) / 100.0  # noise < 1
+            row = ((np.arange(vocab) * 37 + len(hist)) % 101).astype(np.float32) / 100.0  # Rauschen < 1
             row[nxt()] = 5.0
             reply(0, raw=row.astype("<f4").tobytes())
         elif cmd == HIST:
             reply(0, hist)
-        elif cmd == 12:                        # CORPUS_SET id, tokens... (stand-in: count only)
+        elif cmd == 12:                        # CORPUS_SET id, tokens... (Attrappe: nur zählen)
             corpus[data[0]] = len(data) - 1
             reply(0, [len(corpus), sum(corpus.values())])
-        elif cmd == 13:                        # CORPUS_DROP id (-1 all)
-            corpus.clear() if data[0] < 0 else corpus.pop(data[0], None)
+        elif cmd == 13:                        # CORPUS_DROP: (-2, scope) | (-1) | (did >= 0)
+            if len(data) == 2 and data[0] == -2:
+                scope = data[1]
+                if scope < 0 or scope >= (1 << 14):
+                    reply(-1)
+                    continue
+                lo = 2_000_000 + scope * 65536
+                hi = lo + 65536
+                for k in [k for k in list(corpus) if lo <= k < hi]:
+                    corpus.pop(k, None)
+            elif len(data) == 1 and data[0] == -1:
+                corpus.clear()
+            elif len(data) == 1 and data[0] >= 0:
+                corpus.pop(data[0], None)
+            else:
+                reply(-1)
+                continue
             reply(0, [len(corpus), sum(corpus.values())])
-        elif cmd == 25:                        # STATS: 13 counters (lo, hi); stand-in: rounds = number of STEP/STEPB
+        elif cmd == 25:                        # STATS: 13 Zähler (lo, hi); Attrappe: Runden = Anzahl STEP/STEPB
             v = [stats["cycles"], stats["cycles"] * 2, stats["cycles"], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
             reply(0, [x for t in v for x in (t & 0xffffffff, t >> 32)])
+        elif cmd == 27:                        # EFFECTIVE_CONFIG: aufgelöste Laufzeit-Konfiguration als UTF-8-JSON
+            cfg_b = json.dumps({
+                "model": {"vocab_size": vocab, "max_context": ctx, "has_mtp": True,
+                          "vision_lazy": True, "sidecar_cache_dropped": True},
+                "draft_vocab": {"enabled": True, "prefix": 49152, "specials": 16, "extra_rows": 1024},
+                "ple": {"gpu_resident": True, "reason": "gpu_resident"},
+                "dflash": {"loaded": True, "mode": "auto", "weight_format": "Q4_K",
+                           "adaptive_width": True, "pass_carry": True, "plain_backoff": True},
+            }).encode("utf-8")
+            cfg_b += b" " * (-len(cfg_b) % 4)
+            reply(0, raw=cfg_b)
         else:
             reply(-1)
 

@@ -1,5 +1,5 @@
 # Settings chosen at install time, stored by install.sh in <checkout>/.tobu.env (one KEY=value per line):
-# TOBU_MODELS, TOBU_GGUF, TOBU_MTP, TOBU_IMAGE, TOBU_PY. Variables already set in the environment win.
+# TOBU_MODELS, TOBU_GGUF, TOBU_MTP, TOBU_DFLASH, TOBU_FNX_MMPROJ, TOBU_IMAGE, TOBU_PY. Environment wins.
 # Sourced by ./tobu, scripts/serve.sh, scripts/run-fnx.sh (and read by bench/tobu_bench.py).
 #   tobu_load_env <checkout> [KEY ...]   (no keys: all TOBU_* keys in the file)
 tobu_load_env() {

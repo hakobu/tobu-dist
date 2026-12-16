@@ -1,23 +1,23 @@
-// tobu-fnx: script ban "no-CJK": code point classifier and check of individual token texts.
-// Copyright (c) 2026 hakobu, Apache-2.0 (tobu). Standard library only: tobu/test_scripts.cpp checks it on macOS.
+// tobu-fnx: Schriften-Sperre „no-CJK“ – Codepunkt-Klassifikator und Prüfung einzelner Token-Texte.
+// Copyright (c) 2026 hakobu, Apache-2.0 (tobu). Nur Standardbibliothek: tobu/test_scripts.cpp prüft das auf dem Mac.
 //
-// A token is banned if its text (Model::TokenText: the raw bytes of the token, byte BPE already resolved)
-// contains a CJK character, or can begin one:
+// Gesperrt wird ein Token, wenn sein Text (Model::TokenText: die rohen Bytes des Tokens, Byte-BPE schon aufgelöst)
+// ein CJK-Zeichen enthält – oder eines beginnen kann:
 //
-//  * Complete characters in the token: banned if the code point lies in IsCjk.
-//  * Incomplete sequence at the token end (lead byte, possibly with continuation bytes, rest in the next token): banned if
-//    ANY completion yields a CJK character (range of possible code points intersects a CJK range).
-//    So a CJK character cannot arise from byte pieces either: every character split across tokens begins
-//    with a token that ends in a prefix of that character, and that one is banned. Consequence: the single lead bytes
-//    E1 (Hangul Jamo), E2 (CJK radicals from U+2E80), E3–ED, EF (fullwidth, compatibility ideographs) and F0 (planes
-//    2/3) are banned; longer prefixes without a CJK completion (e.g. E2 80 = U+2000–203F, F0 9F = emoji) stay free.
-//    The model still reaches characters of these blocks via whole tokens or two-byte pieces (byte BPE has its own
-//    tokens for the frequent lead/continuation byte pairs); at most rare characters are lost that would only exist via the
-//    single lead byte, accepted deliberately (better tight than a CJK character slipping through).
-//  * Continuation bytes at the token start (rest of a character from the previous token): irrelevant, skipped; the
-//    character was begun by an earlier token, and its prefix was already checked (prompts end on character boundaries).
-//  * Invalid bytes (stray continuation bytes mid-token, F5–FF, truncated sequence mid-token): no character.
-//    Overlong encodings are treated like their value (they do not occur in the vocabulary; banned when in doubt).
+//  * Vollständige Zeichen im Token: gesperrt, wenn der Codepunkt in IsCjk liegt.
+//  * Unvollständige Folge am Token-Ende (Leitbyte, ggf. mit Folgebytes, Rest steht im nächsten Token): gesperrt, wenn
+//    IRGENDEINE Ergänzung ein CJK-Zeichen ergibt (Bereich der möglichen Codepunkte schneidet einen CJK-Bereich).
+//    Damit kann ein CJK-Zeichen auch nicht aus Byte-Stücken entstehen: jedes über Tokens verteilte Zeichen beginnt
+//    mit einem Token, das auf ein Präfix dieses Zeichens endet – und das ist gesperrt. Folge: die einzelnen Leitbytes
+//    E1 (Hangul-Jamo), E2 (CJK-Radikale ab U+2E80), E3–ED, EF (Vollbreite, Kompatibilitätsideogramme) und F0 (Ebenen
+//    2/3) sind gesperrt; längere Präfixe ohne CJK-Ergänzung (z. B. E2 80 = U+2000–203F, F0 9F = Emoji) bleiben frei.
+//    Zeichen dieser Blöcke erreicht das Modell weiter über ganze Tokens oder Zwei-Byte-Stücke (Byte-BPE hat für die
+//    häufigen Leit-/Folgebyte-Paare eigene Tokens); verloren gehen höchstens seltene Zeichen, die es nur über das
+//    einzelne Leitbyte gäbe – bewusst in Kauf genommen (lieber dicht als ein durchrutschendes CJK-Zeichen).
+//  * Folgebytes am Token-Anfang (Rest eines Zeichens aus dem vorigen Token): ohne Bedeutung, übersprungen – das
+//    Zeichen hat ein früheres Token begonnen, und dessen Präfix wurde schon geprüft (Prompts enden auf Zeichengrenzen).
+//  * Ungültige Bytes (verirrte Folgebytes mitten im Token, F5–FF, abgebrochene Folge mitten im Token): kein Zeichen.
+//    Überlange Kodierungen werden wie ihr Wert behandelt (kommen im Vokabular nicht vor; im Zweifel gesperrt).
 #ifndef TOBU_FNX_SCRIPTS_HPP_
 #define TOBU_FNX_SCRIPTS_HPP_
 
@@ -29,55 +29,55 @@
 namespace tobu::scripts {
 
 struct Range {
-  char32_t lo, hi;  // inclusive
+  char32_t lo, hi;  // einschließlich
 };
 
-// CJK blocks (Unicode 15/16), ascending. Not included: Yi (A000–A4CF), Yijing hexagrams (4DC0–4DFF), enclosed
-// ideographic supplement U+1F200 (emoji-like).
+// CJK-Blöcke (Unicode 15/16), aufsteigend. Nicht dabei: Yi (A000–A4CF), Yijing-Hexagramme (4DC0–4DFF), umschlossene
+// Ideogramm-Ergänzung U+1F200 (Emoji-artig).
 inline constexpr Range kCjk[] = {
     {0x1100, 0x11FF},    // Hangul Jamo
-    {0x2E80, 0x2EFF},    // CJK Radicals Supplement
-    {0x2F00, 0x2FDF},    // Kangxi Radicals
-    {0x2FF0, 0x2FFF},    // Ideographic Description Characters
-    {0x3000, 0x303F},    // CJK Symbols and Punctuation (incl. U+3000 ideographic space, 。「」)
+    {0x2E80, 0x2EFF},    // CJK-Radikale, Ergänzung
+    {0x2F00, 0x2FDF},    // Kangxi-Radikale
+    {0x2FF0, 0x2FFF},    // Ideographische Beschreibungszeichen
+    {0x3000, 0x303F},    // CJK-Symbole und -Satzzeichen (inkl. U+3000 ideographisches Leerzeichen, 。「」)
     {0x3040, 0x309F},    // Hiragana
     {0x30A0, 0x30FF},    // Katakana
     {0x3100, 0x312F},    // Bopomofo
-    {0x3130, 0x318F},    // Hangul Compatibility Jamo
+    {0x3130, 0x318F},    // Hangul-Kompatibilitäts-Jamo
     {0x3190, 0x319F},    // Kanbun
-    {0x31A0, 0x31BF},    // Bopomofo Extended
-    {0x31C0, 0x31EF},    // CJK Strokes
-    {0x31F0, 0x31FF},    // Katakana Phonetic Extensions
-    {0x3200, 0x32FF},    // Enclosed CJK Letters and Months
-    {0x3300, 0x33FF},    // CJK Compatibility
-    {0x3400, 0x4DBF},    // CJK Unified Ideographs Extension A
-    {0x4E00, 0x9FFF},    // CJK Unified Ideographs
-    {0xA960, 0xA97F},    // Hangul Jamo Extended-A
-    {0xAC00, 0xD7AF},    // Hangul Syllables
-    {0xD7B0, 0xD7FF},    // Hangul Jamo Extended-B
-    {0xF900, 0xFAFF},    // CJK Compatibility Ideographs
-    {0xFE10, 0xFE1F},    // Vertical Forms
-    {0xFE30, 0xFE4F},    // CJK Compatibility Forms
-    {0xFF00, 0xFFEF},    // Halfwidth and Fullwidth Forms (，：（）！ Ａ ｱ …)
-    {0x1AFF0, 0x1B16F},  // Kana: Extended-B, Supplement, Extended-A, Small Kana Extension
-    {0x20000, 0x3FFFF},  // Planes 2 and 3: CJK Extensions B–I, Compatibility Supplement
+    {0x31A0, 0x31BF},    // Bopomofo, erweitert
+    {0x31C0, 0x31EF},    // CJK-Striche
+    {0x31F0, 0x31FF},    // Katakana, phonetische Erweiterungen
+    {0x3200, 0x32FF},    // Umschlossene CJK-Zeichen und Monate
+    {0x3300, 0x33FF},    // CJK-Kompatibilität
+    {0x3400, 0x4DBF},    // CJK-Ideogramme, Erweiterung A
+    {0x4E00, 0x9FFF},    // CJK-Ideogramme
+    {0xA960, 0xA97F},    // Hangul Jamo, erweitert A
+    {0xAC00, 0xD7AF},    // Hangul-Silben
+    {0xD7B0, 0xD7FF},    // Hangul Jamo, erweitert B
+    {0xF900, 0xFAFF},    // CJK-Kompatibilitätsideogramme
+    {0xFE10, 0xFE1F},    // Vertikale Formen
+    {0xFE30, 0xFE4F},    // CJK-Kompatibilitätsformen
+    {0xFF00, 0xFFEF},    // Halbbreite und vollbreite Formen (，：（）！ Ａ ｱ …)
+    {0x1AFF0, 0x1B16F},  // Kana: Erweiterung B, Ergänzung, Erweiterung A, kleine Kana
+    {0x20000, 0x3FFFF},  // Ebenen 2 und 3: CJK-Erweiterungen B–I, Kompatibilitätsergänzung
 };
 
-/// Does the code point lie in a CJK block (Han, Kana, Hangul, Bopomofo, CJK punctuation, fullwidth)?
+/// Liegt der Codepunkt in einem CJK-Block (Han, Kana, Hangul, Bopomofo, CJK-Satzzeichen, Vollbreite)?
 [[nodiscard]] constexpr bool IsCjk(char32_t cp) noexcept {
   for (const auto& r : kCjk)
     if (cp >= r.lo && cp <= r.hi) return true;
   return false;
 }
 
-/// Does [lo, hi] intersect a CJK block?
+/// Schneidet [lo, hi] einen CJK-Block?
 [[nodiscard]] constexpr bool CjkIn(char32_t lo, char32_t hi) noexcept {
   for (const auto& r : kCjk)
     if (lo <= r.hi && r.lo <= hi) return true;
   return false;
 }
 
-/// Length of the UTF-8 sequence from its lead byte; 0 for continuation bytes (80–BF) and invalid lead bytes (C0, C1, F5–FF).
+/// Länge der UTF-8-Folge nach ihrem Leitbyte; 0 für Folgebytes (80–BF) und ungültige Leitbytes (C0, C1, F5–FF).
 [[nodiscard]] constexpr int SequenceLength(std::uint8_t lead) noexcept {
   if (lead < 0x80) return 1;
   if (lead < 0xC2) return 0;
@@ -89,8 +89,8 @@ inline constexpr Range kCjk[] = {
 
 [[nodiscard]] constexpr bool IsContinuation(std::uint8_t b) noexcept { return (b & 0xC0) == 0x80; }
 
-/// A prefix (lead byte + 0..len-2 continuation bytes) of a len-byte sequence: can it be completed to a CJK character?
-/// The missing continuation bytes range over 80..BF; the range of possible code points is checked against kCjk.
+/// Ein Präfix (Leitbyte + 0..len-2 Folgebytes) einer len-Byte-Folge: kann es zu einem CJK-Zeichen ergänzt werden?
+/// Die fehlenden Folgebytes laufen über 80..BF; der Bereich der möglichen Codepunkte wird gegen kCjk geprüft.
 [[nodiscard]] constexpr bool CjkCompletionPossible(const std::uint8_t* p, int have, int len) noexcept {
   const char32_t lead_bits = len == 2 ? 0x1F : len == 3 ? 0x0F : 0x07;
   char32_t v = p[0] & lead_bits;
@@ -101,15 +101,15 @@ inline constexpr Range kCjk[] = {
   return CjkIn(lo, hi);
 }
 
-/// Does the token text contain a CJK character or end in a prefix that can begin one? (Rules: see file header.)
+/// Enthält der Token-Text ein CJK-Zeichen oder endet er auf ein Präfix, das eines beginnen kann? (Regeln: Kopf.)
 [[nodiscard]] inline bool TokenHasCjk(std::string_view text) noexcept {
   const auto* b = reinterpret_cast<const std::uint8_t*>(text.data());
   const std::size_t n = text.size();
   std::size_t i = 0;
-  while (i < n && IsContinuation(b[i])) ++i;  // rest of a character from the previous token
+  while (i < n && IsContinuation(b[i])) ++i;  // Rest eines Zeichens aus dem vorigen Token
   while (i < n) {
     const int len = SequenceLength(b[i]);
-    if (len <= 1) {  // ASCII or invalid byte
+    if (len <= 1) {  // ASCII oder ungültiges Byte
       ++i;
       continue;
     }
@@ -122,13 +122,13 @@ inline constexpr Range kCjk[] = {
       i += static_cast<std::size_t>(len);
       continue;
     }
-    if (i + have == n) return CjkCompletionPossible(b + i, have, len);  // cut off at the token end
-    ++i;  // truncated sequence mid-token: no character
+    if (i + have == n) return CjkCompletionPossible(b + i, have, len);  // am Token-Ende abgeschnitten
+    ++i;  // abgebrochene Folge mitten im Token: kein Zeichen
   }
   return false;
 }
 
-/// Ban mask over the vocabulary: mask[id] = 1 if TokenHasCjk(text(id)). `count` = number of banned tokens.
+/// Sperrmaske über das Vokabular: mask[id] = 1, wenn TokenHasCjk(text(id)). `count` = Zahl der gesperrten Tokens.
 template<class TextOf>
 [[nodiscard]] std::vector<std::uint8_t> CjkMask(std::size_t vocab, TextOf&& text_of, std::size_t* count = nullptr) {
   std::vector<std::uint8_t> mask(vocab, 0);

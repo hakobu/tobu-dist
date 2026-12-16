@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <span>
 
 #include "mtp_costs.hpp"
@@ -51,9 +52,11 @@ struct MtpLengthState {
 class MtpLengthController {
 public:
   explicit MtpLengthController(std::uint32_t limit,
-                               std::uint32_t concurrency = 1)
+                               std::uint32_t concurrency = 1,
+                               bool qwen4_35b = false)
       : limit_(std::clamp(limit, 1U, kMaxMtpDraftTokens)),
-        concurrency_(std::clamp(concurrency, 1U, 8U)) {
+        concurrency_(std::clamp(concurrency, 1U, 8U)),
+        qwen4_35b_(qwen4_35b) {
     Reset();
   }
 
@@ -116,8 +119,19 @@ public:
         std::max<std::uint32_t>(state_.explored_depth, observed);
     if (accepted < drafted)
       state_.failed_depths |= 1U << accepted;
-    if (BestLength(limit_, context, concurrency, sampled_subset) == 0)
-      state_.retry_tokens = 16;
+    if (BestLength(limit_, context, concurrency, sampled_subset) == 0) {
+      static const std::uint32_t retry_tokens = [] {
+        const char* e = std::getenv("TOBU_FNX_MTP_RETRY_TOKENS");
+        if (e == nullptr || *e == '\0')
+          return 4U;
+        char* end = nullptr;
+        const unsigned long v = std::strtoul(e, &end, 10);
+        if (end == e || *end != '\0')
+          return 4U;
+        return static_cast<std::uint32_t>(std::clamp<unsigned long>(v, 1UL, 16UL));
+      }();
+      state_.retry_tokens = retry_tokens;
+    }
   }
 
   void ObserveArToken() noexcept {
@@ -167,7 +181,8 @@ private:
                                          std::uint32_t concurrency,
                                          bool sampled_subset) const noexcept {
     const auto costs = MtpCycleCosts(
-        context, concurrency == 0 ? concurrency_ : concurrency, sampled_subset);
+        context, concurrency == 0 ? concurrency_ : concurrency, sampled_subset,
+        qwen4_35b_);
     float survival = 1.0F;
     float expected_tokens = 1.0F;  // The sampled target anchor.
     float best_score = 1.0F;       // Ordinary target decoding.
@@ -192,6 +207,7 @@ private:
 
   std::uint32_t limit_;
   std::uint32_t concurrency_;
+  bool qwen4_35b_{false};
   MtpLengthState state_{};
 };
 
@@ -205,6 +221,8 @@ public:
     const MtpLengthController* acceptance;
     std::uint32_t budget;
   };
+
+  void SetQwen4(bool qwen4_35b) noexcept { qwen4_35b_ = qwen4_35b; }
 
   [[nodiscard]] std::uint32_t Choose(std::span<const Row> rows,
                                      std::uint32_t context) const noexcept {
@@ -228,7 +246,7 @@ public:
     // and the first usable sample can still contain lazy allocation work.
     if (stable && cell.samples[0] != 0 && cell.samples[1] < 2)
       return 1;
-    auto costs = MtpCycleCosts(context, rows.size());
+    auto costs = MtpCycleCosts(context, rows.size(), false, qwen4_35b_);
     const float scale = cell.samples[0] ? cell.ms[0] / costs[0] : 1.0F;
     for (unsigned width = 0; width <= cap; ++width)
       costs[width] =
@@ -321,6 +339,7 @@ private:
   std::size_t last_concurrency_{0};
   unsigned last_context_bin_{0};
   unsigned stable_cycles_{0};
+  bool qwen4_35b_{false};
 };
 
 }  // namespace gufo::models::flash_next_iq

@@ -1,12 +1,12 @@
-// Test of the script ban (tobu/scripts.hpp) without GPU, without model; runs with the system compiler:
+// Test der Schriften-Sperre (tobu/scripts.hpp) ohne GPU, ohne Modell – läuft mit dem System-Compiler:
 //
-//   clang++ -std=c++20 -Wall -Wextra -I engine \
-//     engine/tobu/test_scripts.cpp -o /tmp/test_scripts && /tmp/test_scripts
+//   clang++ -std=c++20 -Wall -Wextra -I editions/qwen38-flash-next-gfx1151/engine \
+//     editions/qwen38-flash-next-gfx1151/engine/tobu/test_scripts.cpp -o /tmp/test_scripts && /tmp/test_scripts
 //
-// Checks block boundaries of the classifier, whole tokens (CJK, Kana, Hangul, fullwidth vs. Latin, umlauts,
-// Cyrillic, Arabic, emoji, dash), byte pieces (prefixes at the token end, continuation bytes at the start), and that
-// every split of a CJK character into byte pieces is banned at at least one piece (exhaustive over all
-// CJK code points and all split points).
+// Prüft Blockgrenzen des Klassifikators, ganze Tokens (CJK, Kana, Hangul, Vollbreite gegen Latein, Umlaute,
+// Kyrillisch, Arabisch, Emoji, Gedankenstrich), Byte-Stücke (Präfixe am Token-Ende, Folgebytes am Anfang), und dass
+// jede Zerlegung eines CJK-Zeichens in Byte-Stücke an mindestens einem Stück gesperrt ist (vollständig über alle
+// CJK-Codepunkte und alle Schnittstellen).
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -48,7 +48,7 @@ bool Banned(const std::string& s) { return tobu::scripts::TokenHasCjk(s); }
 
 int main() {
   using tobu::scripts::IsCjk;
-  // 1. Classifier: block boundaries
+  // 1. Klassifikator: Blockgrenzen
   check(IsCjk(0x4E00) && IsCjk(0x9FFF) && !IsCjk(0x4DFF) && IsCjk(0x4DBF) && IsCjk(0x3400) && !IsCjk(0x4DC0),
         "1 Han: 4E00–9FFF, Ext A 3400–4DBF, Yijing 4DC0–4DFF frei");
   check(IsCjk(0x3000) && IsCjk(0x303F) && IsCjk(0x3002) && !IsCjk(0x2E7F),
@@ -68,7 +68,7 @@ int main() {
             !IsCjk(0x10FFFF),
         "1 frei: ASCII, ä, —, Kyrillisch, Arabisch, Thai, Vietnamesisch, Emoji, Yi, VS16");
 
-  // 2. Whole tokens
+  // 2. Ganze Tokens
   check(Banned("中") && Banned("中文") && Banned(" 的") && Banned("Hello世界") && Banned("。") && Banned("，") &&
             Banned("の") && Banned("カタカナ") && Banned("한국어") && Banned("ㄅ") && Banned("ｱ") && Banned("Ａ") &&
             Banned("𠀀") && Banned("：") && Banned("（"),
@@ -80,7 +80,7 @@ int main() {
         "2 frei: Latein, Umlaute, Gedankenstrich, Anführung, Kyrillisch, Arabisch, Thai, Vietnamesisch, Emoji, "
         "BOM, U+FFFD, Spezial-Token, Pfeil, Euro");
 
-  // 3. Byte pieces
+  // 3. Byte-Stücke
   check(Banned("\xE4") && Banned("\xE4\xB8") && Banned("ab\xE5") && Banned("x\xE5\x8F") && Banned("\xEA") &&
             Banned("\xEB") && Banned("\xED") && Banned("\xE3") && Banned("\xE9\xBF"),
         "3 Präfix am Ende, nur CJK-Ergänzungen (E3–E9, EA–ED): gesperrt");
@@ -96,19 +96,19 @@ int main() {
   check(!Banned("a\x80" "b") && !Banned("\xFF\xFE") && !Banned("\xE4x") && !Banned("\xC0\xAF"),
         "3 ungültige Bytes mitten im Token: kein Zeichen");
 
-  // 4. Every split of every CJK character: the piece with the start of the character is banned (exhaustive).
+  // 4. Jede Zerlegung jedes CJK-Zeichens: das Stück mit dem Anfang des Zeichens ist gesperrt (vollständig).
   long chars = 0, leaks = 0;
   for (char32_t cp = 0x80; cp <= 0x3FFFF; ++cp) {
     if ((cp >= 0xD800 && cp <= 0xDFFF) || !IsCjk(cp)) continue;
     ++chars;
     const std::string u = Utf8(cp);
     for (std::size_t cut = 1; cut <= u.size(); ++cut) {
-      // Piece: arbitrary ASCII lead-in + the first `cut` bytes of the character (rest in the next token)
+      // Stück: beliebiger ASCII-Vorlauf + die ersten `cut` Bytes des Zeichens (Rest im nächsten Token)
       if (!Banned("ab" + u.substr(0, cut))) ++leaks;
     }
   }
   check(chars > 100000 && leaks == 0, "4 jedes Präfix jedes CJK-Zeichens gesperrt (alle Zerlegungen)");
-  // Counter-check: characters outside whose prefixes have no CJK completion stay free
+  // Gegenprobe: Zeichen außerhalb, deren Präfixe keine CJK-Ergänzung haben, bleiben frei
   long free_ok = 0, free_all = 0;
   for (char32_t cp : {U'ä', U'—', U'€', U'→', U'ệ', U'😀', U'Ж', U'ا'}) {
     const std::string u = Utf8(cp);
@@ -117,7 +117,7 @@ int main() {
   }
   check(free_ok == free_all, "4 ganze Nicht-CJK-Zeichen frei");
 
-  // 5. Mask over a toy vocabulary
+  // 5. Maske über ein Spielzeug-Vokabular
   const std::vector<std::string> vocab = {"a", "中", "\xE4", " the", "，", "\xE2\x80", "😀", "\xB8\xAD"};
   std::size_t count = 0;
   const auto mask = tobu::scripts::CjkMask(vocab.size(), [&](std::size_t id) { return vocab[id]; }, &count);

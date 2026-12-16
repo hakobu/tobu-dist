@@ -336,7 +336,7 @@ bool SamplingConfig::uses_random_sampling() const noexcept {
 }
 
 bool SamplingConfig::can_use_unmodified_argmax() const noexcept {
-  return !constraint && !reasoning_budget && !banned &&  // tobu: ban
+  return !constraint && !reasoning_budget && !banned &&  // tobu: Sperre
          temperature == 0.0F && !penalties_enabled();
 }
 
@@ -347,17 +347,15 @@ bool SamplerState::CanSelectArgmax(TokenId token,
   if (pending_sample_ || config_.temperature != 0.0F ||
       (!penalties_applied && config_.penalties_enabled()))
     return false;
-  // tobu: a banned argmax takes the host path (masked choice), like one forbidden by the grammar.
+  // tobu: ein gesperrtes Argmax nimmt der Host-Pfad (maskierte Wahl), wie ein von der Grammatik verbotenes.
   if (config_.is_banned(token))
     return false;
   if (!config_.constraint)
     return true;
   if (token >= config_.constraint->vocabulary->size())
     throw std::out_of_range("target argmax exceeds the constraint vocabulary");
-  // Keep full masks for closed JSON outputs: subsequent sampled requests
-  // reuse them. Tool/prose grammars can reuse an already legal target argmax.
-  return !config_.constraint->grammar->stop_only_when_complete_ &&
-         config_.constraint->vocabulary->Allows(*config_.constraint->grammar,
+  // tobu (TOB-71): auch geschlossene JSON-Ausgaben (Schema) prüfen nur das Token; Gufo baute dort je Zeile die Maske.
+  return config_.constraint->vocabulary->Allows(*config_.constraint->grammar,
                                                 constraint_state_, token);
 }
 
@@ -527,7 +525,7 @@ SamplingDistribution BuildDistribution(
     std::span<const TokenId> prompt_tokens,
     std::span<const TokenId> generated_tokens) {
   if (config.constraint || config.reasoning_budget ||
-      config.banned) {  // tobu: ban
+      config.banned) {  // tobu: Sperre
     SamplerState sampler(config, prompt_tokens);
     sampler.Accept(generated_tokens);
     return sampler.Distribution(logits);
@@ -613,7 +611,7 @@ SamplerState SamplerState::WithoutConstraint() const {
   return copy;
 }
 
-// tobu: script ban
+// tobu: Schriften-Sperre
 SamplerState SamplerState::WithoutBan() const {
   auto copy = *this;
   copy.config_.banned.reset();
@@ -631,8 +629,8 @@ bool SamplerState::CompactCandidatesCover(
   for (const auto& candidate : candidates) {
     if (!std::isfinite(candidate.value) || config_.is_banned(candidate.token))
       continue;
-    // The GPU always supplies penalized tokens; only unpenalized ones are
-    // guaranteed to beat every omitted token.
+    // Gestrafte Tokens liefert die GPU immer mit; nur ungestrafte schlagen
+    // sicher jedes ausgelassene Token.
     const auto found = std::ranges::lower_bound(penalty_counts_, candidate.token,
                                                 {}, &TokenPenalty::token);
     if (found != penalty_counts_.end() && found->token == candidate.token)
@@ -647,7 +645,7 @@ std::vector<float> SamplerState::BannedLogits(
     std::span<const float> logits, std::span<const TokenId> ids) const {
   if (!ids.empty() && ids.size() != logits.size())
     throw std::invalid_argument("compact logits and token IDs differ in size");
-  // Grammar mask only if it restricts (NeedsConstraintMask creates it).
+  // Grammatik-Maske nur, wenn sie einschränkt (NeedsConstraintMask legt sie an).
   const std::vector<std::uint8_t>* grammar =
       config_.constraint && NeedsConstraintMask() ? constraint_mask_.get()
                                                   : nullptr;
@@ -661,14 +659,14 @@ std::vector<float> SamplerState::BannedLogits(
       any = grammar == nullptr || (token < grammar->size() && (*grammar)[token]);
   }
   if (!any)
-    allowed.clear();  // forced takes precedence: the row applies without the ban
+    allowed.clear();  // erzwungen geht vor: die Zeile gilt ohne Sperre
   return allowed;
 }
 
 TokenId SamplerState::Greedy(std::span<const float> logits) const {
   const auto token = SampleGreedy(logits);
   if (!config_.is_banned(token))
-    return token;  // an allowed winner is also the winner among the allowed ones
+    return token;  // ein erlaubter Sieger ist auch der Sieger unter den erlaubten
   const auto allowed = BannedLogits(logits);
   return allowed.empty() ? token : SampleGreedy(allowed);
 }
@@ -694,6 +692,21 @@ bool SamplerState::NeedsConstraintMask() const {
         *constraint_mask_, [](auto value) { return value == 0; });
   }
   return constraint_restricts_;
+}
+
+bool SamplerState::ConstraintPermissive() const {
+  if (ForcedToken())
+    return false;
+  if (!config_.constraint)
+    return true;
+  const auto& g = *config_.constraint->grammar;
+  if (g.InReasoning(constraint_state_))
+    return true;
+  for (const unsigned char b : {'a', ' ', '_', '0', '>'}) {
+    if (g.Advance(constraint_state_, b).empty())
+      return false;
+  }
+  return true;
 }
 
 std::vector<float> SamplerState::ConstrainedLogits(
@@ -868,8 +881,8 @@ SamplingDistribution SamplerState::Distribution(
       throw std::invalid_argument("forced token exceeds vocabulary");
     return SamplingDistribution({{*forced, 1.0}}, 1.0);
   }
-  // tobu: script ban. Greedy picks by itself below (Greedy/ConstrainedGreedy, without a copy, as long as the winner
-  // is allowed); sampling works on the row with −inf for banned tokens, without applying the ban again.
+  // tobu: Schriften-Sperre. Greedy wählt unten selbst (Greedy/ConstrainedGreedy, ohne Kopie, solange der Sieger
+  // erlaubt ist); Sampling rechnet auf der Zeile mit −inf für gesperrte Tokens, ohne die Sperre erneut anzuwenden.
   if (config_.banned && config_.temperature != 0) {
     const auto allowed = BannedLogits(logits);
     if (!allowed.empty())
@@ -887,7 +900,7 @@ SamplingDistribution SamplerState::Distribution(
   if (logits.empty() || logits.size() > std::numeric_limits<TokenId>::max())
     throw std::invalid_argument("invalid sampling vocabulary size");
   if (config_.temperature == 0)
-    return SamplingDistribution({{Greedy(logits), 1.0}}, 1.0);  // tobu: ban
+    return SamplingDistribution({{Greedy(logits), 1.0}}, 1.0);  // tobu: Sperre
   const bool needs_floor = config_.min_p > 0 && config_.min_keep > 1;
   if (config_.top_k == 0 && config_.top_p == 1 && !needs_floor)
     return LinearDistribution(logits);
@@ -913,14 +926,14 @@ SamplingDistribution SamplerState::DistributionFromCandidates(
   config_.Validate();
   if (config_.temperature <= 0 || config_.top_k <= 0 || NeedsConstraintMask())
     throw std::invalid_argument("compact target requires unconstrained top-k");
-  if (!CompactCandidatesCover(logits))  // tobu: the ban would leave the top-k incomplete
+  if (!CompactCandidatesCover(logits))  // tobu: Sperre ließe die Top-k unvollständig
     throw std::invalid_argument("compact target lacks allowed candidates");
   auto working = *this;
   auto& candidates = working.candidate_scratch_;
   candidates.reserve(logits.size());
   for (const auto& candidate : logits) {
     if (!std::isfinite(candidate.value) ||
-        config_.is_banned(candidate.token))  // tobu: ban
+        config_.is_banned(candidate.token))  // tobu: Sperre
       continue;
     const double adjusted = AdjustedLogit(candidate.token, candidate.value);
     if (!std::isfinite(adjusted))
@@ -955,8 +968,8 @@ SamplingDistribution SamplerState::Distribution(
     unforced.reasoning_phase_ = ReasoningPhase::kOff;
     return unforced.Distribution(logits, token_ids);
   }
-  // tobu: script ban on the candidates (MTP draft). If it forbids all of them, the draft proposes unbanned;
-  // the target distribution (with the ban) rejects and corrects.
+  // tobu: Schriften-Sperre auf den Kandidaten (MTP-Entwurf). Verbietet sie alle, schlägt der Entwurf ungesperrt
+  // vor; die Zielverteilung (mit Sperre) lehnt ab und korrigiert.
   if (config_.banned) {
     const auto allowed = BannedLogits(logits, token_ids);
     return allowed.empty() ? WithoutBan().Distribution(logits, token_ids)
@@ -1015,13 +1028,23 @@ TokenId SamplerState::Sample(std::span<const float> logits) {
     pending_sample_.reset();
     return token;
   }
+  // tobu (TOB-71): ist der freie Sieger nach der Grammatik erlaubt, ist er auch der Sieger unter den erlaubten (gleiche
+  // Reihenfolge bei Gleichstand). Dann braucht das Token keine Maske über das ganze Vokabular (gemessen 1 bis 11 ms je
+  // Runde bei Werkzeugen); die Prüfung geht nur über die Bytes dieses Tokens, wie bei den Prüfzeilen einer Entwurfsrunde.
+  if (config_.constraint && config_.temperature == 0.0F &&
+      !config_.penalties_enabled() &&
+      logits.size() == config_.constraint->vocabulary->size()) {
+    const auto token = Greedy(logits);
+    if (CanSelectArgmax(token))
+      return token;
+  }
   if (config_.constraint) {
     const auto distribution = Distribution(logits);
     return config_.temperature == 0 ? distribution.best_token()
                                     : distribution.Sample(&rng_state_);
   }
   if (config_.temperature == 0.0F) {
-    return Greedy(logits);  // tobu: ban (without a ban = SampleGreedy)
+    return Greedy(logits);  // tobu: Sperre (ohne Sperre = SampleGreedy)
   }
   return Distribution(logits).Sample(&rng_state_);
 }

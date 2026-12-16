@@ -1,4 +1,4 @@
-// Parts from llama.cpp/ggml (MIT, The ggml authors) via flash-next-iq-gufo-extension 9ce08ce (MIT); see THIRD_PARTY.md.
+// Parts from llama.cpp/ggml (MIT, The ggml authors) über flash-next-iq-gufo-extension 9ce08ce (MIT); see THIRD_PARTY.md.
 #pragma once
 #include "common.hpp"
 
@@ -31,6 +31,11 @@ void mul_mat_vec_dense_dispatch(const void* weights, ggml_type type,
                                 const block_q8_1* input, float* output, int k,
                                 int rows, int tokens, int input_stride,
                                 hipStream_t stream);
+void mul_mat_vec_dense_gated_dispatch(const void* gate, const void* up,
+                                      ggml_type type, const block_q8_1* input,
+                                      float* output, int k, int rows,
+                                      int tokens, int input_stride,
+                                      hipStream_t stream);
 void mul_mat_vec_moe_dispatch(const void* weights, ggml_type type,
                              const block_q8_1* input, const int32_t* ids, float* output,
                              int k, int rows, int tokens, int experts_used,

@@ -3,6 +3,7 @@
 #define GUFO_CORE_SPECULATIVE_PROMPT_LOOKUP_HPP_
 
 #include <algorithm>
+#include <array>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -48,6 +49,7 @@ public:
   static constexpr std::size_t kSampledMinMatch = 24;
   static constexpr std::size_t kMaxMatch = 64;
   static constexpr std::size_t kMaxCandidates = 16;
+  static constexpr std::size_t kSuffixMaxCandidates = 64;
   static constexpr std::size_t kResumeMinMatch = 5;
   /// A resumed copy continues at most this far past the last copy's end,
   /// or kResumeBack tokens before it (the output repeated a few tokens).
@@ -57,6 +59,17 @@ public:
   struct Match {
     std::size_t start{0};   ///< committed index of the first proposal
     std::size_t length{0};  ///< matched context tokens (>= kKeyTokens)
+  };
+
+  /// Frequency-weighted suffix rollout (arXiv:2411.04975 SuffixDecoding).
+  struct SuffixMatch {
+    std::array<TokenId, 64> tokens{};
+    std::array<float, 64> q{};
+    std::uint32_t count{0};
+    std::size_t start{0};
+    std::size_t length{0};
+    std::size_t support{0};
+    bool self_only{false};
   };
 
   /// Copy state the index cannot rebuild from the tokens. Session snapshots
@@ -151,6 +164,116 @@ public:
   /// Copies must end inside the indexed source, even when the query's
   /// committed history has grown beyond a sampled request's source boundary.
   [[nodiscard]] std::size_t IndexedTokens() const { return prev_.size(); }
+  [[nodiscard]] std::size_t RequestStart() const noexcept { return request_start_; }
+
+  /// Frequency-weighted longest-suffix rollout over up to kSuffixMaxCandidates occurrences.
+  /// Zero heap allocations; proposals depend only on committed + tail (lossless for T>0).
+  [[nodiscard]] SuffixMatch FindSuffix(std::span<const TokenId> committed,
+                                       std::span<const TokenId> tail,
+                                       std::size_t minimum,
+                                       std::size_t max_steps,
+                                       float min_q0,
+                                       float min_path_p,
+                                       bool allow_full_back = false,
+                                       bool prompt_only = false) const {
+    SuffixMatch out{};
+    const std::size_t context = committed.size() + tail.size();
+    const std::size_t available =
+        (allow_full_back || request_start_ == kNoResume)
+            ? context
+            : context - std::min(context, request_start_);
+    const std::size_t max_match = std::min(kMaxMatch, available);
+    if (max_match < std::max(minimum, kKeyTokens) || max_steps == 0)
+      return out;
+    const auto at = [&](std::size_t i) {
+      return i < committed.size() ? committed[i] : tail[i - committed.size()];
+    };
+    TokenId key_tokens[kKeyTokens];
+    for (std::size_t i = 0; i < kKeyTokens; ++i)
+      key_tokens[i] = at(context - kKeyTokens + i);
+    std::uint32_t end = head_.Find(Key(std::span<const TokenId>(key_tokens)));
+    std::array<std::uint32_t, kSuffixMaxCandidates> best_pos{};
+    std::size_t n_best = 0;
+    std::size_t best_len = 0;
+    for (std::size_t n = 0; n < kSuffixMaxCandidates && end != kNone; ++n) {
+      if (end < prev_.size() &&
+          (!prompt_only || request_start_ == kNoResume || end < request_start_)) {
+        std::size_t length = kKeyTokens;
+        while (length < max_match && end > length &&
+               committed[end - length - 1] == at(context - length - 1)) {
+          ++length;
+        }
+        const bool resumes = resume_ != kNoResume &&
+                             end + kResumeBack >= resume_ &&
+                             end <= resume_ + kResumeWindow;
+        const std::size_t req = resumes ? std::min(minimum, kResumeMinMatch) : minimum;
+        if (length >= req) {
+          if (length > best_len) {
+            best_len = length;
+            n_best = 0;
+            best_pos[n_best++] = end;
+          } else if (length == best_len && n_best < kSuffixMaxCandidates) {
+            best_pos[n_best++] = end;
+          }
+        }
+      }
+      end = prev_[end];
+    }
+    if (n_best == 0)
+      return out;
+    out.start = best_pos[0];
+    out.length = best_len;
+    out.support = n_best;
+    if (request_start_ != kNoResume) {
+      bool all_self = true;
+      for (std::size_t i = 0; i < n_best; ++i)
+        if (best_pos[i] < request_start_) { all_self = false; break; }
+      out.self_only = all_self;
+    }
+    std::array<std::uint32_t, kSuffixMaxCandidates> active = best_pos;
+    std::size_t n_act = n_best;
+    const std::size_t lim = std::min<std::size_t>(max_steps, 64);
+    float path_p = 1.0F;
+    for (std::size_t s = 0; s < lim && n_act > 0; ++s) {
+      std::array<TokenId, kSuffixMaxCandidates> uniq_tok{};
+      std::array<std::uint32_t, kSuffixMaxCandidates> uniq_cnt{};
+      std::size_t n_uniq = 0, valid = 0;
+      for (std::size_t i = 0; i < n_act; ++i) {
+        const std::size_t p = static_cast<std::size_t>(active[i]) + s;
+        if (p >= prev_.size()) continue;
+        const TokenId tok = committed[p];
+        ++valid;
+        std::size_t u = 0;
+        for (; u < n_uniq; ++u)
+          if (uniq_tok[u] == tok) { ++uniq_cnt[u]; break; }
+        if (u == n_uniq && n_uniq < kSuffixMaxCandidates) {
+          uniq_tok[n_uniq] = tok;
+          uniq_cnt[n_uniq] = 1;
+          ++n_uniq;
+        }
+      }
+      if (valid == 0) break;
+      std::size_t best_u = 0;
+      for (std::size_t u = 1; u < n_uniq; ++u)
+        if (uniq_cnt[u] > uniq_cnt[best_u]) best_u = u;
+      const float q = static_cast<float>(uniq_cnt[best_u]) / static_cast<float>(valid);
+      if (s == 0 && q < min_q0) break;
+      path_p *= q;
+      if (s > 0 && path_p < min_path_p) break;
+      const TokenId pick = uniq_tok[best_u];
+      out.tokens[s] = pick;
+      out.q[s] = q;
+      out.count = static_cast<std::uint32_t>(s + 1);
+      std::size_t next_act = 0;
+      for (std::size_t i = 0; i < n_act; ++i) {
+        const std::size_t p = static_cast<std::size_t>(active[i]) + s;
+        if (p < prev_.size() && committed[p] == pick)
+          active[next_act++] = active[i];
+      }
+      n_act = next_act;
+    }
+    return out;
+  }
 
   /// Best match for the context `committed` + `tail` among the indexed
   /// committed tokens, or a zero-length match. `tail` holds the uncommitted

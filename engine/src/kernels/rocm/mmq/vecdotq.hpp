@@ -1,4 +1,4 @@
-// Parts from llama.cpp/ggml (MIT, The ggml authors) via flash-next-iq-gufo-extension 9ce08ce (MIT); see THIRD_PARTY.md.
+// Parts from llama.cpp/ggml (MIT, The ggml authors) über flash-next-iq-gufo-extension 9ce08ce (MIT); see THIRD_PARTY.md.
 #pragma once
 
 #include "common.hpp"
@@ -62,7 +62,22 @@ static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
     const uint32_t p = __popc(v) & 1;
     const uint32_t s = v ^ p << 7;
     // broadcast over uint to allow for 0x08040201 / 0x80402010 as selectors
-    return s * 0x01010101;
+    return __builtin_amdgcn_perm(0, s, 0);
+}
+
+// Negate selected bytes of a packed 4xint8 positive grid word (each byte in [1, 127])
+// according to the 4-bit sign mask m4. Equivalent to __vsub4(g ^ signs, signs) without
+// RDNA3.5's emulated per-byte compare / saturated-sub sequences or quarter-rate v_mul_lo_u32.
+static __device__ __forceinline__ int apply_signs_pos4(const uint32_t g, const uint32_t m4) {
+    const uint32_t s_lo = __umul24(m4 & 0xFu, 0x00204081u) & 0x01010101u;
+    const uint32_t mask = __builtin_amdgcn_perm(0u, 0x0000FF00u, s_lo);
+    return static_cast<int>((g ^ mask) + s_lo);
+}
+
+// Subtract 32 from four packed unsigned 6-bit bytes (each byte in [0, 63]) producing
+// signed int8 bytes in [-32, 31], with zero cross-byte carry (max 63 + 96 = 159 < 256).
+static __device__ __forceinline__ int sub32_u6x4(const uint32_t x) {
+    return static_cast<int>((x + 0x60606060u) ^ 0x80808080u);
 }
 
 // VDR = vec dot ratio, how many contiguous integers each thread processes when the vec dot kernel is called
@@ -170,9 +185,9 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q5_1_q8_1_imp
         // Spread four high bits into separate bytes. Each nibble is at most
         // 15, so multiplication cannot carry into another selected bit.
         const unsigned lo =
-            ((static_cast<unsigned>(vh[i]) & 15u) * 0x00204081u) & 0x01010101u;
+            __umul24(static_cast<unsigned>(vh[i]) & 15u, 0x00204081u) & 0x01010101u;
         const unsigned hi =
-            (((static_cast<unsigned>(vh[i]) >> 16) & 15u) * 0x00204081u) &
+            __umul24((static_cast<unsigned>(vh[i]) >> 16) & 15u, 0x00204081u) &
             0x01010101u;
         const int vi0 = (vl[i] & 0x0F0F0F0F) | (lo << 4);
         sumi = ggml_hip_dp4a(vi0, u[2*i+0], sumi); // SIMD dot product of quantized values
@@ -476,8 +491,8 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_vmmq(
         const int dot1 = ggml_hip_dp4a(v1i, u[2*i+1], ggml_hip_dp4a(v0i, u[2*i+0], 0)); // SIMD dot product
         const int dot2 = ggml_hip_dp4a(0x01010101, u[2*i+1], ggml_hip_dp4a(0x01010101, u[2*i+0], 0)); // sum of u
 
-        sumf_d += d8[i] * (dot1 * sc[i]);
-        sumf_m += d8[i] * (dot2 * m[i]);  // multiply constant part of q4_K with sum of q8_1 values
+        sumf_d += d8[i] * __mul24(dot1, static_cast<int>(sc[i]));
+        sumf_m += d8[i] * __mul24(dot2, static_cast<int>(m[i]));  // multiply constant part of q4_K with sum of q8_1 values
     }
 
     const float2 dm4f = __half22float2(dm4);
@@ -538,8 +553,8 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(
         const int dot1 = ggml_hip_dp4a(v0i, u[2*i+0], ggml_hip_dp4a(v1i, u[2*i+1], 0)); // SIMD dot product
         const int dot2 = ggml_hip_dp4a(0x01010101, u[2*i+0], ggml_hip_dp4a(0x01010101, u[2*i+1], 0)); // sum of u
 
-        sumf_d += d8[i] * (dot1 * sc[i]);
-        sumf_m += d8[i] * (dot2 * m[i]);
+        sumf_d += d8[i] * __mul24(dot1, static_cast<int>(sc[i]));
+        sumf_m += d8[i] * __mul24(dot2, static_cast<int>(m[i]));
 
     }
 
@@ -594,9 +609,9 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(
 
         const int vih = ((vh >> (4*i)) << 4) & 0x30303030;
 
-        const int vi = __vsubss4((vil | vih), 0x20202020); // vi = (vil | vih) - 32
+        const int vi = sub32_u6x4(static_cast<uint32_t>(vil | vih)); // vi = (vil | vih) - 32
 
-        sumf += d8[i] * (ggml_hip_dp4a(vi, u[i], 0) * sc); // SIMD dot product
+        sumf += d8[i] * __mul24(ggml_hip_dp4a(vi, u[i], 0), sc); // SIMD dot product
     }
 
     return d*sumf;
@@ -1088,13 +1103,11 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
     int sumi1 = 0;
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
-        const int * grid_pos = (const int *)(iq2s_grid + (qs[l0/2] | ((qh << (8-l0)) & 0x300)));
+        const uint32_t * grid_pos = (const uint32_t *)(iq2s_grid + (qs[l0/2] | ((qh << (8-l0)) & 0x300)));
+        const uint32_t s8 = signs_packed_8[l0/2];
 
-        const int signs0 = __vcmpne4(((signs_packed_8[l0/2] & 0x03) << 7) | ((signs_packed_8[l0/2] & 0x0C) << 21), 0x00000000);
-        const int signs1 = __vcmpne4(((signs_packed_8[l0/2] & 0x30) << 3) | ((signs_packed_8[l0/2] & 0xC0) << 17), 0x00000000);
-
-        const int grid_l = __vsub4(grid_pos[0] ^ signs0, signs0);
-        const int grid_h = __vsub4(grid_pos[1] ^ signs1, signs1);
+        const int grid_l = apply_signs_pos4(grid_pos[0], s8);
+        const int grid_h = apply_signs_pos4(grid_pos[1], s8 >> 4);
 
         const int u0 = get_int_b4(bq8_1[iqs/2].qs, l0 + 0);
         const int u1 = get_int_b4(bq8_1[iqs/2].qs, l0 + 1);
@@ -1107,7 +1120,7 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
             sumi1 = ggml_hip_dp4a(grid_h, u1, sumi1);
         }
     }
-    const int sumi = (sumi0*ls0 + sumi1*ls1 + (sumi0 + sumi1)/2)/4;
+    const int sumi = (__mul24(sumi0, ls0) + __mul24(sumi1, ls1) + (sumi0 + sumi1)/2)/4;
 
     const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs/2].ds);
     return d * sumi;
@@ -1128,17 +1141,14 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
     int sumi = 0;
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
-        const int2 grid_pos = make_int2(iq3xxs_grid[q3[l0 + 0]], iq3xxs_grid[q3[l0 + 1]]);
-        const uint32_t signs = unpack_ksigns(aux32 >> (7*l0/2));
+        const uint2 grid_pos = make_uint2(iq3xxs_grid[q3[l0 + 0]], iq3xxs_grid[q3[l0 + 1]]);
+        const uint32_t v7 = (aux32 >> (7*l0/2)) & 0x7Fu;
+        const uint32_t m_hi = (v7 >> 4) | ((__popc(v7) & 1u) << 3);
 
-        const int signs0 = __vcmpne4(signs & 0x08040201, 0);
-        const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
-
+        const int grid_l = apply_signs_pos4(grid_pos.x, v7);
         const int u0 = get_int_b4(bq8_1[iqs/2].qs, l0 + 0);
 
-        const int signs1 = __vcmpne4(signs & 0x80402010, 0);
-        const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
-
+        const int grid_h = apply_signs_pos4(grid_pos.y, m_hi);
         const int u1 = get_int_b4(bq8_1[iqs/2].qs, l0 + 1);
 
         sumi = ggml_hip_dp4a(grid_l, u0, sumi);
@@ -1146,10 +1156,96 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
     }
 
     const int ls = aux32 >> 28;
-    sumi = (ls*sumi + sumi/2)/2;
+    sumi = (__mul24(ls, sumi) + sumi/2)/2;
     const float d = __half2float(bq3->d) * __low2float(bq8_1[iqs/2].ds);
     return d * sumi;
 }
+
+// tobu (decode-once): decode one IQ3_XXS/IQ2_S fragment of an MMVQ lane once (signed grid, scales, d) and reuse it
+// for all grouped inputs. Dot runs the same integer steps in the same order as vec_dot_iq3_xxs_q8_1 /
+// vec_dot_iq2_s_q8_1 and returns `d * sumi` in the same form (no barrier: contraction with the caller's sum stays as
+// with the original call).
+struct Iq3xxsMoeFragment {
+  int grid[8];
+  int ls;
+  float dw;
+
+  __device__ __forceinline__ Iq3xxsMoeFragment(const void* weights, int block, int iqs) {
+    const auto* bq3 = static_cast<const block_iq3_xxs*>(weights) + block;
+    const int2 q3_packed = make_int2(get_int_b2(bq3->qs, iqs), get_int_b2(bq3->qs, iqs + 1));
+    const auto* q3 = reinterpret_cast<const uint8_t*>(&q3_packed);
+    const uint32_t aux32 = get_int_b2(bq3->qs, QK_K / 16 + iqs / 2);
+#pragma unroll
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+      const uint2 grid_pos = make_uint2(iq3xxs_grid[q3[l0 + 0]], iq3xxs_grid[q3[l0 + 1]]);
+      const uint32_t v7 = (aux32 >> (7 * l0 / 2)) & 0x7Fu;
+      const uint32_t m_hi = (v7 >> 4) | ((__popc(v7) & 1u) << 3);
+      grid[l0 + 0] = apply_signs_pos4(grid_pos.x, v7);
+      grid[l0 + 1] = apply_signs_pos4(grid_pos.y, m_hi);
+    }
+    ls = aux32 >> 28;
+    dw = __half2float(bq3->d);
+  }
+
+  __device__ __forceinline__ float Dot(const block_q8_1* bq8_1, int iqs) const {
+    int sumi = 0;
+#pragma unroll
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+      const int u0 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 0);
+      const int u1 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 1);
+      sumi = ggml_hip_dp4a(grid[l0 + 0], u0, sumi);
+      sumi = ggml_hip_dp4a(grid[l0 + 1], u1, sumi);
+    }
+    sumi = (__mul24(ls, sumi) + sumi / 2) / 2;
+    const float d = dw * __low2float(bq8_1[iqs / 2].ds);
+    return d * sumi;
+  }
+};
+
+struct Iq2sMoeFragment {
+  int grid[8];
+  int ls0, ls1;
+  float dw;
+
+  __device__ __forceinline__ Iq2sMoeFragment(const void* weights, int block, int iqs) {
+    const auto* bq2 = static_cast<const block_iq2_s*>(weights) + block;
+    const int qs_packed = get_int_b2(bq2->qs, iqs / 2);
+    const auto* qs = reinterpret_cast<const uint8_t*>(&qs_packed);
+    const int qh = bq2->qh[iqs / 2];
+    const int signs_packed_32 = get_int_b2(bq2->qs, QK_K / 32 + iqs / 2);
+    const auto* signs_packed_8 = reinterpret_cast<const uint8_t*>(&signs_packed_32);
+    ls0 = bq2->scales[iqs / 2] & 0x0F;
+    ls1 = bq2->scales[iqs / 2] >> 4;
+#pragma unroll
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+      const uint32_t* grid_pos = (const uint32_t*)(iq2s_grid + (qs[l0 / 2] | ((qh << (8 - l0)) & 0x300)));
+      const uint32_t s8 = signs_packed_8[l0 / 2];
+      grid[l0 + 0] = apply_signs_pos4(grid_pos[0], s8);
+      grid[l0 + 1] = apply_signs_pos4(grid_pos[1], s8 >> 4);
+    }
+    dw = __half2float(bq2->d);
+  }
+
+  __device__ __forceinline__ float Dot(const block_q8_1* bq8_1, int iqs) const {
+    int sumi0 = 0;
+    int sumi1 = 0;
+#pragma unroll
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+      const int u0 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 0);
+      const int u1 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 1);
+      if (l0 < 4) {
+        sumi0 = ggml_hip_dp4a(grid[l0 + 0], u0, sumi0);
+        sumi0 = ggml_hip_dp4a(grid[l0 + 1], u1, sumi0);
+      } else {
+        sumi1 = ggml_hip_dp4a(grid[l0 + 0], u0, sumi1);
+        sumi1 = ggml_hip_dp4a(grid[l0 + 1], u1, sumi1);
+      }
+    }
+    const int sumi = (__mul24(sumi0, ls0) + __mul24(sumi1, ls1) + (sumi0 + sumi1) / 2) / 4;
+    const float d = dw * __low2float(bq8_1[iqs / 2].ds);
+    return d * sumi;
+  }
+};
 
 #define VDR_IQ3_S_Q8_1_MMVQ 2
 #define VDR_IQ3_S_Q8_1_MMQ  2
@@ -1175,17 +1271,12 @@ struct Iq3sMoeFragment {
         reinterpret_cast<const uint8_t*>(&signs_packed_32);
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
-      const int2 grid_pos =
-          make_int2(iq3s_grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
-                    iq3s_grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
-      const int signs0 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x03) << 7) |
-                                       ((signs_packed_8[l0 / 2] & 0x0C) << 21),
-                                   0x00000000);
-      const int signs1 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x30) << 3) |
-                                       ((signs_packed_8[l0 / 2] & 0xC0) << 17),
-                                   0x00000000);
-      grid[l0 + 0] = __vsub4(grid_pos.x ^ signs0, signs0);
-      grid[l0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
+      const uint2 grid_pos =
+          make_uint2(iq3s_grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
+                     iq3s_grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
+      const uint32_t s8 = signs_packed_8[l0 / 2];
+      grid[l0 + 0] = apply_signs_pos4(grid_pos.x, s8);
+      grid[l0 + 1] = apply_signs_pos4(grid_pos.y, s8 >> 4);
     }
     scale = 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
     d = __half2float(bq3->d);
@@ -1201,7 +1292,7 @@ struct Iq3sMoeFragment {
       sumi = ggml_hip_dp4a(grid[l0 + 0], u0, sumi);
       sumi = ggml_hip_dp4a(grid[l0 + 1], u1, sumi);
     }
-    sumi *= scale;
+    sumi = __mul24(sumi, scale);
     // Materialize both products: otherwise fast-math may fuse them into the
     // caller's sum differently once the fragment is hoisted out of a loop.
     float dd = d * __low2float(bq8_1[iqs / 2].ds);
@@ -1324,29 +1415,51 @@ static __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(
 #define VDR_IQ4_XS_Q8_1_MMVQ 4
 #define VDR_IQ4_XS_Q8_1_MMQ  4
 
-static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+// Decode each packed IQ4_XS fragment once when several tokens share an expert.
+// The single-input dot below uses this fragment too, and both products are
+// materialized, so batched inputs keep its bits under fast-math.
+struct Iq4xsMoeFragment {
+  int2 v[4];
+  int scale;
+  float d;
 
-    const block_iq4_xs * bq4 = (const block_iq4_xs *) vbq + kbx;
+  __device__ __forceinline__ Iq4xsMoeFragment(const void* weights, int block,
+                                              int iqs) {
+    const auto* bq4 = static_cast<const block_iq4_xs*>(weights) + block;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int aux_q4 = get_int_b4(bq4->qs, iqs + j);
+      v[j] = get_int_from_table_16(aux_q4, kvalues_iq4nl);
+    }
+    const int ls = ((bq4->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0F) |
+                   (((bq4->scales_h >> (iqs / 2)) & 0x03) << 4);
+    scale = ls - 32;
+    d = __half2float(bq4->d);
+  }
 
+  __device__ __forceinline__ float Dot(const block_q8_1* bq8_1,
+                                       int iqs) const {
+    const auto& x = bq8_1[iqs / 4];
     int sumi = 0;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        const int aux_q4 = get_int_b4(bq4->qs, iqs + j);
-        const int2 v = get_int_from_table_16(aux_q4, kvalues_iq4nl);
-
-        const int u0 = get_int_b4(bq8_1[iqs/4].qs, j + 0);
-        const int u1 = get_int_b4(bq8_1[iqs/4].qs, j + 4);
-
-        sumi = ggml_hip_dp4a(v.x, u0, sumi);
-        sumi = ggml_hip_dp4a(v.y, u1, sumi);
+      const int u0 = get_int_b4(x.qs, j + 0);
+      const int u1 = get_int_b4(x.qs, j + 4);
+      sumi = ggml_hip_dp4a(v[j].x, u0, sumi);
+      sumi = ggml_hip_dp4a(v[j].y, u1, sumi);
     }
+    sumi = __mul24(sumi, scale);
+    float dd = d * __low2float(x.ds);
+    asm volatile("" : "+v"(dd));
+    float product = dd * static_cast<float>(sumi);
+    asm volatile("" : "+v"(product));
+    return product;
+  }
+};
 
-    const int ls = ((bq4->scales_l[iqs/8] >> (iqs & 0x04)) & 0x0F) | (((bq4->scales_h >> (iqs/2)) & 0x03) << 4);
-    sumi *= ls - 32;
-
-    const float d = __half2float(bq4->d) * __low2float(bq8_1[iqs/4].ds);
-    return d * sumi;
+static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    return Iq4xsMoeFragment(vbq, kbx, iqs).Dot(bq8_1, iqs);
 }
 
 // Decode each packed weight fragment once when several requests use an
@@ -1382,5 +1495,53 @@ struct Q4MoeFragment {
     }
     const auto* sc = reinterpret_cast<const uint8_t*>(aux);
     return vec_dot_q4_K_q8_1_impl_vmmq(v, u, sc, sc + 2, dm, d8);
+  }
+};
+
+// Decode each packed Q5_K weight fragment once when several requests share an
+// expert (UD-Q4_K_XL). Bit-identical sum order to vec_dot_q5_K_q8_1.
+struct Q5kMoeFragment {
+  int vl[2];
+  int vh[2];
+  uint16_t aux[2];
+  half2 dm;
+
+  __device__ __forceinline__ Q5kMoeFragment(const void* weights, int block,
+                                            int iqs) {
+    const auto* w = static_cast<const block_q5_K*>(weights) + block;
+    const int offset = QR5_K * ((iqs / 2) / (QI8_1 / 2));
+    const auto* ql = reinterpret_cast<const int*>(
+        w->qs + 16 * offset + 4 * ((iqs / 2) % 4));
+    const auto* qh = reinterpret_cast<const int*>(w->qh + 4 * ((iqs / 2) % 4));
+    vl[0] = ql[0];
+    vl[1] = ql[4];
+    vh[0] = qh[0] >> offset;
+    vh[1] = qh[4] >> offset;
+    dm = w->dm;
+    const auto* scales = reinterpret_cast<const uint16_t*>(w->scales);
+    const int j = offset / 2;
+    if (j < 2) {
+      aux[0] = scales[j + 0] & 0x3f3f;
+      aux[1] = scales[j + 2] & 0x3f3f;
+    } else {
+      aux[0] = ((scales[j + 2] >> 0) & 0x0f0f) | ((scales[j - 2] & 0xc0c0) >> 2);
+      aux[1] = ((scales[j + 2] >> 4) & 0x0f0f) | ((scales[j - 0] & 0xc0c0) >> 2);
+    }
+  }
+
+  __device__ __forceinline__ float Dot(const block_q8_1* x, int iqs) const {
+    int u[2 * QR5_K];
+    float d8[QR5_K];
+    const int offset = QR5_K * ((iqs / 2) / (QI8_1 / 2));
+#pragma unroll
+    for (int i = 0; i < QR5_K; ++i) {
+      const auto* block = x + offset + i;
+      d8[i] = __low2float(block->ds);
+      const auto* q8 = reinterpret_cast<const int*>(block->qs) + ((iqs / 2) % 4);
+      u[2 * i + 0] = q8[0];
+      u[2 * i + 1] = q8[4];
+    }
+    const auto* sc = reinterpret_cast<const uint8_t*>(aux);
+    return vec_dot_q5_K_q8_1_impl_vmmq(vl, vh, u, sc, sc + 2, dm, d8);
   }
 };

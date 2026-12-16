@@ -8,13 +8,14 @@ function(_tobu_fnx_tests)
   if(NOT TOBU_FNX_TESTS)
     return()
   endif()
-  foreach(name routed_pair_iq_test routed_pair_iq_bench routed_down_iq_test routed_down_iq_bench)
+  foreach(name routed_pair_iq_test routed_pair_iq_bench routed_down_iq_test routed_down_iq_bench
+               q6k_dense_test)
     add_executable(tobu_fnx_${name} EXCLUDE_FROM_ALL ${CMAKE_CURRENT_SOURCE_DIR}/tests/${name}.cpp)
     target_link_libraries(tobu_fnx_${name} PRIVATE fnx_engine)
     target_compile_options(tobu_fnx_${name} PRIVATE -O2)
   endforeach()
   add_custom_target(tobu_fnx_tests DEPENDS tobu_fnx_routed_pair_iq_test tobu_fnx_routed_pair_iq_bench
-    tobu_fnx_routed_down_iq_test tobu_fnx_routed_down_iq_bench)
+    tobu_fnx_routed_down_iq_test tobu_fnx_routed_down_iq_bench tobu_fnx_q6k_dense_test)
 endfunction()
 # At the end of CMakeLists.txt: fnx_engine exists by then.
 cmake_language(DEFER CALL _tobu_fnx_tests)

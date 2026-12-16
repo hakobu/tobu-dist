@@ -1,0 +1,569 @@
+{
+  "description": "Qwen4-35B-A3B UD-Q4_K_XL official Dec-7 MTP sweep (Prod-Stack DFlash2 auto + MTP + SuffixDecoding and MTP-only), one Strix Halo, 85 W, greedy T=0, median of 3",
+  "data": {
+    "mtp_path": "mtp-Qwen4-35B-A3B-unsloth-dec7-Q8_0.gguf",
+    "arms": {
+      "mtp_d3_g75": {
+        "boot_s": 15.5,
+        "dflash": false,
+        "draft": 3,
+        "gate": 0.75,
+        "code": {
+          "tg_med": 119.93,
+          "tg_vals": [
+            119.94,
+            119.93,
+            118.64
+          ],
+          "acc_med": 3.242,
+          "sha256": "bae39d3a3a74",
+          "tool_ok": true
+        },
+        "prose": {
+          "tg_med": 84.24,
+          "tg_vals": [
+            85.06,
+            84.24,
+            84.1
+          ],
+          "acc_med": 2.116,
+          "sha256": "1aa749a33568",
+          "tool_ok": true
+        },
+        "cold_4k": {
+          "tg_med": 99.08,
+          "tg_vals": [
+            99.67,
+            99.08,
+            98.96
+          ],
+          "acc_med": 2.712,
+          "sha256": "43bc3825367f",
+          "tool_ok": true
+        },
+        "tool": {
+          "tg_med": 128.09,
+          "tg_vals": [
+            130.4,
+            128.09,
+            127.43
+          ],
+          "acc_med": 3.571,
+          "sha256": null,
+          "tool_ok": true
+        },
+        "geomean_tg": 106.41
+      },
+      "mtp_d4_g75": {
+        "boot_s": 15.5,
+        "dflash": false,
+        "draft": 4,
+        "gate": 0.75,
+        "code": {
+          "tg_med": 118.77,
+          "tg_vals": [
+            118.77,
+            118.87,
+            117.72
+          ],
+          "acc_med": 3.466,
+          "sha256": "bae39d3a3a74",
+          "tool_ok": true
+        },
+        "prose": {
+          "tg_med": 83.53,
+          "tg_vals": [
+            84.49,
+            83.4,
+            83.53
+          ],
+          "acc_med": 2.161,
+          "sha256": "1aa749a33568",
+          "tool_ok": true
+        },
+        "cold_4k": {
+          "tg_med": 99.16,
+          "tg_vals": [
+            100.13,
+            99.04,
+            99.16
+          ],
+          "acc_med": 2.857,
+          "sha256": "43bc3825367f",
+          "tool_ok": true
+        },
+        "tool": {
+          "tg_med": 151.05,
+          "tg_vals": [
+            154.66,
+            150.26,
+            151.05
+          ],
+          "acc_med": 5.0,
+          "sha256": null,
+          "tool_ok": true
+        },
+        "geomean_tg": 110.41
+      },
+      "mtp_d7_g60": {
+        "boot_s": 15.5,
+        "dflash": false,
+        "draft": 7,
+        "gate": 0.6,
+        "code": {
+          "tg_med": 121.21,
+          "tg_vals": [
+            123.58,
+            121.21,
+            121.14
+          ],
+          "acc_med": 4.277,
+          "sha256": "bae39d3a3a74",
+          "tool_ok": true
+        },
+        "prose": {
+          "tg_med": 78.84,
+          "tg_vals": [
+            79.95,
+            78.7,
+            78.84
+          ],
+          "acc_med": 2.258,
+          "sha256": "1aa749a33568",
+          "tool_ok": true
+        },
+        "cold_4k": {
+          "tg_med": 95.4,
+          "tg_vals": [
+            96.35,
+            95.4,
+            95.19
+          ],
+          "acc_med": 3.333,
+          "sha256": "43bc3825367f",
+          "tool_ok": true
+        },
+        "tool": {
+          "tg_med": 168.49,
+          "tg_vals": [
+            171.25,
+            167.69,
+            168.49
+          ],
+          "acc_med": 6.25,
+          "sha256": null,
+          "tool_ok": true
+        },
+        "geomean_tg": 111.33
+      },
+      "mtp_d7_g70": {
+        "boot_s": 15.5,
+        "dflash": false,
+        "draft": 7,
+        "gate": 0.7,
+        "code": {
+          "tg_med": 122.68,
+          "tg_vals": [
+            124.79,
+            122.54,
+            122.68
+          ],
+          "acc_med": 4.188,
+          "sha256": "bae39d3a3a74",
+          "tool_ok": true
+        },
+        "prose": {
+          "tg_med": 80.78,
+          "tg_vals": [
+            81.54,
+            80.78,
+            80.58
+          ],
+          "acc_med": 2.233,
+          "sha256": "1aa749a33568",
+          "tool_ok": true
+        },
+        "cold_4k": {
+          "tg_med": 93.63,
+          "tg_vals": [
+            94.67,
+            93.41,
+            93.63
+          ],
+          "acc_med": 3.137,
+          "sha256": "43bc3825367f",
+          "tool_ok": true
+        },
+        "tool": {
+          "tg_med": 168.42,
+          "tg_vals": [
+            169.59,
+            168.42,
+            167.47
+          ],
+          "acc_med": 6.25,
+          "sha256": null,
+          "tool_ok": true
+        },
+        "geomean_tg": 111.81
+      },
+      "mtp_d7_g75": {
+        "boot_s": 15.5,
+        "dflash": false,
+        "draft": 7,
+        "gate": 0.75,
+        "code": {
+          "tg_med": 121.16,
+          "tg_vals": [
+            123.03,
+            121.16,
+            120.86
+          ],
+          "acc_med": 4.02,
+          "sha256": "bae39d3a3a74",
+          "tool_ok": true
+        },
+        "prose": {
+          "tg_med": 75.14,
+          "tg_vals": [
+            75.8,
+            75.14,
+            74.99
+          ],
+          "acc_med": 2.217,
+          "sha256": "1aa749a33568",
+          "tool_ok": true
+        },
+        "cold_4k": {
+          "tg_med": 96.86,
+          "tg_vals": [
+            97.98,
+            96.72,
+            96.86
+          ],
+          "acc_med": 3.077,
+          "sha256": "43bc3825367f",
+          "tool_ok": true
+        },
+        "tool": {
+          "tg_med": 168.79,
+          "tg_vals": [
+            171.97,
+            167.9,
+            168.79
+          ],
+          "acc_med": 6.25,
+          "sha256": null,
+          "tool_ok": true
+        },
+        "geomean_tg": 110.45
+      },
+      "mtp_d7_g85": {
+        "boot_s": 16.0,
+        "dflash": false,
+        "draft": 7,
+        "gate": 0.85,
+        "code": {
+          "tg_med": 124.17,
+          "tg_vals": [
+            125.55,
+            124.17,
+            123.62
+          ],
+          "acc_med": 3.865,
+          "sha256": "bae39d3a3a74",
+          "tool_ok": true
+        },
+        "prose": {
+          "tg_med": 75.96,
+          "tg_vals": [
+            75.97,
+            75.96,
+            75.87
+          ],
+          "acc_med": 2.125,
+          "sha256": "1aa749a33568",
+          "tool_ok": true
+        },
+        "cold_4k": {
+          "tg_med": 100.17,
+          "tg_vals": [
+            101.14,
+            100.03,
+            100.17
+          ],
+          "acc_med": 3.077,
+          "sha256": "43bc3825367f",
+          "tool_ok": true
+        },
+        "tool": {
+          "tg_med": 166.99,
+          "tg_vals": [
+            170.2,
+            166.99,
+            166.56
+          ],
+          "acc_med": 6.25,
+          "sha256": null,
+          "tool_ok": true
+        },
+        "geomean_tg": 112.07
+      },
+      "mtp_d4_g85": {
+        "boot_s": 15.5,
+        "dflash": false,
+        "draft": 4,
+        "gate": 0.85,
+        "code": {
+          "tg_med": 116.41,
+          "tg_vals": [
+            116.41,
+            116.69,
+            114.77
+          ],
+          "acc_med": 3.242,
+          "sha256": "bae39d3a3a74",
+          "tool_ok": true
+        },
+        "prose": {
+          "tg_med": 84.47,
+          "tg_vals": [
+            84.83,
+            84.47,
+            84.04
+          ],
+          "acc_med": 2.072,
+          "sha256": "1aa749a33568",
+          "tool_ok": true
+        },
+        "cold_4k": {
+          "tg_med": 98.69,
+          "tg_vals": [
+            98.83,
+            98.69,
+            98.56
+          ],
+          "acc_med": 2.807,
+          "sha256": "43bc3825367f",
+          "tool_ok": true
+        },
+        "tool": {
+          "tg_med": 152.11,
+          "tg_vals": [
+            155.39,
+            151.52,
+            152.11
+          ],
+          "acc_med": 5.0,
+          "sha256": null,
+          "tool_ok": true
+        },
+        "geomean_tg": 110.23
+      },
+      "df_d7_g60": {
+        "boot_s": 15.5,
+        "dflash": true,
+        "draft": 7,
+        "gate": 0.6,
+        "code": {
+          "tg_med": 144.41,
+          "tg_vals": [
+            148.11,
+            144.41,
+            143.93
+          ],
+          "acc_med": 4.674,
+          "sha256": "bae39d3a3a74",
+          "tool_ok": true
+        },
+        "prose": {
+          "tg_med": 82.53,
+          "tg_vals": [
+            83.86,
+            82.53,
+            82.26
+          ],
+          "acc_med": 2.233,
+          "sha256": "1aa749a33568",
+          "tool_ok": true
+        },
+        "cold_4k": {
+          "tg_med": 95.7,
+          "tg_vals": [
+            97.12,
+            95.32,
+            95.7
+          ],
+          "acc_med": 3.265,
+          "sha256": "43bc3825367f",
+          "tool_ok": true
+        },
+        "tool": {
+          "tg_med": 152.35,
+          "tg_vals": [
+            156.22,
+            152.35,
+            151.47
+          ],
+          "acc_med": 5.0,
+          "sha256": null,
+          "tool_ok": true
+        },
+        "geomean_tg": 114.81
+      },
+      "df_d7_g70": {
+        "boot_s": 15.5,
+        "dflash": true,
+        "draft": 7,
+        "gate": 0.7,
+        "code": {
+          "tg_med": 145.11,
+          "tg_vals": [
+            148.71,
+            145.11,
+            144.42
+          ],
+          "acc_med": 4.674,
+          "sha256": "bae39d3a3a74",
+          "tool_ok": true
+        },
+        "prose": {
+          "tg_med": 84.25,
+          "tg_vals": [
+            85.28,
+            84.25,
+            84.05
+          ],
+          "acc_med": 2.233,
+          "sha256": "1aa749a33568",
+          "tool_ok": true
+        },
+        "cold_4k": {
+          "tg_med": 93.84,
+          "tg_vals": [
+            94.97,
+            93.84,
+            93.68
+          ],
+          "acc_med": 3.077,
+          "sha256": "43bc3825367f",
+          "tool_ok": true
+        },
+        "tool": {
+          "tg_med": 152.34,
+          "tg_vals": [
+            155.87,
+            152.34,
+            151.88
+          ],
+          "acc_med": 5.0,
+          "sha256": null,
+          "tool_ok": true
+        },
+        "geomean_tg": 114.98
+      },
+      "df_d7_g75": {
+        "boot_s": 15.5,
+        "dflash": true,
+        "draft": 7,
+        "gate": 0.75,
+        "code": {
+          "tg_med": 145.43,
+          "tg_vals": [
+            149.27,
+            145.43,
+            145.11
+          ],
+          "acc_med": 4.674,
+          "sha256": "bae39d3a3a74",
+          "tool_ok": true
+        },
+        "prose": {
+          "tg_med": 85.12,
+          "tg_vals": [
+            86.21,
+            85.12,
+            84.7
+          ],
+          "acc_med": 2.209,
+          "sha256": "1aa749a33568",
+          "tool_ok": true
+        },
+        "cold_4k": {
+          "tg_med": 96.07,
+          "tg_vals": [
+            96.14,
+            95.93,
+            96.07
+          ],
+          "acc_med": 3.019,
+          "sha256": "43bc3825367f",
+          "tool_ok": true
+        },
+        "tool": {
+          "tg_med": 152.48,
+          "tg_vals": [
+            155.39,
+            152.04,
+            152.48
+          ],
+          "acc_med": 5.0,
+          "sha256": null,
+          "tool_ok": true
+        },
+        "geomean_tg": 116.04
+      },
+      "df_d7_g85": {
+        "boot_s": 15.5,
+        "dflash": true,
+        "draft": 7,
+        "gate": 0.85,
+        "code": {
+          "tg_med": 139.35,
+          "tg_vals": [
+            142.26,
+            139.35,
+            138.7
+          ],
+          "acc_med": 4.37,
+          "sha256": "bae39d3a3a74",
+          "tool_ok": true
+        },
+        "prose": {
+          "tg_med": 85.19,
+          "tg_vals": [
+            86.36,
+            85.19,
+            85.15
+          ],
+          "acc_med": 2.185,
+          "sha256": "1aa749a33568",
+          "tool_ok": true
+        },
+        "cold_4k": {
+          "tg_med": 99.66,
+          "tg_vals": [
+            100.46,
+            99.15,
+            99.66
+          ],
+          "acc_med": 3.019,
+          "sha256": "43bc3825367f",
+          "tool_ok": true
+        },
+        "tool": {
+          "tg_med": 152.96,
+          "tg_vals": [
+            157.22,
+            152.87,
+            152.96
+          ],
+          "acc_med": 5.0,
+          "sha256": null,
+          "tool_ok": true
+        },
+        "geomean_tg": 115.98
+      }
+    }
+  }
+}

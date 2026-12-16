@@ -1,21 +1,21 @@
-# tobu (TOB-63): bit-identical build of tobu-fnx, independent of build and source directory (checksum across machines).
-# Included by build.sh via -DCMAKE_PROJECT_INCLUDE (runs right after project()). Deliberately not in CMakeLists.txt:
-# that file belongs to the state_id, and these flags change no kernel, only paths in debug info/__FILE__ and the CUID name.
+# tobu (TOB-63): bitgleicher Bau von tobu-fnx, unabhängig von Bau- und Quellordner (Prüfsumme über Rechner hinweg).
+# Eingebunden von build.sh über -DCMAKE_PROJECT_INCLUDE (läuft direkt nach project()). Bewusst nicht in CMakeLists.txt:
+# die gehört zur state_id, und diese Flags ändern keinen Kern, nur Pfade in Debug-Info/__FILE__ und den CUID-Namen.
 #
-# Causes of the difference between two build directories (b1/b2, same tree, same size, ~1.1 MB of differing bytes):
-#  1. DWARF (host and device code in the HIP offload bundle): DW_AT_comp_dir = build directory, file paths absolute.
-#     -> -ffile-prefix-map (debug info and __FILE__) to fixed names; the Clang driver passes it on to host and
-#        device compilation. If the bundle is compressed, a different path changes the whole bundle.
-#  2. HIP CUID (__hip_cuid_<id>, in host and device code): Clang derives it from the source path + all arguments,
-#     i.e. also from the absolute paths of the prefix maps. -> fixed -cuid per source from the relative path.
-#  3. -grecord-command-line would embed the command line (with paths) -> explicitly off.
-# No __DATE__/__TIME__ in the sources; SOURCE_DATE_EPOCH is therefore not needed.
-# Debugging: gdb "set substitute-path /tobu/engine <engine>" and "set substitute-path /tobu/build <build-dir>".
+# Ursachen der Abweichung zwischen zwei Bauordnern (b1/b2, gleicher Baum, gleiche Größe, ~1,1 MB andere Bytes):
+#  1. DWARF (Wirt und Gerätecode im HIP-Offload-Bündel): DW_AT_comp_dir = Bauordner, Dateipfade absolut.
+#     -> -ffile-prefix-map (Debug-Info und __FILE__) auf feste Namen; der Clang-Treiber reicht sie an Host- und
+#        Geräte-Übersetzung weiter. Ist das Bündel komprimiert, ändert ein anderer Pfad das ganze Bündel.
+#  2. HIP-CUID (__hip_cuid_<id>, im Wirt und im Gerätecode): Clang bildet sie aus Quellpfad + allen Argumenten,
+#     also auch aus den absoluten Pfaden der Prefix-Maps. -> feste -cuid je Quelle aus dem relativen Pfad.
+#  3. -grecord-command-line würde die Befehlszeile (mit Pfaden) einbetten -> ausdrücklich aus.
+# Kein __DATE__/__TIME__ in den Quellen; SOURCE_DATE_EPOCH ist damit nicht nötig.
+# Debuggen: gdb "set substitute-path /tobu/engine <engine>" und "set substitute-path /tobu/build <bauordner>".
 
 set(_tobu_repro_src "${CMAKE_CURRENT_SOURCE_DIR}")
 set(_tobu_repro_bin "${CMAKE_CURRENT_BINARY_DIR}")
-# Order: build directory last. Clang >= 17 takes the last matching map, older versions the longest; so with
-# build/ inside engine/ /tobu/build wins in both cases.
+# Reihenfolge: Bauordner zuletzt. Clang >= 17 nimmt die letzte passende Map, ältere die längste; so gewinnt bei
+# build/ innerhalb von engine/ in beiden Fällen /tobu/build.
 add_compile_options(
   "-ffile-prefix-map=${_tobu_repro_src}=/tobu/engine"
   "-ffile-prefix-map=${_tobu_repro_bin}=/tobu/build"
@@ -33,11 +33,11 @@ function(_tobu_repro_cuid)
       file(RELATIVE_PATH rel "${_tobu_repro_src}" "${abs}")
       string(MD5 h "${t}:${rel}")
       string(SUBSTRING "${h}" 0 16 h)
-      # Only for HIP compilations (CXX files stay untouched)
+      # Nur für HIP-Übersetzungen (CXX-Dateien bleiben unberührt)
       set_property(SOURCE "${abs}" DIRECTORY "${_tobu_repro_src}" APPEND PROPERTY COMPILE_OPTIONS
         "$<$<COMPILE_LANGUAGE:HIP>:-cuid=${h}>")
     endforeach()
   endforeach()
 endfunction()
-# Only at the end of CMakeLists.txt: by then all targets and their sources are fixed.
+# Erst am Ende von CMakeLists.txt: dann stehen alle Ziele und ihre Quellen fest.
 cmake_language(DEFER CALL _tobu_repro_cuid)

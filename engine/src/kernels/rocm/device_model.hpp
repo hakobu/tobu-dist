@@ -68,7 +68,7 @@ struct DeviceLayer {
 /// row the same way at any pass width. A separate 16-bit projection would
 /// take the library GEMM, whose sums depend on the pass width, and on the
 /// wide HC route it shares the half staging buffer with the mixed row.
-enum class HcInjectUpload { kCopy, kExpandQ8_0, kWidenBF16 };
+enum class HcInjectUpload { kCopy, kExpandQ8_0, kWidenBF16, kWidenF16 };
 
 [[nodiscard]] constexpr HcInjectUpload HcInjectUploadFor(
     core::GgmlType disk) noexcept {
@@ -77,6 +77,8 @@ enum class HcInjectUpload { kCopy, kExpandQ8_0, kWidenBF16 };
       return HcInjectUpload::kExpandQ8_0;
     case core::GgmlType::kBF16:
       return HcInjectUpload::kWidenBF16;
+    case core::GgmlType::kF16:
+      return HcInjectUpload::kWidenF16;
     default:
       return HcInjectUpload::kCopy;
   }
@@ -86,6 +88,10 @@ enum class HcInjectUpload { kCopy, kExpandQ8_0, kWidenBF16 };
 /// of an F32.
 void WidenBF16(const std::uint16_t* src, float* dst,
                std::size_t count) noexcept;
+
+/// Widens `count` IEEE-754 F16 values to F32 exactly.
+void WidenF16(const std::uint16_t* src, float* dst,
+              std::size_t count) noexcept;
 
 /// The trunk (and optionally the MTP draft block) uploaded to the GPU. The
 /// n-gram table is never uploaded: it is read from disk per token.
@@ -107,6 +113,17 @@ public:
   /// The leading output() rows the MTP draft head scores in place (see
   /// draft_vocab.hpp); empty when the draft projects the full vocabulary.
   const DeviceTensor& draft_output() const noexcept { return draft_output_; }
+  /// Tier-2 compacted Latin/German draft head ([0, prefix_rows) + static
+  /// Latin/special rows above prefix_rows). Empty when disabled.
+  const DeviceTensor& draft_latin_output() const noexcept {
+    return draft_latin_output_;
+  }
+  const std::int32_t* draft_latin_ids_dev() const noexcept {
+    return draft_latin_ids_dev_;
+  }
+  std::span<const std::int32_t> draft_latin_ids() const noexcept {
+    return draft_latin_ids_;
+  }
   /// Special tokens above the prefix: the first rows of each session's
   /// draft table.
   std::span<const std::int32_t> draft_specials() const noexcept {
@@ -124,6 +141,10 @@ public:
   [[nodiscard]] bool SetDraftVocab(std::uint32_t prefix_rows,
                                    std::vector<std::int32_t> specials,
                                    std::string* error_msg);
+  /// Packs output() rows [0, prefix_rows) followed by `latin_ids` (each unique
+  /// and in [prefix_rows, output_.rows)) into one contiguous Tier-2 draft head.
+  [[nodiscard]] bool SetDraftLatinVocab(std::vector<std::int32_t> latin_ids,
+                                        std::string* error_msg);
   const DeviceMixer& hc_head() const noexcept { return hc_head_; }
   const std::vector<DeviceLayer>& layers() const noexcept { return layers_; }
   [[nodiscard]] bool has_mtp() const noexcept { return has_mtp_; }
@@ -147,6 +168,9 @@ private:
   DeviceTensor output_;
   std::size_t output_bytes_{0};
   DeviceTensor draft_output_;
+  DeviceTensor draft_latin_output_;
+  std::int32_t* draft_latin_ids_dev_{nullptr};
+  std::vector<std::int32_t> draft_latin_ids_;
   std::vector<std::int32_t> draft_specials_;
   DeviceMixer hc_head_;
   std::vector<DeviceLayer> layers_;

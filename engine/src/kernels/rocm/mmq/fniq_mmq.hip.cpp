@@ -1,4 +1,4 @@
-// Parts from llama.cpp/ggml (MIT, The ggml authors) via flash-next-iq-gufo-extension 9ce08ce (MIT); see THIRD_PARTY.md.
+// Parts from llama.cpp/ggml (MIT, The ggml authors) über flash-next-iq-gufo-extension 9ce08ce (MIT); see THIRD_PARTY.md.
 // SPDX-License-Identifier: MIT
 // HIP adapters for the llama.cpp-derived quantized kernels. See VENDOR.md.
 #include "fniq_mmq_prelude.h"
@@ -376,6 +376,7 @@ static int moe_vector_projection(int weight_type, const void* W,
   constexpr const char* tag = "fniq_mmq_moe_vec";
   const auto type = static_cast<ggml_type>(weight_type);
   if (type != GGML_TYPE_Q4_K && type != GGML_TYPE_Q5_K &&
+      type != GGML_TYPE_Q6_K &&
       type != GGML_TYPE_Q5_1 && type != GGML_TYPE_Q8_0 &&
       type != GGML_TYPE_IQ3_S && type != GGML_TYPE_IQ4_NL &&
       type != GGML_TYPE_IQ4_XS && type != GGML_TYPE_IQ3_XXS &&
@@ -406,6 +407,7 @@ static int moe_vector_projection(int weight_type, const void* W,
     return -1;
   }
   const int max_gated_rows = type == GGML_TYPE_Q4_K ||
+                                     type == GGML_TYPE_Q5_K ||
                                      type == GGML_TYPE_IQ3_S ||
                                      type == GGML_TYPE_IQ4_XS ||
                                      type == GGML_TYPE_IQ3_XXS ||
@@ -436,11 +438,15 @@ static int moe_vector_projection(int weight_type, const void* W,
   // The down projection's slot rows are quantized in expert order, so the
   // slots that share an expert read its weights in the same block.
   const bool by_expert =
-      !gated && !W_b && !X_q8 &&
-      (type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q8_0 ||
-       type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q5_0 ||
-       type == GGML_TYPE_Q2_0) &&
-      K == 640 && n_expert_used == 1 && n_tokens > 1;
+      !gated && !W_b && !X_q8 && n_expert_used == 1 && n_tokens > 1 &&
+      (((type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q8_0 ||
+         type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q5_0 ||
+         type == GGML_TYPE_Q2_0) &&
+        (K == 640 || K == 512)) ||
+       ((type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_XS ||
+         type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
+         type == GGML_TYPE_Q6_K) &&
+        K == 512));
   const size_t group_bytes =
       by_expert ? 2 * size_t(n_tokens) * sizeof(int32_t)
       : gated && n_tokens > 1
@@ -594,6 +600,15 @@ extern "C" int fniq_mmq_q5_K_moe_raw(
                                             nullptr, nullptr);
 }
 
+extern "C" int fniq_mmq_q6_K_moe_raw(
+        const void * W, const float * X, const int32_t * ids, float * out,
+        int M, int K, int n_tokens, int n_experts, int n_expert_used,
+        hipStream_t stream) {
+    return fniq_mmq_moe_impl<GGML_TYPE_Q6_K>("fniq_mmq_q6_K_moe_raw", W, X, ids, out, M, K,
+                                            n_tokens, n_experts, n_expert_used, stream,
+                                            nullptr, nullptr);
+}
+
 extern "C" int fniq_mmq_iq3_s_moe_raw(
         const void * W, const float * X, const int32_t * ids, float * out,
         int M, int K, int n_tokens, int n_experts, int n_expert_used,
@@ -686,17 +701,17 @@ extern "C" int fniq_mmq_quantize_q8_1(
     return hipGetLastError() == hipSuccess ? 0 : -2;
 }
 
-// The 320-row HC down projection has too few waves to hide its long K
-// loads. Fetch two iterations together, retaining the MMVQ sum order.
-template<int tokens, bool grouped = false>
+// The narrow HC down projection (320x10240 or 256x8192) has too few waves to
+// hide its long K loads. Fetch two iterations together, retaining MMVQ order.
+template<int tokens, int kRows = 320, int kCols = 10240, bool grouped = false>
 __launch_bounds__(32) __global__ static void fniq_q8_hc_down_kernel(
         const block_q8_0* __restrict__ weights,
         const block_q8_1* __restrict__ input, float* __restrict__ output) {
-    constexpr int blocks = 10240 / QK8_0;
+    constexpr int blocks = kCols / QK8_0;
     constexpr int prefetch = 2;
     if constexpr (grouped) {
         input += size_t(blockIdx.y) * tokens * blocks;
-        output += size_t(blockIdx.y) * tokens * 320;
+        output += size_t(blockIdx.y) * tokens * kRows;
     }
     const int lane = threadIdx.x;
     const int part = (lane & 3) * 2;
@@ -746,7 +761,7 @@ __launch_bounds__(32) __global__ static void fniq_q8_hc_down_kernel(
 #pragma unroll
     for (int t = 0; t < tokens; ++t) {
         sum[t] = warp_reduce_sum<32>(sum[t]);
-        if (lane == 0) output[t * 320 + blockIdx.x] = sum[t];
+        if (lane == 0) output[t * kRows + blockIdx.x] = sum[t];
     }
 }
 
@@ -755,7 +770,8 @@ static int prepare_hc_down() {
     hipFuncAttributes attributes{};
     if (hipFuncGetAttributes(
             &attributes,
-            reinterpret_cast<const void*>(fniq_q8_hc_down_kernel<tokens, false>)) != hipSuccess)
+            reinterpret_cast<const void*>(
+                fniq_q8_hc_down_kernel<tokens, 320, 10240, false>)) != hipSuccess)
         return -2;
     if constexpr (tokens < MMVQ_MAX_BATCH_SIZE)
         return prepare_hc_down<tokens + 1>();
@@ -770,15 +786,16 @@ static int prepare_decode_kernels() {
     return status == 0 ? prepare_q8_decode() : status;
 }
 
-template<int tokens = 1>
+template<int tokens = 1, int kRows = 320, int kCols = 10240>
 static void launch_q8_hc_down(const void* weights, const void* input,
                               float* output, int rows, hipStream_t stream) {
     if (rows == tokens) {
-        fniq_q8_hc_down_kernel<tokens><<<320, 32, 0, stream>>>(
+        fniq_q8_hc_down_kernel<tokens, kRows, kCols, false><<<kRows, 32, 0, stream>>>(
             static_cast<const block_q8_0*>(weights),
             static_cast<const block_q8_1*>(input), output);
     } else if constexpr (tokens < MMVQ_MAX_BATCH_SIZE) {
-        launch_q8_hc_down<tokens + 1>(weights, input, output, rows, stream);
+        launch_q8_hc_down<tokens + 1, kRows, kCols>(weights, input, output, rows,
+                                                    stream);
     }
 }
 
@@ -786,27 +803,39 @@ extern "C" int fniq_mmq_q8_0_dense_vec_preq(const void* W, const void* W_gate,
                                            const void* X_q8, float* out_f32,
                                            int M, int N, int K,
                                            hipStream_t stream) {
-  const bool wide_matrix = K == 2560 && M >= 8192 && N <= 48;
+  const bool hidden_k = K == 2560 || K == 2048;
+  const bool hc_down = (M == 320 && K == 10240) || (M == 256 && K == 8192);
+  const bool hc_up = (K == 320 && M == 10240) || (K == 256 && M == 8192);
+  const bool wide_matrix = hidden_k && M >= 8192 && N <= 48;
   const bool grouped_matrix =
-      N > 48 && N % 32 == 0 &&
-      ((K == 2560 && M >= 1024) || (K == 320 && M == 10240));
+      N > 48 && N % 32 == 0 && ((hidden_k && M >= 1024) || hc_up);
   if (!W || !X_q8 || !out_f32 || M <= 0 || N <= 0 || K <= 0 || K % 32 != 0 ||
-      (N > 32 && !wide_matrix && !grouped_matrix &&
-       (M != 320 || K != 10240 || N % 8 != 0)) ||
+      (N > 32 && !wide_matrix && !grouped_matrix && (!hc_down || N % 8 != 0)) ||
       (N > MMVQ_MAX_BATCH_SIZE && W_gate)) {
     fprintf(stderr,
             "fniq_mmq_q8_0_dense_vec_preq: bad arguments M=%d N=%d K=%d\n", M, N,
             K);
     return -1;
   }
-  if (N <= MMVQ_MAX_BATCH_SIZE && M == 320 && K == 10240 && W_gate == nullptr) {
-    launch_q8_hc_down(W, X_q8, out_f32, N, stream);
+  if (N <= MMVQ_MAX_BATCH_SIZE && hc_down && W_gate == nullptr) {
+    if (M == 320)
+      launch_q8_hc_down<1, 320, 10240>(W, X_q8, out_f32, N, stream);
+    else
+      launch_q8_hc_down<1, 256, 8192>(W, X_q8, out_f32, N, stream);
     return hipGetLastError() == hipSuccess ? 0 : -3;
   }
-  if (N > MMVQ_MAX_BATCH_SIZE && N % 8 == 0 && M == 320 && K == 10240) {
-    fniq_q8_hc_down_kernel<8, true><<<dim3(320, N / 8), 32, 0, stream>>>(
-        static_cast<const block_q8_0*>(W),
-        static_cast<const block_q8_1*>(X_q8), out_f32);
+  if (N > MMVQ_MAX_BATCH_SIZE && N % 8 == 0 && hc_down) {
+    if (M == 320) {
+      fniq_q8_hc_down_kernel<8, 320, 10240, true>
+          <<<dim3(320, N / 8), 32, 0, stream>>>(
+              static_cast<const block_q8_0*>(W),
+              static_cast<const block_q8_1*>(X_q8), out_f32);
+    } else {
+      fniq_q8_hc_down_kernel<8, 256, 8192, true>
+          <<<dim3(256, N / 8), 32, 0, stream>>>(
+              static_cast<const block_q8_0*>(W),
+              static_cast<const block_q8_1*>(X_q8), out_f32);
+    }
     return hipGetLastError() == hipSuccess ? 0 : -3;
   }
   const int input_stride = GGML_PAD(K, MATRIX_ROW_PADDING) / QK8_1;
@@ -819,10 +848,11 @@ extern "C" int fniq_mmq_dense_vec_preq(int weight_type, const void* W,
                                       const void* X_q8, float* out_f32, int M,
                                       int N, int K, hipStream_t stream) {
   const auto type = static_cast<ggml_type>(weight_type);
+  const int max_n = type == GGML_TYPE_Q6_K ? 32 : MMVQ_MAX_BATCH_SIZE;
   if ((type != GGML_TYPE_Q6_K && type != GGML_TYPE_Q4_K &&
        type != GGML_TYPE_Q5_0) ||
       !W || !X_q8 || !out_f32 || M <= 0 || N <= 0 ||
-      N > MMVQ_MAX_BATCH_SIZE || K <= 0 || K % ggml_blck_size(type) != 0) {
+      N > max_n || K <= 0 || K % ggml_blck_size(type) != 0) {
     fprintf(stderr,
             "fniq_mmq_dense_vec_preq: bad arguments type=%d M=%d N=%d K=%d\n",
             weight_type, M, N, K);
@@ -831,6 +861,29 @@ extern "C" int fniq_mmq_dense_vec_preq(int weight_type, const void* W,
   const int input_stride = GGML_PAD(K, MATRIX_ROW_PADDING) / QK8_1;
   mul_mat_vec_dense_dispatch(W, type, static_cast<const block_q8_1*>(X_q8),
                              out_f32, K, M, N, input_stride, stream);
+  return hipGetLastError() == hipSuccess ? 0 : -3;
+}
+
+extern "C" int fniq_mmq_dense_gated_vec_preq(int weight_type,
+                                            const void* W_gate,
+                                            const void* W_up, const void* X_q8,
+                                            float* out_f32, int M, int N, int K,
+                                            hipStream_t stream) {
+  const auto type = static_cast<ggml_type>(weight_type);
+  if ((type != GGML_TYPE_Q6_K && type != GGML_TYPE_Q4_K &&
+       type != GGML_TYPE_Q5_0) ||
+      !W_gate || !W_up || !X_q8 || !out_f32 ||
+      M <= 0 || N <= 0 || N > MMVQ_MAX_BATCH_SIZE || K <= 0 ||
+      K % ggml_blck_size(type) != 0) {
+    fprintf(stderr,
+            "fniq_mmq_dense_gated_vec_preq: bad arguments type=%d M=%d N=%d K=%d\n",
+            weight_type, M, N, K);
+    return -1;
+  }
+  const int input_stride = GGML_PAD(K, MATRIX_ROW_PADDING) / QK8_1;
+  mul_mat_vec_dense_gated_dispatch(W_gate, W_up, type,
+                                   static_cast<const block_q8_1*>(X_q8),
+                                   out_f32, K, M, N, input_stride, stream);
   return hipGetLastError() == hipSuccess ? 0 : -3;
 }
 template void mul_mat_q_case<GGML_TYPE_Q8_0>(

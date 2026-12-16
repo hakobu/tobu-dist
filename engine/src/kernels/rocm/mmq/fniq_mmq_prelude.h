@@ -1,4 +1,4 @@
-// Parts from llama.cpp/ggml (MIT, The ggml authors) via flash-next-iq-gufo-extension 9ce08ce (MIT); see THIRD_PARTY.md.
+// Parts from llama.cpp/ggml (MIT, The ggml authors) über flash-next-iq-gufo-extension 9ce08ce (MIT); see THIRD_PARTY.md.
 // Every system header the vendored tier includes, pulled in at global scope
 // before the tier is wrapped in namespace fniq_mmq. The tier's own includes
 // then hit include guards, so its definitions land in the namespace while

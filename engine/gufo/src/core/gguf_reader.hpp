@@ -265,6 +265,10 @@ public:
   /// Inspects presence of vision encoder tensors
   [[nodiscard]] bool HasVisionTensors() const noexcept;
 
+  /// Advises the OS to evict page-cache pages for this file and all shards
+  /// after GPU upload on UMA systems.
+  void DropPageCache() const noexcept;
+
 private:
   GgufReader() = default;
 

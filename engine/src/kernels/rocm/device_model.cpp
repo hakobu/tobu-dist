@@ -5,10 +5,12 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstring>
 #include <gufo/ext/experimental/managed_alloc.hpp>
 #include <gufo/ext/experimental/weight_upload.hpp>
 #include <initializer_list>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -128,6 +130,7 @@ struct Uploader {
       case HcInjectUpload::kCopy:
         return Copy(t);
       case HcInjectUpload::kWidenBF16:
+      case HcInjectUpload::kWidenF16:
         return UploadWidened(t);
       case HcInjectUpload::kExpandQ8_0:
         break;
@@ -167,7 +170,11 @@ struct Uploader {
     allocations.push_back(f32);
     bytes += count * sizeof(float) + kTailMargin;
     std::vector<float> host(count);
-    WidenBF16(static_cast<const std::uint16_t*>(t.data), host.data(), count);
+    if (t.type == core::GgmlType::kF16) {
+      WidenF16(static_cast<const std::uint16_t*>(t.data), host.data(), count);
+    } else {
+      WidenBF16(static_cast<const std::uint16_t*>(t.data), host.data(), count);
+    }
     if (hipMemcpy(f32, host.data(), count * sizeof(float),
                   hipMemcpyHostToDevice) != hipSuccess ||
         hipMemset(static_cast<std::uint8_t*>(f32) + count * sizeof(float), 0,
@@ -326,7 +333,107 @@ struct Uploader {
     return d;
   }
 
+  /// Upstream gufo #1631 (e9e1da35, MIT): re-encode BF16 HC mixer matrices
+  /// (whose cols are whole 32-element blocks) as Q8_0 on the host at load time.
+  /// Halves memory traffic and unlocks one-launch HcMixQ8Fused decode and Q8_0
+  /// WMMA prefill for Qwen4-35B-A3B. Non-BF16 tensors (e.g. Flash-Next Q8_0)
+  /// pass through unchanged via Copy().
+  DeviceTensor CopyBf16AsQ8_0(const TensorRef& t) {
+    if (t.empty() || !ok) {
+      return {};
+    }
+    if (t.type != core::GgmlType::kBF16 || t.cols % 32 != 0) {
+      return Copy(t);
+    }
+    constexpr std::size_t kBlock = 32;
+    constexpr std::size_t kBlockBytes = 34;
+    const std::size_t rows = t.rows * t.experts;
+    const std::size_t blocks_per_row = t.cols / kBlock;
+    const std::size_t size = rows * blocks_per_row * kBlockBytes;
+    DeviceTensor d;
+    void* ptr = nullptr;
+    if (Allocate(&ptr, size + kTailMargin) != hipSuccess) {
+      Fail("device allocation failed for " + std::string(t.name) + " (" +
+           std::to_string(size) + " bytes)");
+      return d;
+    }
+    if (Measuring()) {
+      return d;
+    }
+    allocations.push_back(ptr);
+    bytes += size + kTailMargin;
+    std::vector<std::uint8_t> host(size);
+    const std::size_t src_row_bytes = t.cols * 2;
+    const auto* src = static_cast<const std::uint8_t*>(t.data);
+    const auto encode_rows = [&](std::size_t first, std::size_t last) {
+      std::vector<float> values(t.cols);
+      for (std::size_t r = first; r < last; ++r) {
+        std::uint8_t* out = host.data() + r * blocks_per_row * kBlockBytes;
+        const std::uint8_t* in = src + r * src_row_bytes;
+        WidenBF16(reinterpret_cast<const std::uint16_t*>(in), values.data(),
+                  t.cols);
+        for (std::size_t b = 0; b < blocks_per_row; ++b) {
+          const float* x = values.data() + b * kBlock;
+          float amax = 0.0F;
+          for (std::size_t j = 0; j < kBlock; ++j) {
+            amax = std::max(amax, std::fabs(x[j]));
+          }
+          const float scale = amax / 127.0F;
+          std::uint8_t* o = out + b * kBlockBytes;
+          const auto half = static_cast<_Float16>(scale);
+          const float qscale = static_cast<float>(half);
+          const float inverse =
+              (qscale > 0.0F && std::isfinite(1.0F / qscale)) ? (1.0F / qscale)
+                                                              : 0.0F;
+          std::memcpy(o, &half, 2);
+          auto* qs = reinterpret_cast<std::int8_t*>(o + 2);
+          for (std::size_t j = 0; j < kBlock; ++j) {
+            qs[j] = static_cast<std::int8_t>(
+                std::clamp<long>(std::lround(x[j] * inverse), -127L, 127L));
+          }
+        }
+      }
+    };
+    const std::size_t workers =
+        std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1, 16);
+    if (rows < 512 || workers == 1) {
+      encode_rows(0, rows);
+    } else {
+      std::vector<std::thread> pool;
+      const std::size_t chunk = (rows + workers - 1) / workers;
+      for (std::size_t w = 0; w < workers; ++w) {
+        const std::size_t lo = w * chunk;
+        const std::size_t hi = std::min(rows, lo + chunk);
+        if (lo < hi) pool.emplace_back(encode_rows, lo, hi);
+      }
+      for (auto& th : pool) th.join();
+    }
+    if (hipMemcpy(ptr, host.data(), size, hipMemcpyHostToDevice) != hipSuccess ||
+        hipMemset(static_cast<std::uint8_t*>(ptr) + size, 0, kTailMargin) !=
+            hipSuccess) {
+      Fail("upload failed for " + std::string(t.name));
+      return d;
+    }
+    d.data = ptr;
+    d.type = core::GgmlType::kQ8_0;
+    d.cols = static_cast<std::uint32_t>(t.cols);
+    d.rows = static_cast<std::uint32_t>(t.rows);
+    d.experts = static_cast<std::uint32_t>(t.experts);
+    if (t.experts == 1) {
+      max_q8_cols = std::max<std::size_t>(max_q8_cols, t.cols);
+    }
+    return d;
+  }
+
   DeviceMixer Mixer(const HcMixer& m) {
+    static const bool requant_bf16 = [] {
+      const char* e = std::getenv("TOBU_FNX_HC_Q8_REQUANT");
+      return e != nullptr && e[0] == '1';
+    }();
+    if (requant_bf16) {
+      return {Copy(m.norm), CopyBf16AsQ8_0(m.down), CopyBf16AsQ8_0(m.up),
+              CopyF32(m.inject)};
+    }
     return {Copy(m.norm), Copy(m.down), Copy(m.up), CopyF32(m.inject)};
   }
 
@@ -384,7 +491,7 @@ struct Uploader {
     d.ple_norm_key = Copy(l.ple_norm_key);
     d.ple_norm_query = Copy(l.ple_norm_query);
     d.ple_norm_conv = Copy(l.ple_norm_conv);
-    d.ple_conv1d = Copy(l.ple_conv1d);
+    d.ple_conv1d = CopyF32(l.ple_conv1d);
     d.router = Stack({&l.router, &l.shexp_gate_inp});
     d.ffn_gate_exps = Copy(l.ffn_gate_exps);
     d.ffn_up_exps = Copy(l.ffn_up_exps);
@@ -454,6 +561,68 @@ bool DeviceModel::SetDraftVocab(std::uint32_t prefix_rows,
   return true;
 }
 
+bool DeviceModel::SetDraftLatinVocab(std::vector<std::int32_t> latin_ids,
+                                     std::string* error_msg) {
+  const auto fail = [&](const std::string& message) {
+    if (error_msg != nullptr)
+      *error_msg = message;
+    return false;
+  };
+  if (draft_output_.empty() || output_.empty() || output_row_bytes() == 0)
+    return fail("draft latin vocabulary requires an active draft prefix");
+  if (latin_ids.empty())
+    return true;
+  const std::uint32_t prefix = draft_output_.rows;
+  if (prefix + latin_ids.size() >= output_.rows)
+    return true;  // no savings over full output head
+  for (const auto id : latin_ids) {
+    if (id < static_cast<std::int32_t>(prefix) ||
+        static_cast<std::uint32_t>(id) >= output_.rows)
+      return fail("draft latin token ID out of range");
+  }
+  const std::size_t row_bytes = output_row_bytes();
+  const std::uint32_t total_rows =
+      prefix + static_cast<std::uint32_t>(latin_ids.size());
+  const std::size_t weight_bytes =
+      static_cast<std::size_t>(total_rows) * row_bytes + kTailMargin;
+  const std::size_t ids_bytes = latin_ids.size() * sizeof(std::int32_t);
+  void* weights_dev = nullptr;
+  void* ids_dev = nullptr;
+  if (const hipError_t e = hip::AllocateDevice(&weights_dev, weight_bytes);
+      e != hipSuccess)
+    return fail(std::string("draft latin head alloc: ") + hipGetErrorString(e));
+  allocations_.push_back(weights_dev);
+  bytes_ += weight_bytes;
+  if (const hipError_t e = hip::AllocateDevice(&ids_dev, ids_bytes);
+      e != hipSuccess)
+    return fail(std::string("draft latin ids alloc: ") + hipGetErrorString(e));
+  allocations_.push_back(ids_dev);
+  bytes_ += ids_bytes;
+  if (const hipError_t e = hipMemcpy(ids_dev, latin_ids.data(), ids_bytes,
+                                     hipMemcpyHostToDevice);
+      e != hipSuccess)
+    return fail(std::string("draft latin ids copy: ") + hipGetErrorString(e));
+  if (const hipError_t e = hipMemcpy(weights_dev, output_.data,
+                                     static_cast<std::size_t>(prefix) * row_bytes,
+                                     hipMemcpyDeviceToDevice);
+      e != hipSuccess)
+    return fail(std::string("draft latin prefix copy: ") + hipGetErrorString(e));
+  GatherByteRows(output_.data,
+                 static_cast<std::uint8_t*>(weights_dev) +
+                     static_cast<std::size_t>(prefix) * row_bytes,
+                 static_cast<const std::int32_t*>(ids_dev),
+                 static_cast<std::uint32_t>(latin_ids.size()), row_bytes,
+                 nullptr);
+  if (const hipError_t e = hipStreamSynchronize(nullptr); e != hipSuccess)
+    return fail(std::string("draft latin gather: ") + hipGetErrorString(e));
+  draft_latin_output_ = output_;
+  draft_latin_output_.data = weights_dev;
+  draft_latin_output_.rows = total_rows;
+  draft_latin_ids_dev_ = static_cast<std::int32_t*>(ids_dev);
+  draft_latin_ids_ = std::move(latin_ids);
+  return true;
+}
+
 void WidenBF16(const std::uint16_t* src, float* dst,
                std::size_t count) noexcept {
   for (std::size_t i = 0; i < count; ++i) {
@@ -462,12 +631,43 @@ void WidenBF16(const std::uint16_t* src, float* dst,
   }
 }
 
+void WidenF16(const std::uint16_t* src, float* dst,
+              std::size_t count) noexcept {
+  for (std::size_t i = 0; i < count; ++i) {
+    const std::uint32_t h = src[i];
+    const std::uint32_t sign = (h & 0x8000u) << 16;
+    std::uint32_t exp = (h >> 10) & 0x1Fu;
+    std::uint32_t mant = h & 0x03FFu;
+    std::uint32_t bits = 0;
+    if (exp == 0) {
+      if (mant != 0) {
+        exp = 127 - 14;
+        while ((mant & 0x0400u) == 0) {
+          mant <<= 1;
+          --exp;
+        }
+        mant &= 0x03FFu;
+        bits = sign | (exp << 23) | (mant << 13);
+      } else {
+        bits = sign;
+      }
+    } else if (exp == 31) {
+      bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+      bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+    }
+    std::memcpy(dst + i, &bits, sizeof(float));
+  }
+}
+
 std::unique_ptr<DeviceModel> DeviceModel::Upload(
     const ModelWeights& w, const core::GgufReader& reader,
     const MtpWeights* mtp, const core::GgufReader* mtp_reader,
     std::string* error_msg) {
-  // The CPU reference also reads Q6_K, but of the production kernels only the
-  // logits head does. Reject it elsewhere before allocating device weights.
+  // Q6_K runs on the HIP side for the token_embd lookup (EmbedTokens,
+  // TOB-87), the logits head, dense trunk projections, and routed down_exps
+  // (fniq_mmq_q6_K_moe_raw / mmvq Q6_K MoE, used by Qwen4 UD-Q4_K_XL).
+  // Routed gate/up_exps still have no Q6_K gated route: reject those early.
   const auto supported = [&](const TensorRef& t) {
     if (t.type != core::GgmlType::kQ6_K)
       return true;
@@ -476,12 +676,9 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     return false;
   };
   const auto layer_supported = [&](const LayerWeights& l) {
-    return supported(l.ffn_gate_exps) && supported(l.ffn_up_exps) &&
-           supported(l.ffn_down_exps);
+    return supported(l.ffn_gate_exps) && supported(l.ffn_up_exps);
   };
-  if (!supported(w.token_embd) ||
-      (w.output.data == w.token_embd.data && !supported(w.output)) ||
-      !std::all_of(w.layers.begin(), w.layers.end(), layer_supported) ||
+  if (!std::all_of(w.layers.begin(), w.layers.end(), layer_supported) ||
       (mtp != nullptr && !layer_supported(mtp->block))) {
     return nullptr;
   }

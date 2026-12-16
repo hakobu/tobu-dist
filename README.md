@@ -1,161 +1,141 @@
-# tobu – Qwen3.8-Flash-Next on AMD Strix Halo
+# tobu – Qwen4-35B-A3B on AMD Strix Halo
 
 **One model, one GPU, as fast as we can make it, and the same output every time.**
 
-tobu (飛ぶ, “to fly”) is an inference engine built for exactly one model on exactly one GPU. This repository is the
-`qwen38-flash-next-gfx1151` edition. It serves **Qwen3.8-Flash-Next** (MoE, unsloth UD-IQ4_XS GGUF) on an
-**AMD Ryzen AI Max+ 395** (Strix Halo, gfx1151, 128 GB unified memory) through an OpenAI- and Anthropic-compatible
-server. It has run in production for coding agents since 20 November 2026.
+tobu (飛ぶ, “to fly”) is an inference engine built for one model on one GPU. This repository is the
+**`qwen4-35b-a3b-gfx1151`** edition (the engine also keeps support for `qwen38-flash-next-gfx1151`). It serves
+**Qwen4-35B-A3B** (MoE, unsloth `UD-Q4_K_XL` GGUF, Apache-2.0) on one **AMD Ryzen AI Max+ 395** (Strix Halo,
+`gfx1151`, 128 GB unified memory) through an OpenAI- and Anthropic-compatible server, with lossless speculative
+decoding (**DFlash2 `auto` + official Unsloth Dec-7 MTP + MoE-aware SuffixDecoding**), optional vision (`mmproj-BF16`),
+and a multi-slot RAM + SSD prefix cache.
 
 ## Built on gufo
 
 tobu exists because of **[Gufo](https://github.com/gufo-org/gufo)**, the open-source Strix Halo AI engine by
-**Francesco Bozzo, Federico Izzo and the gufo contributors** ([gufo.blog](https://gufo.blog/docs), MIT license). They
-wrote it and published it as open source, and large parts of tobu are built on that work. The compute core of this
-edition, tobu-fnx, is Gufo's code:
-- GGUF loading and weight upload;
-- the Qwen3.8-Flash-Next model, with its HIP kernels for gfx1151;
-- MTP drafting and the sampler.
+**Francesco Bozzo, Federico Izzo and the gufo contributors** ([gufo.blog](https://gufo.blog/docs), MIT license).
+The compute core of this edition, `tobu-q4-35b` (built alongside `tobu-fnx`), is derived from Gufo and incorporates
+upstream ROCm/HIP kernel improvements from Gufo (MIT, up to commit `9594b1cc`):
+- GGUF loading, weight upload, and Qwen4-35B-A3B / Qwen3.8-Flash-Next HIP kernels for `gfx1151`;
+- fused router GEMV+TopK, fused GDN decode with deferred recurrent-state ring, fused HC mixer + MoE epilogue,
+  asynchronous MALL decode prefetch, wide BF16 WMMA projections, and load-time BF16→Q8_0 HC mixer re-encoding;
+- MTP drafting and exact rejection sampling.
 
-The UD-IQ4_XS model support comes from
+The IQ-quant extension foundation comes from
 [flash-next-iq-gufo-extension](https://github.com/storm1er/flash-next-iq-gufo-extension) by Quentin Decaunes
-(storm1er), also MIT. Thank you.
+(`storm1er`, MIT), and the MMQ/MMVQ decode GEMVs come from [llama.cpp/ggml](https://github.com/ggml-org/llama.cpp) (MIT).
+The DFlash2 causal block drafter follows [z-lab/dflash](https://github.com/z-lab/dflash) (MIT), llama.cpp's DFlash
+model conventions (MIT), and the Gufo fork `mikealanni/gufo` (MIT); its weights are the Apache-2.0 GGUF conversion of
+[RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) hosted alongside the official
+Dec-7 Q8_0 MTP head in [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF). Thank you to
+all upstream authors.
 
 What tobu adds on top:
-- **Agent server:** OpenAI and Anthropic APIs, streamed tool calls, grammar and `json_schema` output, parallel slots,
-  prefix cache in RAM and on SSD, speculative sampling at full width, greedy mode per client.
-- **Prefill kernels:** a paired IQ3_S/IQ4_XS gate/up kernel and an IQ4_NL down kernel that keeps the dequantised weights
-  in registers. Both are bit-identical to the code paths they replace.
-- **Bit-identity discipline:** every change is checked against tobu's own non-speculative greedy output (SHA-256 of the
-  outputs), and the build is reproducible byte for byte.
-- **`tobu bench`:** a one-command comparison with llama.cpp (and halogen).
+- **Lossless 3-tier speculative stack (`DFlash2 auto + MTP + SuffixDecoding`):** causal DFlash2 block drafting with
+  `gfx1151` Split-K `Attend` and coalesced KV ring, MoE-aware frequency suffix rollouts with Qwen-XML tool hints,
+  deferred bonus-token logits (`TOBU_FNX_DEFER_LOGITS=1`), Tier-2 Latin draft head (`TOBU_FNX_DRAFT_LATIN=1`),
+  asynchronous MTP KV (`TOBU_FNX_ASYNC_MTP_KV=1`), and calibrated `auto` routing that falls back to MTP under
+  multi-slot batching or low-acceptance prose. Every drafted token is verified by the target model.
+- **Prefill & decode kernels for `gfx1151`:** GPU-resident PLE n-gram gather (`TOBU_FNX_PLE_GPU=1`), Q6_K/Q5_K/Q4_K
+  routed-expert WMMA prefill, paired IQ3_S/IQ4_XS gate/up and register-resident IQ4_NL down kernels.
+- **Agent server:** OpenAI (`/v1/chat/completions`) and Anthropic (`/v1/messages`) APIs, streamed tool calls with
+  lazy grammar and schema-guided argument coercion (`anyOf`/`oneOf`/`allOf`/`$ref`), `json_schema` structured output,
+  official Qwen4 Jinja chat template (`{% generation %}`, `reasoning_effort`, `preserve_thinking=True`), thinking
+  budget + thinking-loop brake (`TOBU_LOOP_BRAKE=1`), parallel slots with RAM + SSD prefix cache (including
+  post-decode, auto-tools, and message-boundary checkpoints), optional vision (`mmproj-BF16`), and script bans.
+- **Bit-identity discipline:** every optimization is checked against tobu's own non-speculative greedy output (SHA-256)
+  and reproducible builds (`engine/cmake/reproducible.cmake`).
 
-[`THIRD_PARTY.md`](THIRD_PARTY.md) lists exactly which parts are tobu's own work and which come from upstream, file by
-file, with credits. The licences and notices for everything taken over are there and in [`third_party/`](third_party/).
+[`THIRD_PARTY.md`](THIRD_PARTY.md) lists every upstream origin, credit, and license file by file. Full upstream notices
+are in [`third_party/`](third_party/).
 
 ## Numbers
 
-Same machine, same GGUF, batch 1, greedy, tokens/s. The tobu column is exactly what this repository ships
-(`./tobu serve` with unsloth's MTP head), measured with `./tobu bench` on 23 November 2026.
+All measurements below were taken on **one AMD Strix Halo (Ryzen AI Max+ 395, Radeon 8060S / `gfx1151`, 128 GB unified
+memory)** at the **85 W default power profile**, **single request (batch 1)**, **`Qwen4-35B-A3B` `UD-Q4_K_XL`**,
+**greedy (`T=0`, thinking off)**, with **bit-exact output** verified by SHA-256 across AR and every speculative arm.
 
-**Bosgame M5 (Ryzen AI Max+ 395), default power profile (85 W):**
+### Core throughput (AR baseline & cold prefill, 85 W, bit-exact)
 
-| task | llama.cpp (Vulkan) | halogen (commercial) | **tobu** |
-|---|---:|---:|---:|
-| cold prefill, 8.7k-token prompt | 562 | 1,599 | **1,635** |
-| cold prefill, 36k-token prompt | 481 | 1,680 | **1,596** |
-| decode: code | 28.5 | 67.5 | **73.5** |
-| decode: JSON extraction | 28.5 | 79.8 | **80.2** |
-| decode: German prose | 28.3 | 39.0 | **40.4** |
-| same output on repeat (7 prompts) | 3 of 7 | 7 of 7 | **7 of 7** |
+| metric | prompt / settings | **tobu (`tobu-q4-35b`)** | evidence |
+|---|---|---:|---|
+| Cold prefill (AR-only, 1 slot) | ~4,078-token prompt (`TOBU_FNX_PLE_GPU=1`, `PREFILL_CHUNK=4096`) | **3,203–3,268 tok/s** | [`ar-prefill-decode-parity.json`](results/2026-12-qwen4-35b-a3b/ar-prefill-decode-parity.json) |
+| Cold prefill (full 4×512k prod stack) | ~4,104-token prompt (4×512k slots + MTP + DFlash2 + `mmproj-BF16`) | **2,880.4 tok/s** median (3,057.2 peak) | [`prod-stack-ab-n3.json`](results/2026-12-qwen4-35b-a3b/prod-stack-ab-n3.json) |
+| Autoregressive decode (no speculation) | `code` (200 tok, 1 slot) | **56.7–57.2 tok/s** | [`ar-prefill-decode-parity.json`](results/2026-12-qwen4-35b-a3b/ar-prefill-decode-parity.json) |
+| Autoregressive decode after 4k prompt | `cold_4k` (160 tok, 1 slot) | **53.6 tok/s** | [`ar-prefill-decode-parity.json`](results/2026-12-qwen4-35b-a3b/ar-prefill-decode-parity.json) |
 
-**MTP heads** (same run, tobu only, 85 W). Every configuration produced exactly the same 7 output hashes:
+### Speculative decode & MTP head A/B (85 W, median of 3, single request, bit-exact)
 
-| tobu, decode tok/s | no MTP (plain) | unsloth MTP head (shipped) | [head P](https://huggingface.co/hakobuAi/tobu-mtp-head-p) (optional, `--head-p`, available) |
-|---|---:|---:|---:|
-| code / code refactor | 31.1 / 31.2 | 73.5 / 86.9 | 74.3 / 86.2 |
-| JSON extraction | 31.1 | 80.2 | 83.7 |
-| German prose / short German answer | 31.0 / 31.2 | 40.4 / 39.9 | 42.4 / 42.6 |
-| cold prefill 8.7k / 36k | 1,706 / 1,669 | 1,635 / 1,596 | 1,637 / 1,601 |
+Full shipped stack (**`DFlash2 auto + MTP + SuffixDecoding`**, `UD-Q4_K_XL`, `TOBU_FNX_PLE_GPU=1`,
+`TOBU_FNX_PREFILL_CHUNK=4096`, greedy `T=0`, 1 discarded warmup + median of 3 runs), comparing the earlier fine-tuned
+MTP head (`kaizen-v1`) against the **official Unsloth Dec-7 Q8_0 MTP head** (shipped by `install.sh`). Every arm
+produced the exact same SHA-256 hashes as plain autoregressive decoding:
 
-Head P is an MTP head that tobu fine-tuned on public and synthetic data only. It is available on Hugging Face
-([hakobuAi/tobu-mtp-head-p](https://huggingface.co/hakobuAi/tobu-mtp-head-p), Qwen Community License 1.0);
-`./install.sh --head-p` downloads it (pinned revision, sha256-checked) and uses it instead of the unsloth head. Its output
-is the same; only decode speed changes. Without MTP, prefill is about 4 %
-faster, because with MTP the prefill also runs the MTP layer.
+| task (85 W, single request, bit-exact) | AR plain | previous MTP (`kaizen-v1`) + DFlash2 + Suffix | **official Unsloth Dec-7 MTP + DFlash2 + Suffix** | mean acc. len | gain vs. prev. MTP | output SHA-256 (AR == Spec) |
+|---|---:|---:|---:|---:|---:|---|
+| **Tool-call** (`get_weather`) | — | 133.99 | **152.16 tok/s** | 5.00 | +13.6 % | 3/3 valid tool call |
+| **Code** (200 tok, Python LRU+TTL) | 56.65 | 137.63 | **144.91 tok/s** | 4.67 | +5.3 % | `bae39d3a3a74` |
+| **Cold 4k** (~4,078 in, 160 out) | 53.62 | 84.66 | **95.84 tok/s** | 3.02 | +13.2 % | `43bc3825367f` |
+| **Prose** (200 tok, hash maps essay) | 52.87 | 82.64 | **84.77 tok/s** | 2.21 | +2.6 % | `1aa749a33568` |
 
-**Bosgame M5 (Ryzen AI Max+ 395), performance power profile (~130 W)**, next to the 85 W default:
+With **MTP-only** (DFlash2 off, relevant for multi-client batched decode where `DFlash2 auto` automatically switches to
+MTP), the official Unsloth Dec-7 MTP head (`--draft 7`, `MTP_GATE=0.85`) reaches **167.0 tok/s** on tool-call,
+**124.2 tok/s** on code, **100.2 tok/s** on cold 4k, and **76.0 tok/s** on prose — again with identical SHA-256 hashes
+([`mtp-dec7-sweep.json`](results/2026-12-qwen4-35b-a3b/mtp-dec7-sweep.json)).
 
-| tobu, cold prefill | 85 W default | performance power profile (~130 W) |
-|---|---:|---:|
-| 8.7k-token prompt | 1,635 | **1,934** |
-| 36k-token prompt | 1,596 | **1,796** |
-
-Both columns are medians of 4 runs after a discarded warmup, with the same engine binary and both prefill kernels. The
-~130 W runs are from 22 November; the GPU clock dropped during part of their 36k runs. The output hashes are the same in
-both power profiles.
-
-How these numbers were measured:
-- tobu: `./tobu bench` through the tobu-dist server (answer memory off, prompt cache off): one discarded warmup, then 4
-  back-to-back runs per prompt, median; GPU clock and power logged for every run (85.0 W during the runs).
-- llama.cpp and halogen: the 22 November comparison run through each engine's own server, with thinking off, one cold
-  run per prompt (their repeats hit prompt caches). So their figures are single runs, not medians.
-- llama.cpp: decode with commit `8af68d4` (22 November), Vulkan backend, `-fa on`. Its prefill figures are from
-  commit `9a080f4` with `-ub 2048` (19 November, mean of 2 runs); with the default ubatch it reaches 416 and 365 tok/s.
-- halogen 0.20.7 with its MTP head. 8.7k prefill: one run on 22 November. 36k prefill: mean of 2 runs on 19 November
-  with its prompt cache off (on the 22nd its prompt cache reused the 8.7k prefix).
-- Four of the seven bench prompts are German, which matters for decode speed.
-- Every number links to its raw data in [`results/README.md`](results/README.md).
+For raw JSON logs, settings, and earlier Qwen3.8-Flash-Next reference measurements, see [`results/README.md`](results/README.md).
 
 ### Honest limits
 
-- **Long prompts:** at 85 W tobu and halogen are on par on a cold 8.7k-token prefill (within about 3 %; tobu's figure
-  is a median of 4 runs, halogen's a single run), and halogen is about 5 % ahead on 36k. Most agent turns never pay a
-  cold prefill, because tobu's prefix cache (RAM plus SSD) makes them warm: on a cache hit the time to first token was
-  0.7 s for both prompts (measured 19 November with an earlier engine build).
-- **Decode depends on the MTP head:** with the shipped unsloth head tobu is ahead of halogen on code and level on JSON
-  and prose (halogen measured with a single run). A better-trained head adds up to about 7 % on prose; head P is
-  available with `./install.sh --head-p`.
-- **Hardware:** only gfx1151 (Strix Halo) with about 90 GB of GPU-visible memory. Batch 1 per slot (4 slots by default).
+- **Hardware:** built specifically for AMD Strix Halo (`gfx1151`) with unified memory (128 GB recommended for 4×512k
+  slots + `mmproj-BF16`; 64 GB works with shorter `--max-len` / fewer `--slots`).
+- **Concurrency:** `DFlash2 auto` accelerates single-slot requests and automatically switches to MTP under concurrent
+  multi-slot decode (`concurrency >= 2`).
+- **Sampling (`T > 0`):** speculation uses exact rejection sampling at full width so the output distribution matches the
+  target model. Sampled throughput is lower than greedy (`~83–95 tok/s` at `T=0.6`, see
+  [`spec-decode-opt-summary.json`](results/2026-12-qwen4-35b-a3b/spec-decode-opt-summary.json)) because entropy is higher.
+- **Prefill chunk vs. latency:** `scripts/serve.sh` defaults to `TOBU_FNX_PREFILL_CHUNK=4096` so concurrent decode slots
+  stay responsive during long prefills. Raising `TOBU_FNX_PREFILL_CHUNK=16384` increases solo cold-prefill speed slightly
+  at the cost of extra scratch memory and longer yield intervals.
 
 ### Determinism
 
-tobu's greedy output is identical to its own non-speculative (plain) greedy output, and bit-identical across:
-- runs;
-- restarts;
-- speculation on or off (the MTP drafts; see the MTP-heads table: no MTP, two different heads, same 7 hashes);
-- prefill chunk sizes;
-- the new prefill kernels, which reproduce the old kernels' summation order exactly.
+tobu's greedy output is bit-identical to its own non-speculative (plain AR) greedy output across:
+- repeated runs and restarts;
+- speculation off (AR), MTP-only (any head or gate), and full `DFlash2 auto + MTP + SuffixDecoding`;
+- deferred bonus logits (`TOBU_FNX_DEFER_LOGITS=1`), Tier-2 Latin draft head (`TOBU_FNX_DRAFT_LATIN=1`), and async MTP
+  KV (`TOBU_FNX_ASYNC_MTP_KV=1`);
+- lone vs. batched slot transitions and prefix-cache hits on the snapshot grid.
 
-`tobu bench` checks that repeated runs agree and compares tobu's outputs with the published hashes in
-`bench/prompts/prompts.jsonl`. Note that "identical" means identical to tobu's own plain path: llama.cpp and halogen
-produce different (equally valid) greedy texts on some prompts, because their kernels sum in a different order. With
-sampling (temperature >
-0), speculation uses standard rejection sampling at full width, so the output distribution is exactly the model's. A
-request with a seed is reproducible.
+With sampling (`temperature > 0`), speculation uses standard rejection sampling so the output distribution is exact. A
+request with an explicit `seed` stays reproducible.
 
 ## Reproduce in 10 minutes
 
 Prerequisites:
-- A Strix Halo box with Linux and the amdgpu driver (`/dev/kfd`).
-- Docker that your user can run.
-- `python3` with the `venv` module (Ubuntu/Debian: `sudo apt install python3-venv`) or [uv](https://docs.astral.sh/uv/):
-  the installer creates `.venv` with the packages in `server/requirements.txt` (numpy, tokenizers, jinja2; pillow for
-  images). An existing Python with these packages can be given as `TOBU_PY`.
-- About 95 GB of free disk for the model.
-- The download itself (~87 GB) is not part of the 10 minutes. The weights are under the Qwen Community License 1.0
-  (see [License](#license)).
+- An AMD Strix Halo box (Ryzen AI Max+ 395, `gfx1151`) with Linux and the `amdgpu` driver (`/dev/kfd`, `/dev/dri`).
+- Docker usable by your user.
+- `python3` with `venv` (`sudo apt install python3-venv`) or [uv](https://docs.astral.sh/uv/): the installer creates
+  `.venv` from `server/requirements.txt` (`numpy`, `tokenizers`, `jinja2`; `pillow` for vision). An existing Python can
+  be given via `TOBU_PY`.
+- About **42 GB of free disk** for the model (~34 GB `UD-Q4_K_XL` + ~1.9 GB official Dec-7 MTP + ~0.4 GB DFlash2 +
+  ~0.9 GB `mmproj-BF16`). All weights are under the **Apache License 2.0**.
 
-One line (clones the repo into `./tobu-dist`, or `$TOBU_DIR`, and runs the installer from there):
+One line (clones into `./tobu-dist` or `$TOBU_DIR` and runs the installer):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/hakobu/tobu-dist/main/install.sh | bash
 ```
 
-Or step by step:
+Or step by step (pass `--build` to compile `tobu-q4-35b` from source in Docker):
 
 ```bash
 git clone https://github.com/hakobu/tobu-dist && cd tobu-dist
-./install.sh            # checks prerequisites, builds the ROCm image, gets binary + model (checksums), starts :8080
-./tobu bench            # tobu: 7 fixed prompts, 1 warmup + 4 runs each, median, power + clock, SHA check (~9 min)
-./tobu bench --quick    # 1 run per prompt (~3 min), same SHA check
-# with llama.cpp for comparison (any llama-server build for this box):
-./tobu serve stop && ./tobu bench --llama-server ~/llama.cpp/build/bin/llama-server
+./install.sh --build    # checks prerequisites, builds ROCm image + tobu-q4-35b, downloads verified weights, starts :8080
+./tobu bench --quick    # 1 run per prompt with power/clock logging and SHA check
 ```
 
-`tobu bench` starts and stops each engine itself, one after the other. Each engine needs most of the memory, so they
-never run at the same time. It writes `results/bench-<time>/bench.json` (every run plus the medians) and `card.png`. If
-you run halogen yourself, add `--halogen-url http://127.0.0.1:<port>`. halogen has no switch to turn its prompt cache
-off, so the bench puts a unique first line on each prefill prompt for it.
-
-The installer saves its choices (model folder and files, MTP head, container image) in `.tobu.env`; `./tobu serve`,
-`./tobu bench` and a later `./install.sh` use them, and a variable set in the environment still wins. Options:
-`--no-start`, `--build` (build the engine yourself), `--head-p` (optional MTP head P), `--help`.
-
-Check `power cap` in the bench output (many kernels do not expose it; the bench then says so, and the measured package
-power per run is in `bench.json`). The engine comparison above is at 85 W, the box's default. On a Bosgame M5
-(Ryzen AI Max+ 395) with the performance power profile (~130 W), tobu's cold prefill measured 1,934 / 1,796 tok/s
-(8.7k / 36k), compared with 1,635 / 1,596 at the 85 W default.
+Installer options: `--no-start`, `--build`, `--no-dflash`, `--no-vision`, `--help`. Choices are saved in `.tobu.env`
+(environment variables always take precedence).
 
 ## Use it
 
@@ -165,36 +145,51 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
   -d '{"messages":[{"role":"user","content":"Write merge_intervals in Python"}],"max_tokens":512}'
 ```
 
-- OpenAI `/v1/chat/completions`, Anthropic `/v1/messages`, streaming, tool calls (arguments stream too),
-  `json_schema` / grammar output, thinking with a token budget, images (optional mmproj file).
-- 4 parallel slots; prefix store in RAM and on SSD (`TOBU_FNX_DISK_DIR`), so long agent sessions stay warm across
-  restarts.
-- Clients that send no temperature can be served greedy with `--greedy-harness <name>`. The header
-  `X-Tobu-Sampling: model` opts a request back into the model card's sampling.
-- Built-in chat page at `/chat`.
-- PID file and log live in `~/.local/state/tobu` (`TOBU_STATE`), shared by every checkout of the same user. To run a
-  second checkout next to the first, give it its own `TOBU_STATE` and `TOBU_PORT`.
+Key server & runtime defaults shipped by `scripts/serve.sh`:
+- **Model-card defaults (auto-applied for `--engine q4-35b`):**
+  - Thinking ON (default, `reasoning_effort="high"`): `temperature=1.0`, `top_p=0.95`, `top_k=20`, `min_p=0.0`,
+    `presence_penalty=0.0`.
+  - Thinking OFF (`enable_thinking=false` or `reasoning_effort="off"`): `temperature=0.7`, `top_p=0.80`, `top_k=20`,
+    `min_p=0.0`, `presence_penalty=1.5`.
+- **APIs & features:** OpenAI `/v1/chat/completions`, Anthropic `/v1/messages`, streamed tool calls with lazy grammar
+  and schema-guided argument coercion, `json_schema` structured output, thinking budget (`--default-thinking-budget`),
+  thinking-loop brake (`TOBU_LOOP_BRAKE=1`), images (`mmproj-BF16`), script ban (`--ban-scripts cjk`), built-in chat
+  UI at `/chat`, live metrics at `/tobu/metrics`.
+- **Parallel slots & prefix cache:** 4 parallel slots (`TOBU_SLOTS=4`), 131,072-token default context
+  (`TOBU_MAX_LEN=524288` supported on 128 GB Strix Halo), RAM + optional SSD prefix cache (`TOBU_FNX_DISK_DIR`,
+  `TOBU_FNX_DISK_MB`), with post-decode (`TOBU_FNX_POSTDECODE_CP=1`), auto-tools (`TOBU_FNX_AUTO_TOOLS_CP=1`), and
+  message-boundary (`TOBU_FNX_MSG_CP=1`) checkpoints enabled by default.
+- **Speculative decoding defaults (all lossless):** `TOBU_FNX_PLE_GPU=1`, `TOBU_FNX_SAVE_BORROWED=1`,
+  `TOBU_FNX_SUFFIX=1`, `TOBU_FNX_DEFER_LOGITS=1`, `TOBU_FNX_DRAFT_LATIN=1`, `TOBU_FNX_ASYNC_MTP_KV=1`,
+  `TOBU_FNX_DFLASH_MODE=auto`, `TOBU_FNX_DFLASH_CUT=0.40`, `TOBU_FNX_DFLASH_SAMPLED=1`,
+  `TOBU_FNX_DFLASH_SAMPLED_CUT=0.65`, `TOBU_FNX_DFLASH_MIN_TOKENS=3.0`, `TOBU_FNX_MTP_SAMPLED_GATE=0.95`,
+  `TOBU_FNX_MTP_SAMPLED_WEAK_DROP=0.55`, `TOBU_FNX_MTP_RETRY_TOKENS=4`. Set `TOBU_DFLASH=` to disable DFlash2,
+  `TOBU_FNX_SUFFIX=0` for classic prompt lookup, or `TOBU_FNX_XSTORE_TOKENS=1000000` to enable the in-RAM response store
+  (default `0` = off).
 
 ## Build from source
 
 ```bash
 docker build -t tobu-build:gfx1151 docker/
-engine/build.sh                 # -> engine/build/tobu-fnx (10–20 min, CPU only)
+engine/build.sh                 # -> engine/build/tobu-q4-35b (and engine/build/tobu-fnx)
 ```
 
-The build is reproducible: the same image and the same sources give the same binary, byte for byte
-(`engine/cmake/reproducible.cmake`). `./install.sh --build` builds instead of downloading the release binary.
+The build is reproducible (`engine/cmake/reproducible.cmake`). Unit tests (CPU-only, no GPU or weights needed):
+
+```bash
+server/run_tests.sh --quick
+```
 
 ## What's inside
 
 | folder | what |
 |---|---|
-| `engine/` | tobu-fnx, the C++/HIP compute core for gfx1151 (MoE expert GEMMs, attention, GDN, MTP), derived from Gufo and flash-next-iq-gufo-extension |
-| `server/` | the agent server (Python): API, slots, prefix store, speculation and sampling control, tool/grammar handling |
+| `engine/` | `tobu-q4-35b` (and `tobu-fnx`), the C++/HIP compute core for `gfx1151` (Qwen4-35B-A3B & Flash-Next MoE GEMMs, QSA/GDN, PLE, MTP, DFlash2, SuffixDecoding), derived from Gufo, `flash-next-iq-gufo-extension`, and `llama.cpp/ggml` |
+| `server/` | the standalone Python agent server: OpenAI & Anthropic APIs, slots, prefix store, tool grammar & coercion, thinking-loop brake, vision, metrics, unit tests |
 | `bench/` | `tobu bench` and the fixed prompt set |
-| `scripts/` | container wrapper for the engine, server start/stop |
-| `docker/` | build and runtime image (ROCm 10.1.0) |
-| `results/` | the measurements behind the numbers above |
+| `scripts/` | container wrapper (`run-fnx.sh`), server start/stop (`serve.sh`), `.tobu.env` helper |
+| `docker/` | build and runtime image (ROCm 10.1.0, pinned base digest) |
+| `results/` | measured JSON evidence behind every number above |
 
 ## How it was built
 
@@ -206,11 +201,8 @@ David Müller, hakobu GmbH, david.mueller@hakobu.de
 
 ## License
 
-Apache License 2.0, see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE). The engine contains code from Gufo, from
-flash-next-iq-gufo-extension and from llama.cpp/ggml, all under the MIT license. Details and notices are in
-[`THIRD_PARTY.md`](THIRD_PARTY.md) and [`third_party/`](third_party/). The model weights are not included. They are
-downloaded from Hugging Face and are licensed under the [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/812d96e10a0dd82b69d749e68693698cf6c36daa/LICENSE); the weights keep their
-publishers' terms and are not bundled with tobu.
-
-halogen is a commercial product. It is named here only as a point of comparison, and tobu contains none of
-its code.
+Apache License 2.0, see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE). The engine contains MIT-licensed code from Gufo,
+`flash-next-iq-gufo-extension`, and `llama.cpp/ggml`, and implements DFlash2 following `z-lab/dflash` (MIT) and
+`mikealanni/gufo` (MIT). Full details and notices are in [`THIRD_PARTY.md`](THIRD_PARTY.md) and
+[`third_party/`](third_party/). Model weights are not included; they are downloaded from Hugging Face
+(`unsloth/Qwen4-35B-A3B-GGUF`, Apache License 2.0) and keep their publishers' terms.

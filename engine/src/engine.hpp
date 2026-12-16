@@ -2,6 +2,7 @@
 #ifndef GUFO_MODELS_QWEN38_FLASH_NEXT_ENGINE_HPP_
 #define GUFO_MODELS_QWEN38_FLASH_NEXT_ENGINE_HPP_
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -15,6 +16,7 @@
 #include <string_view>
 #include <vector>
 
+#include "dflash_auto.hpp"
 #include "qwen/draft_vocab/draft_vocab.hpp"
 #include "qwen/text/tokenizer.hpp"
 #include "qwen/vision/encoder.hpp"
@@ -22,8 +24,8 @@
 #include "config.hpp"
 #include "mtp_policy.hpp"
 #include "ngram.hpp"
-#include "tobu/corpus.hpp"  // tobu: external corpus for copy drafts (E4)
-#include "tobu/teach.hpp"   // tobu: teacher data for MTP-head training
+#include "tobu/corpus.hpp"  // tobu: Fremdkorpus für Copy-Entwürfe (E4)
+#include "tobu/teach.hpp"   // tobu: Lehrerdaten für kaizen 1b
 
 namespace gufo::core {
 class GgufReader;
@@ -42,6 +44,8 @@ class Executor;
 class Session;
 class SnapshotState;
 struct PrefillCheckpoint;
+class Dflash;         // tobu (TOB-71)
+class DflashContext;  // tobu (TOB-71)
 }  // namespace rocm
 
 struct ModelOptions {
@@ -55,14 +59,16 @@ struct ModelOptions {
   /// Fixed serving capacity used by the calibrated MTP cost model. Keeping
   /// it independent of scheduler timing preserves seeded request replay.
   std::uint32_t decode_concurrency = 1;
-  /// tobu (TOB-40): n-gram table (per_layer_token_embd) from a separate GGUF instead of the model parts, e.g.
-  /// unsloth `engram/…-engram-Q8_0.gguf_file` (like llama.cpp --ple). Empty = the model's table.
+  /// tobu (TOB-40): N-Gramm-Tabelle (per_layer_token_embd) aus einer eigenen GGUF statt aus den Modellteilen, z. B.
+  /// unsloth `engram/…-engram-Q8_0.gguf_file` (wie llama.cpp --ple). Leer = Tabelle des Modells.
   std::string ple_path;
   /// Static YaRN scaling, derived by the caller (serve, bench) from the
   /// requested context via `RopeScalingForContext`. Empty leaves the
   /// artifact's own setting, which is always off: no GGUF metadata key sets
   /// it today.
   std::optional<RopeScaling> rope_scaling{};
+  /// tobu (TOB-71): DFlash2-Entwurfsmodell (GGUF, Architektur dflash); braucht mtp_model_path. Leer = aus.
+  std::string dflash_model_path;
 };
 
 class Session;
@@ -109,16 +115,30 @@ public:
     return *tokenizer_;
   }
   [[nodiscard]] std::size_t ResidentBytes() const noexcept;
+  [[nodiscard]] bool HasDflash() const noexcept { return dflash_ != nullptr; }
+  /// Resolved runtime configuration JSON (startup stderr + /tobu/metrics effective_config).
+  [[nodiscard]] std::string EffectiveConfigJson() const;
   /// Worst-case private device state, including the configured rollback cap.
   [[nodiscard]] std::size_t SessionBytes(core::SessionMode mode,
                                          std::uint32_t context) const noexcept;
   [[nodiscard]] std::size_t DeferredScratchBytes() const;
-  /// tobu (MTP-head training): set the teacher-data sink for this thread's next prefill (null = off).
+  /// tobu (kaizen 1b): Lehrerdaten-Senke für den nächsten Prefill dieses Threads setzen (null = aus).
   static void SetTeach(::tobu::TeachSink* sink) noexcept;
-  /// tobu (expert usage): expert usage since the last reset, [3 phases][`*layers`][experts], empty if
-  /// TOBU_FNX_EXPERT_USAGE is not 1. Phases: 0 prefill, 1 decode/verify rows, 2 MTP head (layer `*layers - 1`).
+  /// tobu (kaizen 2): Expertennutzung seit dem letzten Zurücksetzen, [3 Phasen][`*layers`][Experten], leer wenn
+  /// TOBU_FNX_EXPERT_USAGE nicht 1 ist. Phasen: 0 Prefill, 1 Decode/Prüfzeilen, 2 MTP-Kopf (Schicht `*layers - 1`).
   [[nodiscard]] bool ExpertUsage(std::vector<std::uint32_t>* out, std::uint32_t* layers, bool reset,
                                  std::string* error_msg = nullptr) const;
+  /// tobu (TOB-88, Experiment): Looped Layers. {T, first, end, rank, hc_dim}; T = 1 ohne Plan, rank 0 und kein
+  /// Adapter -> SetLoopAdapter schlägt fehl.
+  [[nodiscard]] std::array<std::uint32_t, 5> LoopInfo() const noexcept;
+  [[nodiscard]] bool SetLoopAdapter(std::span<const float> params, std::string* error_msg = nullptr);
+  /// Kennung von Plan + Adapterwerten (0 ohne Plan); tobu-fnx mischt sie in die state_id (SSD-Snapshots).
+  [[nodiscard]] std::uint64_t LoopTag() const noexcept;
+  /// tobu (Looped-Adapter, T je Anfrage): T für die folgenden Forward-Durchgänge und neu angelegten Sitzungen
+  /// (1 = Normalweg). Falsch, wenn T nicht geladen ist (TOBU_FNX_LOOP_TMAX).
+  bool UseLoopT(std::uint32_t t) const noexcept;
+  [[nodiscard]] std::uint32_t LoopMaxT() const noexcept;
+  [[nodiscard]] std::uint32_t LoopDefaultT() const noexcept;
   /// Caps wide copy verification (Executor::LimitCopyRows); call before any
   /// session is created.
   void LimitCopyRows(std::uint32_t rows) noexcept;
@@ -133,21 +153,33 @@ private:
   ModelOptions options_;
   std::shared_ptr<core::GgufReader> reader_;
   std::shared_ptr<core::GgufReader> mtp_reader_;
-  std::shared_ptr<core::GgufReader> ple_reader_;  ///< tobu (TOB-40): separate n-gram table (--ple)
+  std::shared_ptr<core::GgufReader> ple_reader_;  ///< tobu (TOB-40): eigene N-Gramm-Tabelle (--ple)
   std::unique_ptr<ModelWeights> weights_;
   std::unique_ptr<MtpWeights> mtp_weights_;
   std::unique_ptr<tokenization_iq::QwenTokenizer> tokenizer_;
   std::unique_ptr<NgramTable> ngram_;
   std::unique_ptr<rocm::DeviceModel> device_;
   std::unique_ptr<rocm::Executor> executor_;
+  std::shared_ptr<core::GgufReader> dflash_reader_;  ///< tobu (TOB-71)
+  std::unique_ptr<rocm::Dflash> dflash_;             ///< nach executor_ erklärt: wird vor ihm freigegeben
   std::shared_ptr<qwen_iq::vision::Encoder> vision_;
   MtpBatchController batch_policy_;
   /// MTP drafts may use the small head (draft_vocab.hpp).
   bool draft_subset_{false};
+  /// Tier-2 compacted Latin/German draft head is active.
+  bool draft_latin_{false};
+  /// Resolved shortlist prefix rows (TOBU_FNX_DRAFT_VOCAB_PREFIX, default 98304).
+  std::uint32_t draft_vocab_prefix_{speculative_iq::kDraftVocabPrefix};
   /// Special tokens at the start of every session's draft table.
   std::uint32_t draft_specials_{0};
+  /// Per-token membership mask for Tier-2 Latin/German head (size = vocab).
+  std::vector<std::uint8_t> draft_latin_mask_;
+  bool sidecar_cache_dropped_{false};
+  std::string dflash_fallback_reason_;
   /// Prefix and special tokens: always in the small head.
   [[nodiscard]] bool InDraftSubset(std::int32_t token) const;
+  /// Prefix, specials, and Latin-1/German tokens: in Tier-2 draft head.
+  [[nodiscard]] bool InDraftLatin(std::int32_t token) const noexcept;
 
   friend class Session;
   friend class ContinuationAdapter;
@@ -233,7 +265,14 @@ public:
       std::span<const AdvanceRequest> requests,
       std::string* error_msg = nullptr);
   [[nodiscard]] std::span<const float> Logits() const noexcept {
-    return valid_ ? std::span<const float>(logits_) : std::span<const float>{};
+    if (!valid_)
+      return {};
+    if (logits_deferred_) {
+      std::string err;
+      if (!MaterializeLogits(&err))
+        return {};
+    }
+    return std::span<const float>(logits_);
   }
   [[nodiscard]] std::uint32_t Position() const noexcept;
   [[nodiscard]] std::uint32_t ContextSize() const noexcept;
@@ -259,24 +298,34 @@ public:
     /// Of drafted/accepted: proposals copied by prompt lookup.
     std::uint64_t lookup{0};
     std::uint64_t lookup_accepted{0};
-    std::uint64_t lookup_cycles{0};   // tobu (B): rounds with a copy draft
-    /// tobu (B): of these, from the external corpus: workspace (workspace files) or store of earlier answers
-    /// (document id >= tobu::Corpus::kStoreBase).
+    std::uint64_t lookup_cycles{0};   // tobu (B): Runden mit Kopie-Entwurf
+    /// tobu (B): davon aus dem Fremdkorpus – Arbeitsstand (tobu-link-Dateien) bzw. Speicher früherer Antworten
+    /// (Dokument-Id >= tobu::Corpus::kStoreBase).
     std::uint64_t corpus{0};
     std::uint64_t corpus_accepted{0};
     std::uint64_t corpus_cycles{0};
     std::uint64_t store{0};
     std::uint64_t store_accepted{0};
     std::uint64_t store_cycles{0};
+    /// tobu (TOB-71): Runden mit DFlash2-Entwurf, davon entworfene/angenommene Tokens.
+    std::uint64_t dflash_cycles{0};
+    std::uint64_t dflash_drafted{0};
+    std::uint64_t dflash_accepted{0};
+    std::uint64_t dflash_carry_hits{0};
   };
   [[nodiscard]] const SpeculativeStats& Statistics() const noexcept {
     return stats_;
   }
-  /// tobu (E4): external corpus (workspace from the client) as a second source for prompt lookup; null = off.
+  /// tobu (E4): Fremdkorpus (Arbeitsstand über tobu-link) als zweite Quelle des Prompt-Lookups; null = aus.
   void SetCorpus(const tobu::Corpus* corpus) noexcept { corpus_ = corpus; }
-  /// tobu: minimum length for corpus hits in greedy requests (0 = like the history, kMinMatch). Sampled requests
-  /// keep kSampledMinMatch. Speed only: the target model verifies every copy.
+  void SetSlotId(std::int32_t slot_id) noexcept { slot_id_ = slot_id; }
+  void SetStoreScope(std::int32_t scope) noexcept { store_scope_ = scope; }
+  /// tobu: Mindestlänge für Korpus-Treffer bei greedy-Anfragen (0 = wie der Verlauf, kMinMatch). Gesampelte Anfragen
+  /// behalten kSampledMinMatch. Nur Geschwindigkeit: jede Kopie prüft das Zielmodell.
   void SetCorpusMinMatch(std::size_t n) noexcept { corpus_min_ = n; }
+  /// tobu: Seltene Token-Ids (z. B. aus aktiven tobu-link-Dateien/Symbolen) für den kleinen Entwurfskopf vormerken.
+  /// Nur Entwürfe: das Zielmodell prüft weiter über das volle Vokabular.
+  void SetDraftVocabSeed(std::vector<std::int32_t> seed) { draft_vocab_seed_ = std::move(seed); }
   /// PLE rows gathered by this execution slot since creation; zero without
   /// a PLE table.
   [[nodiscard]] NgramTotals NgramRowTotals() const noexcept;
@@ -300,6 +349,18 @@ public:
   /// Image snapshots require matching consumed images via ConfigureVision;
   /// the attached prompt may append future images. Pixels are not serialized.
   /// Text snapshots clear images; reattach the request after restoring.
+  static constexpr std::size_t kMaxSnapshotHeaderSize = 512;
+  [[nodiscard]] static std::size_t SnapshotHeaderSize() noexcept;
+  [[nodiscard]] static std::size_t SnapshotImageIdOffset() noexcept;
+  enum class SnapshotHeaderStatus { kOk, kInvalid, kTooLargeForSlot };
+  /// Validates a snapshot file's header and total byte length BEFORE allocating the payload buffer.
+  [[nodiscard]] SnapshotHeaderStatus ValidateSnapshotHeaderStatus(
+      std::span<const std::uint8_t> header_bytes,
+      std::uint64_t total_bytes,
+      std::string* error_msg = nullptr) const;
+  [[nodiscard]] bool ValidateSnapshotHeader(std::span<const std::uint8_t> header_bytes,
+                                            std::uint64_t total_bytes,
+                                            std::string* error_msg = nullptr) const;
   [[nodiscard]] bool RestoreSnapshot(const SessionSnapshot& snapshot,
                                      std::string* error_msg = nullptr);
   [[nodiscard]] bool RestoreSnapshot(std::span<const std::uint8_t> payload,
@@ -350,7 +411,7 @@ private:
   bool DraftCatchUp(std::int32_t next_token, bool propose,
                     std::string* error_msg,
                     MtpCandidateLogits* candidates = nullptr,
-                    bool draft_subset = false);
+                    bool draft_subset = false, bool draft_latin = false);
   bool DraftReplay(std::int32_t next_token, std::vector<std::int32_t>* replay,
                    std::int32_t* hidden_row, std::string* error_msg) const;
   static bool DraftCatchUpBatch(std::span<const AdvanceRequest> requests,
@@ -374,13 +435,18 @@ private:
   /// Appends copies within the prepared budget, stopping at EOG when enabled.
   bool AppendLookup(PendingDecode& pending, bool stop_at_eos,
                     std::size_t minimum = 1, bool require_resume = false);
+  /// MoE-aware frequency-weighted SuffixDecoding + Tool-Hint extension (TOBU_FNX_SUFFIX=1).
+  bool AppendSuffix(PendingDecode& pending, bool stop_at_eos, bool pre_mtp,
+                    float prefix_survival);
   bool FinishDecode(const DecodeRequest& request, const PendingDecode& pending,
                     std::string* error_msg);
 
   std::shared_ptr<Model> model_;
   std::unique_ptr<rocm::Session> session_;
   std::vector<std::int32_t> tokens_;
-  std::vector<float> logits_;
+  mutable std::vector<float> logits_;
+  mutable bool logits_deferred_{false};
+  bool MaterializeLogits(std::string* error_msg) const;
   std::int32_t draft_token_{0};
   float draft_confidence_{1.0F};  ///< the head's probability of draft_token_
   std::vector<float> verify_logits_;
@@ -395,9 +461,30 @@ private:
   std::uint32_t copy_rows_{0};
   /// Whole copies accepted in a row at copy_rows_ (two widen it).
   std::uint32_t copy_streak_{0};
+  std::vector<float> row_logits_;  ///< tobu (TOB-71): eine Prüfzeile für die maskierte Wahl
   SpeculativeStats stats_;
+  /// tobu (TOB-71): Kontext des DFlash2-Entwerfers; null = aus. Fehler des Entwerfers schalten ihn für diese Session ab,
+  /// die Anfrage läuft über MTP weiter.
+  std::unique_ptr<rocm::DflashContext> dflash_;
+  bool dflash_init_failed_{false};
+  bool dflash_failed_{false};
+  dflash::AutoSource dflash_auto_;  ///< Wahl DFlash2/MTP/Plain je Anfrage (nur im Modus auto befragt)
+  dflash::AdaptiveWidth dflash_width_;  ///< Adaptive Verify-Breite (B4/B8) fuer DFlash2
+  dflash::PassCarryBuffer dflash_carry_;  ///< Verlustfreier Carry unverifizierter DFlash2-Tokens ueber B4-Fenster
+  std::uint32_t dflash_run_{0};     ///< gemessene DFlash2-Runden in Folge (auto)
+  [[nodiscard]] bool DflashOn() const noexcept { return dflash_ != nullptr && !dflash_failed_; }
+  [[nodiscard]] bool DflashReady() const noexcept;
+  /// `collect`: Zeilen nur vormerken (Dflash::Hold), wenn nicht gleich ein DFlash2-Entwurf folgt.
+  void DflashCommit(std::uint32_t pos, std::uint32_t rows, bool collect = false);
+  void DflashFail(const std::string& why);
   const tobu::Corpus* corpus_{nullptr};  // tobu (E4)
-  std::size_t corpus_min_{0};            // tobu: minimum corpus length (greedy), 0 = kMinMatch
+  std::int32_t slot_id_{0};              // tobu: aktiver Slot (grenzt kToolBase / kPredBase ein)
+  std::int32_t store_scope_{0};          // tobu: Mandanten-/Client-Scope für Response Store (<0 = aus)
+  std::size_t corpus_min_{0};            // tobu: Mindestlänge Korpus (greedy), 0 = kMinMatch
+  tobu::Corpus::Resume corpus_resume_;   // tobu: Fortsetzungs-Cursor für Fremdkorpus-Kopien (greedy & sampled)
+  std::int32_t tool_call_id_{-1};        // <tool_call> Token-Id für SuffixDecoding Tool-Hints
+  std::int32_t think_start_id_{-1};      // <think> Token-Id für akkurates in_think Tracking
+  std::int32_t think_end_id_{-1};        // </think> Token-Id für think->think Guard
   std::shared_ptr<const qwen_iq::vision::Prompt> image_prompt_;
   [[nodiscard]] std::span<const std::uint8_t> ImageIdentity(
       std::size_t token_count) const;
@@ -405,8 +492,11 @@ private:
   ContinuationHooks* continuation_hooks_{nullptr};
   /// This request's draft vocabulary; the device table follows it.
   speculative_iq::DraftVocab draft_vocab_;
+  /// Miss-window tracker for Tier-2 Latin/German head (capacity=0, no device table).
+  speculative_iq::DraftVocab draft_latin_vocab_{0};
   bool draft_vocab_stale_{false};
   std::vector<std::int32_t> draft_added_;
+  std::vector<std::int32_t> draft_vocab_seed_;
   /// After the token history is replaced: the table restarts from it.
   void ForgetDraftVocab() noexcept { draft_vocab_stale_ = true; }
   /// Brings the draft table up to the committed tokens.

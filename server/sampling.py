@@ -1,22 +1,22 @@
-"""Sampling for the tobu server.
+"""Sampling für den tobu-Server (LIEFERUNG-28, Nachtrag 06:56).
 
-Recommended values from the model card (Qwen3.8 / Bonsai 2) as default per mode, overridable by the client:
-  Thinking on:  temperature 1.0, top_p 0.95, top_k 20, min_p 0.05, presence_penalty 0.0, repetition_penalty 1.0
-  Thinking off: temperature 0.7, top_p 0.80, top_k 20, min_p 0.0,  presence_penalty 1.5, repetition_penalty 1.0
-temperature = 0 -> greedy (measurements, bit-identity). Up to L38 the server turned speculation off at temperature > 0.
-L38 (item 6a/b): drafts that are fixed before verification (lookup, grammar jump, MTP argmax)
-stay on: per position a token is drawn from the full distribution p (after all transformations below); if the
-drawn token matches the draft, it is accepted and we continue with the next position, otherwise the
-drawn token is the output and the rest of the draft is dropped. This is speculative sampling with q = point mass on the
-draft (accept with p(d), otherwise draw from p without d, renormalised) and therefore exact in distribution (same seed gives
-not the same output as without drafts; what is required is the same distribution). If the format grammar allows exactly one
-token, p is a point mass: then nothing is drawn at all (6a).
+Empfohlene Werte der Modellkarte (Qwen3.8 / Bonsai 2) als Standard je Modus, vom Client überschreibbar:
+  Denken an:  temperature 1.0, top_p 0.95, top_k 20, min_p 0.05, presence_penalty 0.0, repetition_penalty 1.0
+  Denken aus: temperature 0.7, top_p 0.80, top_k 20, min_p 0.0,  presence_penalty 1.5, repetition_penalty 1.0
+temperature = 0 -> greedy (Messungen, Bitgleichheit). Bis L38 schaltete der Server bei temperature > 0 die Spekulation
+ab. L38 (Punkt 6a/b): Entwürfe, die vor der Prüfung feststehen (kaizen/Lookup, tobu-link, Grammatik-Sprung, MTP-Argmax),
+bleiben an: je Position wird aus der vollen Verteilung p (nach allen Transformationen unten) gezogen; stimmt das
+gezogene Token mit dem Entwurf überein, ist es angenommen und es geht mit der nächsten Position weiter, sonst ist das
+gezogene Token die Ausgabe und der Rest des Entwurfs fällt weg. Das ist Speculative Sampling mit q = Punktmaß auf dem
+Entwurf (annehmen mit p(d), sonst aus p ohne d renormiert) und damit exakt in der Verteilung (gleicher Seed ergibt
+nicht dieselbe Ausgabe wie ohne Entwürfe, gefordert ist die gleiche Verteilung). Erlaubt die Formatgrammatik genau ein
+Token, ist p ein Punktmaß: dann wird gar nicht gezogen (6a).
 
-Order as in vLLM: repetition_penalty (prompt + output) -> presence/frequency_penalty (output only) ->
-temperature -> top_k -> top_p -> min_p -> draw (numpy, seed optional). Logits arrive as fp32 rows from the engine
-(numpy, or torch on the GPU). Penalties and temperature in fp64 (GPU and CPU compute the same IEEE operations),
-top_k with a fixed order on ties (smaller token ID first), then softmax/top_p/min_p/draw on the CPU.
-Without and with drafts the same computation runs, just over one or several rows.
+Reihenfolge wie vLLM: repetition_penalty (Prompt + Ausgabe) -> presence/frequency_penalty (nur Ausgabe) ->
+Temperatur -> top_k -> top_p -> min_p -> Ziehen (numpy, seed optional). Logits kommen als fp32-Zeilen der Engine
+(numpy oder torch auf der GPU). Strafen und Temperatur in fp64 (GPU und CPU rechnen dieselben IEEE-Operationen),
+top_k mit fester Reihenfolge bei Gleichstand (kleinere Token-ID zuerst), danach Softmax/top_p/min_p/Ziehen auf der CPU.
+Ohne und mit Entwürfen läuft dieselbe Rechnung, nur über eine bzw. mehrere Zeilen.
 """
 
 from __future__ import annotations
@@ -31,11 +31,18 @@ DEFAULTS = {
     False: {"temperature": 0.7, "top_p": 0.80, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5,
             "repetition_penalty": 1.0},
 }
+# Qwen4-35B-A3B model card (min_p=0.0 in both thinking and non-thinking modes).
+DEFAULTS_QWEN4 = {
+    True: {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.0,
+           "repetition_penalty": 1.0},
+    False: {"temperature": 0.7, "top_p": 0.80, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5,
+            "repetition_penalty": 1.0},
+}
 KEYS = ("temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty", "seed")
 
 
 def resolve(body: dict, thinking: bool) -> dict | None:
-    """Lay the request's parameters over the mode's defaults -> dict, or None for greedy."""
+    """Parameter der Anfrage über die Standardwerte des Modus legen -> dict, oder None für greedy."""
     p = dict(DEFAULTS[bool(thinking)])
     for k in KEYS:
         if body.get(k) is not None:
@@ -49,13 +56,13 @@ PENALTY_KEYS = ("presence_penalty", "frequency_penalty", "repetition_penalty")
 
 
 def greedy_penalties(body: dict) -> dict | None:
-    """Penalties under greedy (temperature 0): only explicitly given values other than neutral, otherwise None.
-    Default stays exact = argmax without penalty (code/agents: 0); Qwen recommends presence_penalty 1.5 against
-    loops with thinking off. Meaning in flashnext (Gufo sampler): presence = once per token that already appeared in THIS
-    answer (whole answer, no window); llama.cpp, in contrast, penalises only within the window of the last
-    repeat_last_n (64) tokens. Without sampling support in the engine the value ends up in tobu.ignored."""
+    """Strafen bei greedy (temperature 0): nur ausdrücklich angegebene Werte ungleich neutral, sonst None.
+    Standard bleibt exact = argmax ohne Strafe (Code/Agenten: 0); Qwen empfiehlt presence_penalty 1,5 gegen
+    Schleifen bei Denken aus. Bedeutung in flashnext (Gufo-Sampler): presence = einmal je Token, das in DIESER
+    Antwort schon vorkam (ganze Antwort, kein Fenster); llama.cpp straft dagegen nur im Fenster der letzten
+    repeat_last_n (64) Tokens. Ohne Sampling-Unterstützung der Engine landet der Wert in tobu.ignored."""
     if resolve(body, False) is not None and resolve(body, True) is not None:
-        return None                       # sampling is used: penalties run there as well
+        return None                       # es wird gesampelt: Strafen laufen dort mit
     out = {}
     for k in PENALTY_KEYS:
         v = body.get(k)
@@ -70,17 +77,17 @@ class Sampler:
         self.rng = np.random.default_rng(p.get("seed"))
         self.prompt = np.unique(np.asarray(prompt_ids, dtype=np.int64)) if prompt_ids else np.zeros(0, np.int64)
         self.out: Counter = Counter()
-        self._pm = None                 # prompt mask on the logits' device (repetition penalty)
-        self.n_masked = 0               # draws with mask (drawn token did not fit the format grammar)
+        self._pm = None                 # Prompt-Maske auf dem Gerät der Logits (Wiederholungsstrafe)
+        self.n_masked = 0               # Ziehungen mit Maske (gezogenes Token passte nicht zur Formatgrammatik)
 
-    # ------------------------------------------------------------------ one computation for all paths
+    # ------------------------------------------------------------------ eine Rechnung für alle Wege
     def _penal(self) -> bool:
         p = self.p
         return float(p.get("repetition_penalty") or 1.0) != 1.0 or bool(p.get("presence_penalty")) or \
             bool(p.get("frequency_penalty"))
 
     def _x_np(self, row, extra=()) -> np.ndarray:
-        """One row (numpy) -> fp64 after penalties and temperature; extra = tokens that additionally count as output."""
+        """Eine Zeile (numpy) -> fp64 nach Strafen und Temperatur; extra = Tokens, die zusätzlich als Ausgabe zählen."""
         p = self.p
         x = np.asarray(row, dtype=np.float64).reshape(-1).copy()
         out = self.out + Counter(extra) if extra else self.out
@@ -98,7 +105,7 @@ class Sampler:
         return x
 
     def _x_torch(self, rows, extra=()):
-        """Rows [R, V] (torch) -> fp64 [R, V] after penalties and temperature; row i counts extra[:i] as output."""
+        """Zeilen [R, V] (torch) -> fp64 [R, V] nach Strafen und Temperatur; Zeile i zählt extra[:i] als Ausgabe."""
         import torch
 
         p = self.p
@@ -129,10 +136,10 @@ class Sampler:
         return x / _dt(float(p["temperature"]), x.device)
 
     def cands(self, rows, extra=()) -> list:
-        """Candidates per row: [(ids, z)] descending (ties: smaller ID first), at most top_k, z = logit after
-        penalties/temperature (fp64). rows: [R, V] (torch or numpy) or [V]."""
+        """Kandidaten je Zeile: [(ids, z)] absteigend (Gleichstand: kleinere ID zuerst), höchstens top_k, z = Logit nach
+        Strafen/Temperatur (fp64). rows: [R, V] (torch oder numpy) bzw. [V]."""
         k = int(self.p.get("top_k") or 0)
-        if not hasattr(rows, "is_cuda"):                       # numpy (test engines, MLX)
+        if not hasattr(rows, "is_cuda"):                       # numpy (Test-Engines, MLX)
             rows = np.asarray(rows).reshape(-1, np.asarray(rows).shape[-1])
             return [_canon(self._x_np(rows[i], list(extra)[:i]), k) for i in range(rows.shape[0])]
         import torch
@@ -140,15 +147,15 @@ class Sampler:
         rows = rows if rows.dim() == 2 else rows.unsqueeze(0)
         R, V = rows.shape
         fast = not self._penal() and 0 < k < V
-        # without penalties: top_k directly on the fp32 logits (x / T is strictly monotonic and keeps distinct fp32 values
-        # distinct), then the division in fp64 on the host – the same values as the general path
+        # ohne Strafen: top_k direkt auf den fp32-Logits (x / T ist streng monoton und hält verschiedene fp32-Werte
+        # verschieden), die Division in fp64 dann auf dem Host – dieselben Werte wie der allgemeine Weg
         x = rows if fast else self._x_torch(rows, extra)
-        if not 0 < k < V:                                      # without top_k: whole rows (rare, slow)
+        if not 0 < k < V:                                      # ohne top_k: ganze Zeilen (selten, langsam)
             xs = x.cpu().numpy()
             return [_canon(xs[i], 0) for i in range(R)]
         kk = min(V, k + 32)
         val, idx = torch.topk(x, kk, dim=1)
-        both = torch.cat([val.to(torch.float64), idx.to(torch.float64)], 1).cpu().numpy()   # one transfer
+        both = torch.cat([val.to(torch.float64), idx.to(torch.float64)], 1).cpu().numpy()   # eine Übertragung
         res = []
         for i in range(R):
             v, ix = both[i, :kk], both[i, kk:].astype(np.int64)
@@ -156,7 +163,7 @@ class Sampler:
                 v = v / float(self.p["temperature"])
             o = np.lexsort((ix, -v))
             v, ix = v[o], ix[o]
-            if kk < V and v[k - 1] == v[-1]:                  # tie extends beyond the fetched ones
+            if kk < V and v[k - 1] == v[-1]:                  # Gleichstand reicht über die geholten hinaus
                 res.append(_canon(self._x_np(rows[i].cpu().numpy(), list(extra)[:i]) if fast
                                   else x[i].cpu().numpy(), k))
             else:
@@ -164,13 +171,13 @@ class Sampler:
         return res
 
     def full(self, row):
-        """Whole row after penalties/temperature (numpy fp64), for the format grammar's mask."""
+        """Ganze Zeile nach Strafen/Temperatur (numpy fp64), für die Maske der Formatgrammatik."""
         if hasattr(row, "is_cuda"):
             return self._x_torch(row.reshape(1, -1))[0].cpu().numpy()
         return self._x_np(row)
 
     def dist(self, idx, z):
-        """Candidates (descending) -> (ids, p) after top_p and min_p."""
+        """Kandidaten (absteigend) -> (ids, p) nach top_p und min_p."""
         p = self.p
         pr = np.exp(z - z[0])
         pr /= pr.sum()
@@ -188,7 +195,7 @@ class Sampler:
         return int(idx[self.rng.choice(len(idx), p=pr)])
 
     def _masked(self, row, allowed):
-        """Chain only over allowed tokens (format grammar) -> (ids, p)."""
+        """Kette nur über erlaubte Tokens (Formatgrammatik) -> (ids, p)."""
         self.n_masked += 1
         x = self.full(row)
         k = int(self.p.get("top_k") or 0)
@@ -207,8 +214,8 @@ class Sampler:
         return self.dist(idx, x[idx])
 
     def distribution(self, cand, row, allowed=None) -> dict:
-        """The distribution pick() draws from, written out: {token: p} (6c needs p(x) for min(1, p/q) and the
-        residual distribution). With format grammar as in the fork: p = Pu·[allowed] + Pu(not allowed)·P_masked."""
+        """Die Verteilung, aus der pick() zieht, ausgeschrieben: {Token: p} (6c braucht p(x) für min(1, p/q) und die
+        Rest-Verteilung). Mit Formatgrammatik wie im Fork: p = Pu·[erlaubt] + Pu(nicht erlaubt)·P_maskiert."""
         idx, pr = self.dist(*cand)
         out = {int(t): float(x) for t, x in zip(idx, pr)}
         if allowed is None:
@@ -222,17 +229,17 @@ class Sampler:
         return out
 
     def pick(self, cand, row, allowed=None) -> int:
-        """One token from the distribution (does not count it). allowed(tok) -> bool (format grammar): as in the fork, first
-        draw without mask; if the token does not fit, run the chain (top_k/top_p/min_p) over allowed tokens only and draw again."""
+        """Ein Token aus der Verteilung (zählt es nicht). allowed(tok) -> bool (Formatgrammatik): wie im Fork erst ohne
+        Maske ziehen; passt das Token nicht, die Kette (top_k/top_p/min_p) nur über erlaubte Tokens und neu ziehen."""
         t = self.draw(*self.dist(*cand))
         if allowed is None or allowed(t):
             return t
         self.n_masked += 1
         x = self.full(row)
         k = int(self.p.get("top_k") or 0)
-        want = k if k > 0 else 1000                 # allowed tokens in descending order (at most top_k or 1000)
+        want = k if k > 0 else 1000                 # erlaubte Tokens in absteigender Folge (höchstens top_k bzw. 1000)
         rk = getattr(getattr(allowed, "__self__", None), "ranked", None)
-        if rk is not None:                          # format grammar: preselection by first byte, same order
+        if rk is not None:                          # Formatgrammatik: Vorauswahl nach dem ersten Byte, dieselbe Folge
             sel = rk(x, want)
         else:
             sel = []
@@ -245,22 +252,22 @@ class Sampler:
         return self.draw(*self.dist(idx, x[idx]))
 
     def __call__(self, logits, allowed=None) -> int:
-        """Without draft: draw one token from one row and count it as output."""
+        """Ohne Entwurf: ein Token aus einer Zeile ziehen und als Ausgabe zählen."""
         t = self.pick(self.cands(logits)[0], logits, allowed)
         self.out[t] += 1
         return t
 
 
 def _dt(v: float, dev):
-    """Divisor as a tensor on the device: torch on CUDA divides by a Python scalar via reciprocal multiplication
-    (a * (1/b)), numpy rounds a / b directly – with a tensor both compute the same IEEE division."""
+    """Teiler als Tensor auf dem Gerät: torch teilt auf CUDA durch einen Python-Skalar per Kehrwert-Multiplikation
+    (a * (1/b)), numpy rundet a / b direkt – mit einem Tensor rechnen beide dieselbe IEEE-Division."""
     import torch
 
     return torch.tensor(v, dtype=torch.float64, device=dev)
 
 
 def _canon(x: np.ndarray, k: int):
-    """top_k of a row with fixed order (value descending, on ties smaller ID first)."""
+    """top_k einer Zeile mit fester Reihenfolge (Wert absteigend, bei Gleichstand kleinere ID zuerst)."""
     V = x.size
     if 0 < k < V:
         kk = min(V, k + 32)
@@ -276,26 +283,26 @@ def _canon(x: np.ndarray, k: int):
 
 
 class SampledVerifier:
-    """Wrapper around an engine's verifier: drawing instead of argmax.
-    spec=False: without draft, one position per round (previous behaviour). The engine needs logits() and resample(tok).
-    spec=True (L38, item 6a/b): drafts as with greedy; the engine needs verify_rows(draft) -> logits of all
-    verification rows [T, V] and commit(m, tok) (commit m draft tokens + the drawn token). Per row a token is drawn from the full
-    distribution as long as the drawn token equals the draft (exact, see module head)."""
+    """Hülle um den Verifier einer Engine: Ziehen statt Argmax.
+    spec=False: ohne Entwurf, eine Position je Runde (bisher). Die Engine braucht logits() und resample(tok).
+    spec=True (L38, Punkt 6a/b): Entwürfe wie bei greedy; die Engine braucht verify_rows(draft) -> Logits aller
+    Prüfzeilen [T, V] und commit(m, tok) (m Entwurfs-Tokens + gezogenes Token übernehmen). Je Zeile wird aus der vollen
+    Verteilung gezogen, solange das gezogene Token dem Entwurf gleicht (exakt, siehe Modulkopf)."""
 
     def __init__(self, v, sampler: Sampler, fmt=None, spec: bool = False, stop=frozenset(), q_mtp: bool = False):
         self.v, self.s, self.fmt = v, sampler, fmt
-        self.n_q, self.n_q_acc = 0, 0     # 6c: draft tokens with distribution q, of which accepted
+        self.n_q, self.n_q_acc = 0, 0     # 6c: Entwurfs-Tokens mit Verteilung q, davon angenommen
         rows = callable(getattr(v, "verify_rows", None))
         self.spec = bool(spec) and rows
-        if self.spec and q_mtp and hasattr(v, "q_sampler"):   # 6c: draw the MTP draft from the head's distribution
+        if self.spec and q_mtp and hasattr(v, "q_sampler"):   # 6c: MTP-Entwurf aus der Verteilung des Kopfs ziehen
             v.q_sampler = Sampler({k: x for k, x in sampler.p.items() if "penalty" not in k}, [])
             v.q_sampler.rng = sampler.rng
-        self.dev = rows                 # verify via verify_rows/commit, logits as GPU rows (only top_k to the host)
+        self.dev = rows                 # Prüfen über verify_rows/commit, Logits als GPU-Zeilen (nur top_k zum Host)
         self.stop = set(stop) | (set(fmt.eog) if fmt is not None else set())
-        self.n_forced = 0               # positions without drawing (grammar allows exactly one token, 6a)
+        self.n_forced = 0               # Positionen ohne Ziehen (Grammatik erlaubt genau ein Token, 6a)
         self.n_drawn = 0
 
-    def __getattr__(self, k):           # self_draft, peek_self, last_head, t_catch ... of the engine
+    def __getattr__(self, k):           # self_draft, peek_self, last_head, t_catch ... der Engine
         if k in ("v", "s", "fmt", "spec", "stop", "dev", "n_q", "n_q_acc"):
             raise AttributeError(k)
         return getattr(self.v, k)
@@ -309,7 +316,7 @@ class SampledVerifier:
         return getattr(self.v, "t_prefill", 0.0)
 
     def _one(self, get_cand, row) -> int:
-        """Token for one position: grammar point mass without drawing, otherwise draw (with grammar like the fork)."""
+        """Token für eine Position: Punktmaß der Grammatik ohne Ziehen, sonst ziehen (mit Grammatik wie der Fork)."""
         f = self.fmt
         if f is not None:
             t = f.single()
@@ -334,7 +341,7 @@ class SampledVerifier:
 
     def verify(self, draft: list[int]):
         if not self.spec and not self.dev:
-            assert not draft, "sampling without draft"
+            assert not draft, "Sampling ohne Entwurf"
             self.v.verify([])
             row = self.v.logits()
             t = self._one(lambda: self.s.cands(row)[0], row)
@@ -342,29 +349,29 @@ class SampledVerifier:
             self.v.resample(t)
             return 0, t
         if not self.spec:
-            assert not draft, "sampling without draft"
+            assert not draft, "Sampling ohne Entwurf"
         d = list(draft) if self.spec else []
         qs = None
         if d and getattr(self.v, "q_sampler", None) is not None and getattr(self.v, "used_self", False):
-            ls = getattr(self.v, "last_self", None)              # draft comes from the head: q per position known
+            ls = getattr(self.v, "last_self", None)              # Entwurf stammt aus dem Kopf: q je Position bekannt
             if ls and list(ls[0][: len(d)]) == d:
                 qs = ls[1][: len(d)]
         if hasattr(self.v, "used_self"):
             self.v.used_self = False
         if d and self.fmt is not None:
             k = self.fmt.prefix(d)
-            # 6c: the first forbidden token stays in and is verified (p = 0 -> rejected, residual distribution); drawing
-            # from p there without verification would shift the distribution
+            # 6c: das erste verbotene Token bleibt drin und wird geprüft (p = 0 -> verworfen, Rest-Verteilung); wer
+            # dort ohne Prüfung aus p zöge, verschöbe die Verteilung
             d = d[: k + 1] if qs is not None else d[:k]
         cut = next((i + 1 for i, t in enumerate(d) if t in self.stop), None)
-        if cut is not None:             # after a stop token verify nothing more
+        if cut is not None:             # nach einem Stopp-Token nichts mehr prüfen
             d = d[:cut]
         rows = self.v.verify_rows(d)
         d = d[: rows.shape[0] - 1]
         cache, base = [], self.s.out.copy()
 
         def cand(i):
-            if not cache:               # all rows at once: output up to before the round, row i additionally counts d[:i]
+            if not cache:               # alle Zeilen auf einmal: Ausgabe bis vor die Runde, Zeile i zählt d[:i] dazu
                 cur, self.s.out = self.s.out, base
                 try:
                     cache.extend(self.s.cands(rows, d))
@@ -380,7 +387,7 @@ class SampledVerifier:
             self._take(t)
             if m < len(d) and t == d[m]:
                 m += 1
-                if t in self.stop:      # end inside the draft: the following token does not count (is cut off)
+                if t in self.stop:      # Ende im Entwurf: das Folgetoken zählt nicht (wird abgeschnitten)
                     t = int(cand(m)[0][0])
                     break
                 continue
@@ -399,8 +406,8 @@ class SampledVerifier:
         return self.s.distribution(cand(i), rows[i], f.allowed if f is not None else None)
 
     def _verify_q(self, rows, d, qs, cand):
-        """6c (Leviathan/Chen): draft d_i drawn from q_i; accept with min(1, p(d_i)/q_i(d_i)), otherwise draw from
-        norm(max(0, p - q_i)) and stop; everything accepted -> bonus token from p. Exact in distribution."""
+        """6c (Leviathan/Chen): Entwurf d_i aus q_i gezogen; annehmen mit min(1, p(d_i)/q_i(d_i)), sonst aus
+        norm(max(0, p - q_i)) ziehen und abbrechen; alles angenommen -> Bonus-Token aus p. Exakt in der Verteilung."""
         rng = self.s.rng
         m = 0
         while True:
@@ -424,7 +431,7 @@ class SampledVerifier:
                 src, tot = p, sum(p.values())
             toks = np.fromiter(src.keys(), np.int64)
             pr = np.fromiter(src.values(), np.float64) / tot
-            o = np.argsort(toks)                                 # fixed order for drawing
+            o = np.argsort(toks)                                 # feste Reihenfolge für das Ziehen
             t = int(toks[o][rng.choice(len(toks), p=pr[o])])
             self._take(t)
             break

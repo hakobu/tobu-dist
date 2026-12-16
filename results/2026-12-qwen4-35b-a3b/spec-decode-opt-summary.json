@@ -1,0 +1,397 @@
+{
+  "description": "Lossless spec-decode optimizations (DEFER_LOGITS, DRAFT_LATIN, ASYNC_MTP_KV, calibrated DFlash2/MTP sampled gates), Qwen4-35B-A3B UD-Q4_K_XL, one Strix Halo, 85 W",
+  "data": {
+    "P1_prod_base": {
+      "en-think-T0.0": {
+        "tps": 108.51,
+        "t_per_p": 3.0,
+        "ms_per_p": 27.65,
+        "df": 56,
+        "sha": "29210361ff4bb4aa",
+        "spec": "Arm C"
+      },
+      "en-think-T0.6": {
+        "tps": 95.5,
+        "t_per_p": 3.112,
+        "ms_per_p": 32.59,
+        "df": 64.0,
+        "sha": "37dabd990f058c7c",
+        "spec": "Arm C (Sampling, exakt, Engine)"
+      },
+      "en-nothink-T0.0": {
+        "tps": 99.03,
+        "t_per_p": 2.898,
+        "ms_per_p": 29.26,
+        "df": 4,
+        "sha": "eb04772459c5aedc",
+        "spec": "Arm C"
+      },
+      "en-nothink-T0.6": {
+        "tps": 84.77,
+        "t_per_p": 2.655,
+        "ms_per_p": 31.29,
+        "df": 8.0,
+        "sha": "605481a002bac919",
+        "spec": "Arm C (Sampling, exakt, Engine)"
+      },
+      "en-code-T0.0": {
+        "tps": 103.84,
+        "t_per_p": 2.833,
+        "ms_per_p": 27.29,
+        "df": 56,
+        "sha": "6674310af7d47f3f",
+        "spec": "Arm C"
+      },
+      "en-code-T0.6": {
+        "tps": 86.48,
+        "t_per_p": 2.789,
+        "ms_per_p": 32.24,
+        "df": 63.0,
+        "sha": "0b096c7dacd50223",
+        "spec": "Arm C (Sampling, exakt, Engine)"
+      },
+      "de-story-T0.6": {
+        "tps": 79.83,
+        "t_per_p": 2.257,
+        "ms_per_p": 28.3,
+        "df": 34.0,
+        "sha": "7d76f657e789bb09",
+        "spec": "Arm C (Sampling, exakt, Engine)"
+      },
+      "de-think-T0.0": {
+        "tps": 80.96,
+        "t_per_p": 2.143,
+        "ms_per_p": 26.47,
+        "df": 56,
+        "sha": "472c89f223ef1960",
+        "spec": "Arm C"
+      },
+      "de-think-T0.6": {
+        "tps": 78.08,
+        "t_per_p": 2.45,
+        "ms_per_p": 31.34,
+        "df": 56.0,
+        "sha": "5c8d88d09cd4348f",
+        "spec": "Arm C (Sampling, exakt, Engine)"
+      },
+      "de-nothink-T0.0": {
+        "tps": 82.97,
+        "t_per_p": 2.339,
+        "ms_per_p": 28.2,
+        "df": 4,
+        "sha": "cf043e0a970b3f16",
+        "spec": "Arm C"
+      },
+      "de-nothink-T0.6": {
+        "tps": 69.2,
+        "t_per_p": 2.125,
+        "ms_per_p": 30.73,
+        "df": 4.0,
+        "sha": "50eeaaec877a5326",
+        "spec": "Arm C (Sampling, exakt, Engine)"
+      },
+      "long-32k-T0.6": {
+        "tps": 93.63,
+        "t_per_p": 3.428,
+        "ms_per_p": 36.55,
+        "df": 8.0,
+        "sha": "0317a22714302608",
+        "spec": "Arm C (Sampling, exakt, Engine)"
+      }
+    },
+    "P2_core_opt": {
+      "en-think-T0.0": {
+        "tps": 108.69,
+        "t_per_p": 3.0,
+        "ms_per_p": 27.6,
+        "df": 56,
+        "sha": "29210361ff4bb4aa",
+        "spec": "Arm C"
+      },
+      "en-think-T0.6": {
+        "tps": 94.89,
+        "t_per_p": 2.904,
+        "ms_per_p": 30.59,
+        "df": 36.0,
+        "sha": "534aafc0ed651e0c",
+        "spec": "Arm C (Sampling, exakt, Engine)"
+      },
+      "en-nothink-T0.0": {
+        "tps": 99.23,
+        "t_per_p": 2.898,
+        "ms_per_p": 29.2,
+        "df": 4,
+        "sha": "eb04772459c5aedc",
+        "spec": "Arm C"
+      },
+      "en-nothink-T0.6": {
+        "tps": 88.69,
+        "t_per_p": 2.759,
+        "ms_per_p": 31.1,
+        "df": 6.0,
+        "sha": "5be670755d215f07",
+        "spec": "Arm C (Sampling, exakt, Engine)"
+      },
+      "en-code-T0.0": {
+        "tps": 104.46,
+        "t_per_p": 2.833,
+        "ms_per_p": 27.12,
+        "df": 56,
+        "sha": "6674310af7d47f3f",
+        "spec": "Arm C"
+      },
+      "en-code-T0.6": {
+        "tps": 89.65,
+        "t_per_p": 2.629,
+        "ms_per_p": 29.39,
+        "df": 40.0,
+        "sha": "cb95e65518d2bb68",
+        "spec": "Arm C (Sampling, exakt, Engine)"
+      },
+      "de-story-T0.6": {
+        "tps": 77.66,
+        "t_per_p": 2.28,
+        "ms_per_p": 29.35,
+        "df": 56.0,
+        "sha": "d966426d54ba02f1",
+        "spec": "Arm C (Sampling, exakt, Engine)"
+      },
+      "de-think-T0.0": {
+        "tps": 83.18,
+        "t_per_p": 2.143,
+        "ms_per_p": 25.76,
+        "df": 56,
+        "sha": "472c89f223ef1960",
+        "spec": "Arm C"
+      },
+      "de-think-T0.6": {
+        "tps": 73.35,
+        "t_per_p": 2.152,
+        "ms_per_p": 29.32,
+        "df": 56.0,
+        "sha": "6c9a2f497caaf21b",
+        "spec": "Arm C (Sampling, exakt, Engine)"
+      },
+      "de-nothink-T0.0": {
+        "tps": 88.24,
+        "t_per_p": 2.383,
+        "ms_per_p": 27.01,
+        "df": 8,
+        "sha": "cf043e0a970b3f16",
+        "spec": "Arm C"
+      },
+      "de-nothink-T0.6": {
+        "tps": 70.52,
+        "t_per_p": 2.027,
+        "ms_per_p": 28.73,
+        "df": 4.0,
+        "sha": "7d7d96a31415386b",
+        "spec": "Arm C (Sampling, exakt, Engine)"
+      },
+      "long-32k-T0.6": {
+        "tps": 91.26,
+        "t_per_p": 3.353,
+        "ms_per_p": 36.64,
+        "df": 8.0,
+        "sha": "4bdc7e575e2112e3",
+        "spec": "Arm C (Sampling, exakt, Engine)"
+      }
+    },
+    "P4_mtp_opt": {
+      "en-think-T0.0": {
+        "tps": 110.29,
+        "t_per_p": 3.11,
+        "ms_per_p": 28.2,
+        "df": 0,
+        "sha": "29210361ff4bb4aa",
+        "spec": "Arm C"
+      },
+      "en-think-T0.6": {
+        "tps": 85.5,
+        "t_per_p": 2.931,
+        "ms_per_p": 34.28,
+        "df": 0.0,
+        "sha": "a64cc1a5b534d939",
+        "spec": "Arm C (Sampling, exakt, Engine)"
+      },
+      "en-nothink-T0.0": {
+        "tps": 99.14,
+        "t_per_p": 2.865,
+        "ms_per_p": 28.9,
+        "df": 0,
+        "sha": "eb04772459c5aedc",
+        "spec": "Arm C"
+      },
+      "en-nothink-T0.6": {
+        "tps": 76.23,
+        "t_per_p": 2.742,
+        "ms_per_p": 35.97,
+        "df": 0.0,
+        "sha": "900d98d7d6ed4a87",
+        "spec": "Arm C (Sampling, exakt, Engine)"
+      },
+      "en-code-T0.0": {
+        "tps": 103.45,
+        "t_per_p": 2.802,
+        "ms_per_p": 27.09,
+        "df": 0,
+        "sha": "6674310af7d47f3f",
+        "spec": "Arm C"
+      },
+      "en-code-T0.6": {
+        "tps": 89.52,
+        "t_per_p": 2.966,
+        "ms_per_p": 33.13,
+        "df": 0.0,
+        "sha": "75c9f83ce35e104f",
+        "spec": "Arm C (Sampling, exakt, Engine)"
+      },
+      "de-story-T0.6": {
+        "tps": 77.72,
+        "t_per_p": 2.551,
+        "ms_per_p": 32.83,
+        "df": 0.0,
+        "sha": "48daec02927c588f",
+        "spec": "Arm C (Sampling, exakt, Engine)"
+      },
+      "de-think-T0.0": {
+        "tps": 80.58,
+        "t_per_p": 2.073,
+        "ms_per_p": 25.73,
+        "df": 0,
+        "sha": "472c89f223ef1960",
+        "spec": "Arm C"
+      },
+      "de-think-T0.6": {
+        "tps": 65.0,
+        "t_per_p": 2.082,
+        "ms_per_p": 32.02,
+        "df": 0.0,
+        "sha": "1a6be0beb65cf511",
+        "spec": "Arm C (Sampling, exakt, Engine)"
+      },
+      "de-nothink-T0.0": {
+        "tps": 87.18,
+        "t_per_p": 2.339,
+        "ms_per_p": 26.84,
+        "df": 0,
+        "sha": "cf043e0a970b3f16",
+        "spec": "Arm C"
+      },
+      "de-nothink-T0.6": {
+        "tps": 63.14,
+        "t_per_p": 2.108,
+        "ms_per_p": 33.38,
+        "df": 0.0,
+        "sha": "a1289996dfab4feb",
+        "spec": "Arm C (Sampling, exakt, Engine)"
+      },
+      "long-32k-T0.6": {
+        "tps": 105.47,
+        "t_per_p": 3.85,
+        "ms_per_p": 36.46,
+        "df": 0.0,
+        "sha": "dfbf28037e74bd0f",
+        "spec": "Arm C (Sampling, exakt, Engine)"
+      }
+    },
+    "P5_auto_opt": {
+      "en-think-T0.0": {
+        "tps": 111.69,
+        "t_per_p": 3.188,
+        "ms_per_p": 28.54,
+        "df": 63,
+        "sha": "29210361ff4bb4aa",
+        "spec": "Arm C"
+      },
+      "en-think-T0.6": {
+        "tps": 83.32,
+        "t_per_p": 2.883,
+        "ms_per_p": 34.62,
+        "df": 71.5,
+        "sha": "0191fcd0c19b56d7",
+        "spec": "Arm C (Sampling, exakt, Engine)"
+      },
+      "en-nothink-T0.0": {
+        "tps": 99.54,
+        "t_per_p": 2.931,
+        "ms_per_p": 29.45,
+        "df": 16,
+        "sha": "eb04772459c5aedc",
+        "spec": "Arm C"
+      },
+      "en-nothink-T0.6": {
+        "tps": 72.28,
+        "t_per_p": 2.644,
+        "ms_per_p": 36.58,
+        "df": 45.0,
+        "sha": "f8567668aad26cdf",
+        "spec": "Arm C (Sampling, exakt, Engine)"
+      },
+      "en-code-T0.0": {
+        "tps": 102.12,
+        "t_per_p": 2.931,
+        "ms_per_p": 28.7,
+        "df": 61,
+        "sha": "6674310af7d47f3f",
+        "spec": "Arm C"
+      },
+      "en-code-T0.6": {
+        "tps": 84.13,
+        "t_per_p": 2.934,
+        "ms_per_p": 34.89,
+        "df": 64.0,
+        "sha": "d20b903459fe0f54",
+        "spec": "Arm C (Sampling, exakt, Engine)"
+      },
+      "de-story-T0.6": {
+        "tps": 75.72,
+        "t_per_p": 2.6,
+        "ms_per_p": 34.31,
+        "df": 58.0,
+        "sha": "b6b09666669c91f8",
+        "spec": "Arm C (Sampling, exakt, Engine)"
+      },
+      "de-think-T0.0": {
+        "tps": 78.57,
+        "t_per_p": 2.179,
+        "ms_per_p": 27.74,
+        "df": 101,
+        "sha": "472c89f223ef1960",
+        "spec": "Arm C"
+      },
+      "de-think-T0.6": {
+        "tps": 69.22,
+        "t_per_p": 2.31,
+        "ms_per_p": 33.38,
+        "df": 58.0,
+        "sha": "6c086666b30787ae",
+        "spec": "Arm C (Sampling, exakt, Engine)"
+      },
+      "de-nothink-T0.0": {
+        "tps": 87.7,
+        "t_per_p": 2.361,
+        "ms_per_p": 26.92,
+        "df": 16,
+        "sha": "cf043e0a970b3f16",
+        "spec": "Arm C"
+      },
+      "de-nothink-T0.6": {
+        "tps": 65.9,
+        "t_per_p": 2.191,
+        "ms_per_p": 33.24,
+        "df": 14.0,
+        "sha": "c1fc6a547bc83295",
+        "spec": "Arm C (Sampling, exakt, Engine)"
+      },
+      "long-32k-T0.6": {
+        "tps": 98.03,
+        "t_per_p": 3.822,
+        "ms_per_p": 38.98,
+        "df": 8.0,
+        "sha": "33f687209687b520",
+        "spec": "Arm C (Sampling, exakt, Engine)"
+      }
+    }
+  }
+}

@@ -1,7 +1,7 @@
-# tobu (fingerprint by state): hash over the sources that determine the content of a session snapshot
-# (kernels, model computation, prefill flow, snapshot header with lookup/MTP state). Not included: tobu/ (protocol, server
-# binding), sampling/JSON/logging/platform. Same hash -> snapshots from another build are valid.
-# Usage: cmake -DROOT=<engine> -DOUT=<state_id.h> -DEXTRA=<compiler/target> -P state_id.cmake
+# tobu (Fingerabdruck nach Zustand): Hash über die Quellen, die den Inhalt eines Session-Snapshots bestimmen
+# (Kerne, Modellrechnung, Prefill-Ablauf, Snapshot-Kopf mit Lookup-/MTP-Zustand). Nicht dabei: tobu/ (Protokoll, Server-
+# Anbindung), Sampling/JSON/Logging/Plattform. Gleicher Hash -> Snapshots eines anderen Baus sind gültig.
+# Aufruf: cmake -DROOT=<engine> -DOUT=<state_id.h> -DEXTRA=<Compiler/Ziel> -P state_id.cmake
 set(PATTERNS
   src/engine.cpp src/engine.hpp src/config.cpp src/config.hpp src/weights.cpp src/weights.hpp
   src/rope_scaling.cpp src/rope_scaling.hpp src/ggml_q2_0.hpp src/ngram.cpp src/ngram.hpp
@@ -16,11 +16,11 @@ foreach(p ${PATTERNS})
 endforeach()
 list(REMOVE_DUPLICATES FILES)
 list(SORT FILES)
-list(FILTER FILES EXCLUDE REGEX "[.]md$")   # Docs (e.g. VENDOR.md) determine no state
-set(ALL "toolchain:${EXTRA}\n")   # Compiler/version/GPU target: different kernels -> different state
-# The normalized content is hashed: comments removed, whitespace collapsed to one space (TOB-61). Pure comment/
-# formatting changes thus keep the state_id (and the SSD prefix caches); every code/number change changes it.
-# String literals are kept (the first alternative catches them before "//" or "#"), otherwise the file is hashed raw.
+list(FILTER FILES EXCLUDE REGEX "[.]md$")   # Doku (z. B. VENDOR.md) bestimmt keinen Zustand
+set(ALL "toolchain:${EXTRA}\n")   # Compiler/Version/GPU-Ziel: andere Kerne -> anderer Zustand
+# Gehasht wird der normalisierte Inhalt: Kommentare raus, Leerraum auf ein Leerzeichen (TOB-61). Reine Kommentar-/
+# Formatänderungen behalten so die state_id (und die SSD-Präfix-Caches); jede Code-/Zahlenänderung ändert sie.
+# Zeichenketten bleiben erhalten (die erste Alternative fängt sie vor "//" bzw. "#" ab), sonst Datei roh hashen.
 set(RE_STR "(\"([^\"\\\\\n]|\\\\.)*\"|'([^'\\\\\n]|\\\\.)*')")
 set(RE_C "${RE_STR}|//[^\n]*|/[*]([^*]|[*]+[^*/])*[*]+/")
 set(RE_CMAKE "(\"([^\"\\\\]|\\\\.)*\")|#[[]=*[[]([^]]|][^]])*]=*]|#[^\n]*")
@@ -35,9 +35,9 @@ foreach(f ${FILES})
   endif()
   if(re)
     file(READ ${ROOT}/${f} c)
-    # Without backreference "\\1" (TOB-62): CMake < 3.29 aborts on "\\1" if the group did not participate in the match
-    # (comment match: "out-of-range escape"). Hence match by match: keep string literals, drop comments.
-    # Same result as REGEX REPLACE in CMake >= 3.29, hence the same state_id.
+    # Ohne Rückverweis "\\1" (TOB-62): CMake < 3.29 bricht bei "\\1" ab, wenn die Gruppe nicht mitgetroffen hat
+    # (Kommentar-Treffer: "out-of-range escape"). Daher Treffer für Treffer: Zeichenketten behalten, Kommentare streichen.
+    # Gleiches Ergebnis wie REGEX REPLACE in CMake >= 3.29, also gleiche state_id.
     set(rest "${c}")
     set(c "")
     while(1)
@@ -45,7 +45,7 @@ foreach(f ${FILES})
       if(m STREQUAL "")
         break()
       endif()
-      string(FIND "${rest}" "${m}" pos)   # first occurrence of the text = position of the match (leftmost)
+      string(FIND "${rest}" "${m}" pos)   # erste Fundstelle des Texts = Fundstelle des Treffers (am weitesten links)
       string(SUBSTRING "${rest}" 0 ${pos} vor)
       string(APPEND c "${vor}")
       string(SUBSTRING "${m}" 0 1 m0)

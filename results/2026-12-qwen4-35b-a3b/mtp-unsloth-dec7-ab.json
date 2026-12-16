@@ -1,0 +1,2447 @@
+{
+  "description": "Qwen4-35B-A3B UD-Q4_K_XL MTP head A/B (kaizen-v1 vs official Unsloth Dec-7 Q8_0 MTP), one Strix Halo, 85 W, greedy T=0, median of 3 after 1 warmup",
+  "data": {
+    "kaizen_mtp_d2": {
+      "boot_s": 15.5,
+      "mtp": "mtp-Qwen4-35B-A3B-kaizen-v1-Q8_0.gguf",
+      "dflash": false,
+      "code": {
+        "tg_med": 96.35,
+        "tg_vals": [
+          96.35,
+          96.41,
+          95.05
+        ],
+        "acc_len_med": 2.337,
+        "acc_len_vals": [
+          2.337,
+          2.337,
+          2.337
+        ],
+        "drafts_0": {
+          "cycles": 86,
+          "accepted": 115,
+          "mtp": 115,
+          "history": 0,
+          "link": 0,
+          "store": 0,
+          "copy_cycles": 0,
+          "link_cycles": 0,
+          "store_cycles": 0,
+          "history_cycles": 0,
+          "dflash_cycles": 0
+        },
+        "sha256": "bae39d3a3a74",
+        "runs": [
+          {
+            "in_tok": 71,
+            "out_tok": 200,
+            "tg_tps": 96.35,
+            "wall_ms": 2163.4,
+            "drafts": {
+              "cycles": 86,
+              "accepted": 115,
+              "mtp": 115,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 2.337,
+            "mtp_per_cycle": 1.337,
+            "sha256": "bae39d3a3a74"
+          },
+          {
+            "in_tok": 71,
+            "out_tok": 200,
+            "tg_tps": 96.41,
+            "wall_ms": 2159.1,
+            "drafts": {
+              "cycles": 86,
+              "accepted": 115,
+              "mtp": 115,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 2.337,
+            "mtp_per_cycle": 1.337,
+            "sha256": "bae39d3a3a74"
+          },
+          {
+            "in_tok": 71,
+            "out_tok": 200,
+            "tg_tps": 95.05,
+            "wall_ms": 2193.0,
+            "drafts": {
+              "cycles": 86,
+              "accepted": 115,
+              "mtp": 115,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 2.337,
+            "mtp_per_cycle": 1.337,
+            "sha256": "bae39d3a3a74"
+          }
+        ]
+      },
+      "prose": {
+        "tg_med": 83.01,
+        "tg_vals": [
+          83.01,
+          83.07,
+          82.29
+        ],
+        "acc_len_med": 1.933,
+        "acc_len_vals": [
+          1.933,
+          1.933,
+          1.933
+        ],
+        "drafts_0": {
+          "cycles": 104,
+          "accepted": 97,
+          "mtp": 97,
+          "history": 0,
+          "link": 0,
+          "store": 0,
+          "copy_cycles": 0,
+          "link_cycles": 0,
+          "store_cycles": 0,
+          "history_cycles": 0,
+          "dflash_cycles": 0
+        },
+        "sha256": "1aa749a33568",
+        "runs": [
+          {
+            "in_tok": 76,
+            "out_tok": 200,
+            "tg_tps": 83.01,
+            "wall_ms": 2496.3,
+            "drafts": {
+              "cycles": 104,
+              "accepted": 97,
+              "mtp": 97,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 1.933,
+            "mtp_per_cycle": 0.933,
+            "sha256": "1aa749a33568"
+          },
+          {
+            "in_tok": 76,
+            "out_tok": 200,
+            "tg_tps": 83.07,
+            "wall_ms": 2493.4,
+            "drafts": {
+              "cycles": 104,
+              "accepted": 97,
+              "mtp": 97,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 1.933,
+            "mtp_per_cycle": 0.933,
+            "sha256": "1aa749a33568"
+          },
+          {
+            "in_tok": 76,
+            "out_tok": 200,
+            "tg_tps": 82.29,
+            "wall_ms": 2520.2,
+            "drafts": {
+              "cycles": 104,
+              "accepted": 97,
+              "mtp": 97,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 1.933,
+            "mtp_per_cycle": 0.933,
+            "sha256": "1aa749a33568"
+          }
+        ]
+      },
+      "cold_4k": {
+        "tg_med": 87.94,
+        "tg_vals": [
+          88.7,
+          87.81,
+          87.94
+        ],
+        "acc_len_med": 2.254,
+        "acc_len_vals": [
+          2.254,
+          2.254,
+          2.254
+        ],
+        "drafts_0": {
+          "cycles": 71,
+          "accepted": 89,
+          "mtp": 89,
+          "history": 0,
+          "link": 0,
+          "store": 0,
+          "copy_cycles": 0,
+          "link_cycles": 0,
+          "store_cycles": 0,
+          "history_cycles": 0,
+          "dflash_cycles": 0
+        },
+        "sha256": "43bc3825367f",
+        "runs": [
+          {
+            "in_tok": 4078,
+            "out_tok": 160,
+            "tg_tps": 88.7,
+            "wall_ms": 3106.3,
+            "drafts": {
+              "cycles": 71,
+              "accepted": 89,
+              "mtp": 89,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 2.254,
+            "mtp_per_cycle": 1.254,
+            "sha256": "43bc3825367f"
+          },
+          {
+            "in_tok": 4078,
+            "out_tok": 160,
+            "tg_tps": 87.81,
+            "wall_ms": 3194.2,
+            "drafts": {
+              "cycles": 71,
+              "accepted": 89,
+              "mtp": 89,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 2.254,
+            "mtp_per_cycle": 1.254,
+            "sha256": "43bc3825367f"
+          },
+          {
+            "in_tok": 4078,
+            "out_tok": 160,
+            "tg_tps": 87.94,
+            "wall_ms": 3202.8,
+            "drafts": {
+              "cycles": 71,
+              "accepted": 89,
+              "mtp": 89,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 2.254,
+            "mtp_per_cycle": 1.254,
+            "sha256": "43bc3825367f"
+          }
+        ]
+      },
+      "tool": {
+        "tg_med": 101.45,
+        "tg_vals": [
+          102.08,
+          101.04,
+          101.45
+        ],
+        "acc_len_med": 2.5,
+        "acc_len_vals": [
+          2.5,
+          2.5,
+          2.5
+        ],
+        "drafts_0": {
+          "cycles": 10,
+          "accepted": 15,
+          "mtp": 15,
+          "history": 0,
+          "link": 0,
+          "store": 0,
+          "copy_cycles": 0,
+          "link_cycles": 0,
+          "store_cycles": 0,
+          "history_cycles": 0,
+          "dflash_cycles": 0
+        },
+        "sha256": null,
+        "runs": [
+          {
+            "tg_tps": 102.08,
+            "wall_ms": 409.9,
+            "drafts": {
+              "cycles": 10,
+              "accepted": 15,
+              "mtp": 15,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 2.5,
+            "tool_calls": [
+              {
+                "id": "call_32441f05c1c84988bdd850aa",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": "{\"city\": \"Berlin\"}"
+                }
+              }
+            ]
+          },
+          {
+            "tg_tps": 101.04,
+            "wall_ms": 370.4,
+            "drafts": {
+              "cycles": 10,
+              "accepted": 15,
+              "mtp": 15,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 2.5,
+            "tool_calls": [
+              {
+                "id": "call_3ff86b22e29e4d66898a11a7",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": "{\"city\": \"Berlin\"}"
+                }
+              }
+            ]
+          },
+          {
+            "tg_tps": 101.45,
+            "wall_ms": 368.6,
+            "drafts": {
+              "cycles": 10,
+              "accepted": 15,
+              "mtp": 15,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 2.5,
+            "tool_calls": [
+              {
+                "id": "call_59714da803b241f2a289381f",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": "{\"city\": \"Berlin\"}"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "unsloth_dec7_mtp_d2": {
+      "boot_s": 15.5,
+      "mtp": "mtp-Qwen4-35B-A3B-unsloth-dec7-Q8_0.gguf",
+      "dflash": false,
+      "code": {
+        "tg_med": 107.49,
+        "tg_vals": [
+          107.78,
+          107.49,
+          106.58
+        ],
+        "acc_len_med": 2.645,
+        "acc_len_vals": [
+          2.645,
+          2.645,
+          2.645
+        ],
+        "drafts_0": {
+          "cycles": 76,
+          "accepted": 125,
+          "mtp": 125,
+          "history": 0,
+          "link": 0,
+          "store": 0,
+          "copy_cycles": 0,
+          "link_cycles": 0,
+          "store_cycles": 0,
+          "history_cycles": 0,
+          "dflash_cycles": 0
+        },
+        "sha256": "bae39d3a3a74",
+        "runs": [
+          {
+            "in_tok": 71,
+            "out_tok": 200,
+            "tg_tps": 107.78,
+            "wall_ms": 1943.0,
+            "drafts": {
+              "cycles": 76,
+              "accepted": 125,
+              "mtp": 125,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 2.645,
+            "mtp_per_cycle": 1.645,
+            "sha256": "bae39d3a3a74"
+          },
+          {
+            "in_tok": 71,
+            "out_tok": 200,
+            "tg_tps": 107.49,
+            "wall_ms": 1946.7,
+            "drafts": {
+              "cycles": 76,
+              "accepted": 125,
+              "mtp": 125,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 2.645,
+            "mtp_per_cycle": 1.645,
+            "sha256": "bae39d3a3a74"
+          },
+          {
+            "in_tok": 71,
+            "out_tok": 200,
+            "tg_tps": 106.58,
+            "wall_ms": 1965.7,
+            "drafts": {
+              "cycles": 76,
+              "accepted": 125,
+              "mtp": 125,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 2.645,
+            "mtp_per_cycle": 1.645,
+            "sha256": "bae39d3a3a74"
+          }
+        ]
+      },
+      "prose": {
+        "tg_med": 75.49,
+        "tg_vals": [
+          75.64,
+          75.49,
+          75.48
+        ],
+        "acc_len_med": 2.013,
+        "acc_len_vals": [
+          2.013,
+          2.013,
+          2.013
+        ],
+        "drafts_0": {
+          "cycles": 76,
+          "accepted": 77,
+          "mtp": 77,
+          "history": 0,
+          "link": 0,
+          "store": 0,
+          "copy_cycles": 0,
+          "link_cycles": 0,
+          "store_cycles": 0,
+          "history_cycles": 0,
+          "dflash_cycles": 0
+        },
+        "sha256": "1aa749a33568",
+        "runs": [
+          {
+            "in_tok": 76,
+            "out_tok": 200,
+            "tg_tps": 75.64,
+            "wall_ms": 2729.9,
+            "drafts": {
+              "cycles": 76,
+              "accepted": 77,
+              "mtp": 77,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 2.013,
+            "mtp_per_cycle": 1.013,
+            "sha256": "1aa749a33568"
+          },
+          {
+            "in_tok": 76,
+            "out_tok": 200,
+            "tg_tps": 75.49,
+            "wall_ms": 2734.1,
+            "drafts": {
+              "cycles": 76,
+              "accepted": 77,
+              "mtp": 77,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 2.013,
+            "mtp_per_cycle": 1.013,
+            "sha256": "1aa749a33568"
+          },
+          {
+            "in_tok": 76,
+            "out_tok": 200,
+            "tg_tps": 75.48,
+            "wall_ms": 2738.0,
+            "drafts": {
+              "cycles": 76,
+              "accepted": 77,
+              "mtp": 77,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 2.013,
+            "mtp_per_cycle": 1.013,
+            "sha256": "1aa749a33568"
+          }
+        ]
+      },
+      "cold_4k": {
+        "tg_med": 94.45,
+        "tg_vals": [
+          95.1,
+          94.41,
+          94.45
+        ],
+        "acc_len_med": 2.424,
+        "acc_len_vals": [
+          2.424,
+          2.424,
+          2.424
+        ],
+        "drafts_0": {
+          "cycles": 66,
+          "accepted": 94,
+          "mtp": 94,
+          "history": 0,
+          "link": 0,
+          "store": 0,
+          "copy_cycles": 0,
+          "link_cycles": 0,
+          "store_cycles": 0,
+          "history_cycles": 0,
+          "dflash_cycles": 0
+        },
+        "sha256": "43bc3825367f",
+        "runs": [
+          {
+            "in_tok": 4078,
+            "out_tok": 160,
+            "tg_tps": 95.1,
+            "wall_ms": 2984.6,
+            "drafts": {
+              "cycles": 66,
+              "accepted": 94,
+              "mtp": 94,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 2.424,
+            "mtp_per_cycle": 1.424,
+            "sha256": "43bc3825367f"
+          },
+          {
+            "in_tok": 4078,
+            "out_tok": 160,
+            "tg_tps": 94.41,
+            "wall_ms": 3071.6,
+            "drafts": {
+              "cycles": 66,
+              "accepted": 94,
+              "mtp": 94,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 2.424,
+            "mtp_per_cycle": 1.424,
+            "sha256": "43bc3825367f"
+          },
+          {
+            "in_tok": 4078,
+            "out_tok": 160,
+            "tg_tps": 94.45,
+            "wall_ms": 3081.1,
+            "drafts": {
+              "cycles": 66,
+              "accepted": 94,
+              "mtp": 94,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 2.424,
+            "mtp_per_cycle": 1.424,
+            "sha256": "43bc3825367f"
+          }
+        ]
+      },
+      "tool": {
+        "tg_med": 109.87,
+        "tg_vals": [
+          111.83,
+          109.63,
+          109.87
+        ],
+        "acc_len_med": 2.778,
+        "acc_len_vals": [
+          2.778,
+          2.778,
+          2.778
+        ],
+        "drafts_0": {
+          "cycles": 9,
+          "accepted": 16,
+          "mtp": 16,
+          "history": 0,
+          "link": 0,
+          "store": 0,
+          "copy_cycles": 0,
+          "link_cycles": 0,
+          "store_cycles": 0,
+          "history_cycles": 0,
+          "dflash_cycles": 0
+        },
+        "sha256": null,
+        "runs": [
+          {
+            "tg_tps": 111.83,
+            "wall_ms": 389.8,
+            "drafts": {
+              "cycles": 9,
+              "accepted": 16,
+              "mtp": 16,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 2.778,
+            "tool_calls": [
+              {
+                "id": "call_326145e983dc4ed8b5825cff",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": "{\"city\": \"Berlin\"}"
+                }
+              }
+            ]
+          },
+          {
+            "tg_tps": 109.63,
+            "wall_ms": 354.2,
+            "drafts": {
+              "cycles": 9,
+              "accepted": 16,
+              "mtp": 16,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 2.778,
+            "tool_calls": [
+              {
+                "id": "call_4d90a2131b3b402a939227a6",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": "{\"city\": \"Berlin\"}"
+                }
+              }
+            ]
+          },
+          {
+            "tg_tps": 109.87,
+            "wall_ms": 353.2,
+            "drafts": {
+              "cycles": 9,
+              "accepted": 16,
+              "mtp": 16,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 2.778,
+            "tool_calls": [
+              {
+                "id": "call_9f981238a74e4ae4b8990efb",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": "{\"city\": \"Berlin\"}"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "kaizen_mtp_d3": {
+      "boot_s": 16.0,
+      "mtp": "mtp-Qwen4-35B-A3B-kaizen-v1-Q8_0.gguf",
+      "dflash": false,
+      "code": {
+        "tg_med": 96.76,
+        "tg_vals": [
+          96.76,
+          97.14,
+          95.86
+        ],
+        "acc_len_med": 2.451,
+        "acc_len_vals": [
+          2.451,
+          2.451,
+          2.451
+        ],
+        "drafts_0": {
+          "cycles": 82,
+          "accepted": 119,
+          "mtp": 119,
+          "history": 0,
+          "link": 0,
+          "store": 0,
+          "copy_cycles": 0,
+          "link_cycles": 0,
+          "store_cycles": 0,
+          "history_cycles": 0,
+          "dflash_cycles": 0
+        },
+        "sha256": "bae39d3a3a74",
+        "runs": [
+          {
+            "in_tok": 71,
+            "out_tok": 200,
+            "tg_tps": 96.76,
+            "wall_ms": 2153.4,
+            "drafts": {
+              "cycles": 82,
+              "accepted": 119,
+              "mtp": 119,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 2.451,
+            "mtp_per_cycle": 1.451,
+            "sha256": "bae39d3a3a74"
+          },
+          {
+            "in_tok": 71,
+            "out_tok": 200,
+            "tg_tps": 97.14,
+            "wall_ms": 2144.1,
+            "drafts": {
+              "cycles": 82,
+              "accepted": 119,
+              "mtp": 119,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 2.451,
+            "mtp_per_cycle": 1.451,
+            "sha256": "bae39d3a3a74"
+          },
+          {
+            "in_tok": 71,
+            "out_tok": 200,
+            "tg_tps": 95.86,
+            "wall_ms": 2175.7,
+            "drafts": {
+              "cycles": 82,
+              "accepted": 119,
+              "mtp": 119,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 2.451,
+            "mtp_per_cycle": 1.451,
+            "sha256": "bae39d3a3a74"
+          }
+        ]
+      },
+      "prose": {
+        "tg_med": 81.63,
+        "tg_vals": [
+          81.95,
+          81.63,
+          81.06
+        ],
+        "acc_len_med": 1.933,
+        "acc_len_vals": [
+          1.933,
+          1.933,
+          1.933
+        ],
+        "drafts_0": {
+          "cycles": 104,
+          "accepted": 97,
+          "mtp": 97,
+          "history": 0,
+          "link": 0,
+          "store": 0,
+          "copy_cycles": 0,
+          "link_cycles": 0,
+          "store_cycles": 0,
+          "history_cycles": 0,
+          "dflash_cycles": 0
+        },
+        "sha256": "1aa749a33568",
+        "runs": [
+          {
+            "in_tok": 76,
+            "out_tok": 200,
+            "tg_tps": 81.95,
+            "wall_ms": 2527.8,
+            "drafts": {
+              "cycles": 104,
+              "accepted": 97,
+              "mtp": 97,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 1.933,
+            "mtp_per_cycle": 0.933,
+            "sha256": "1aa749a33568"
+          },
+          {
+            "in_tok": 76,
+            "out_tok": 200,
+            "tg_tps": 81.63,
+            "wall_ms": 2536.0,
+            "drafts": {
+              "cycles": 104,
+              "accepted": 97,
+              "mtp": 97,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 1.933,
+            "mtp_per_cycle": 0.933,
+            "sha256": "1aa749a33568"
+          },
+          {
+            "in_tok": 76,
+            "out_tok": 200,
+            "tg_tps": 81.06,
+            "wall_ms": 2557.2,
+            "drafts": {
+              "cycles": 104,
+              "accepted": 97,
+              "mtp": 97,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 1.933,
+            "mtp_per_cycle": 0.933,
+            "sha256": "1aa749a33568"
+          }
+        ]
+      },
+      "cold_4k": {
+        "tg_med": 86.94,
+        "tg_vals": [
+          87.52,
+          86.94,
+          86.9
+        ],
+        "acc_len_med": 2.286,
+        "acc_len_vals": [
+          2.286,
+          2.286,
+          2.286
+        ],
+        "drafts_0": {
+          "cycles": 70,
+          "accepted": 90,
+          "mtp": 90,
+          "history": 0,
+          "link": 0,
+          "store": 0,
+          "copy_cycles": 0,
+          "link_cycles": 0,
+          "store_cycles": 0,
+          "history_cycles": 0,
+          "dflash_cycles": 0
+        },
+        "sha256": "43bc3825367f",
+        "runs": [
+          {
+            "in_tok": 4078,
+            "out_tok": 160,
+            "tg_tps": 87.52,
+            "wall_ms": 3130.3,
+            "drafts": {
+              "cycles": 70,
+              "accepted": 90,
+              "mtp": 90,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 2.286,
+            "mtp_per_cycle": 1.286,
+            "sha256": "43bc3825367f"
+          },
+          {
+            "in_tok": 4078,
+            "out_tok": 160,
+            "tg_tps": 86.94,
+            "wall_ms": 3233.8,
+            "drafts": {
+              "cycles": 70,
+              "accepted": 90,
+              "mtp": 90,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 2.286,
+            "mtp_per_cycle": 1.286,
+            "sha256": "43bc3825367f"
+          },
+          {
+            "in_tok": 4078,
+            "out_tok": 160,
+            "tg_tps": 86.9,
+            "wall_ms": 3235.2,
+            "drafts": {
+              "cycles": 70,
+              "accepted": 90,
+              "mtp": 90,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 2.286,
+            "mtp_per_cycle": 1.286,
+            "sha256": "43bc3825367f"
+          }
+        ]
+      },
+      "tool": {
+        "tg_med": 102.76,
+        "tg_vals": [
+          105.25,
+          101.88,
+          102.76
+        ],
+        "acc_len_med": 2.778,
+        "acc_len_vals": [
+          2.778,
+          2.778,
+          2.778
+        ],
+        "drafts_0": {
+          "cycles": 9,
+          "accepted": 16,
+          "mtp": 16,
+          "history": 0,
+          "link": 0,
+          "store": 0,
+          "copy_cycles": 0,
+          "link_cycles": 0,
+          "store_cycles": 0,
+          "history_cycles": 0,
+          "dflash_cycles": 0
+        },
+        "sha256": null,
+        "runs": [
+          {
+            "tg_tps": 105.25,
+            "wall_ms": 403.4,
+            "drafts": {
+              "cycles": 9,
+              "accepted": 16,
+              "mtp": 16,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 2.778,
+            "tool_calls": [
+              {
+                "id": "call_76786ce7a67f4614b9bc7925",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": "{\"city\": \"Berlin\"}"
+                }
+              }
+            ]
+          },
+          {
+            "tg_tps": 101.88,
+            "wall_ms": 371.6,
+            "drafts": {
+              "cycles": 9,
+              "accepted": 16,
+              "mtp": 16,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 2.778,
+            "tool_calls": [
+              {
+                "id": "call_8ec861a26134408bb9d9069f",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": "{\"city\": \"Berlin\"}"
+                }
+              }
+            ]
+          },
+          {
+            "tg_tps": 102.76,
+            "wall_ms": 367.3,
+            "drafts": {
+              "cycles": 9,
+              "accepted": 16,
+              "mtp": 16,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 2.778,
+            "tool_calls": [
+              {
+                "id": "call_f0a215e6c7bf40f1b1616294",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": "{\"city\": \"Berlin\"}"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "unsloth_dec7_mtp_d3": {
+      "boot_s": 15.5,
+      "mtp": "mtp-Qwen4-35B-A3B-unsloth-dec7-Q8_0.gguf",
+      "dflash": false,
+      "code": {
+        "tg_med": 119.2,
+        "tg_vals": [
+          119.2,
+          119.56,
+          118.55
+        ],
+        "acc_len_med": 3.242,
+        "acc_len_vals": [
+          3.242,
+          3.242,
+          3.242
+        ],
+        "drafts_0": {
+          "cycles": 62,
+          "accepted": 139,
+          "mtp": 139,
+          "history": 0,
+          "link": 0,
+          "store": 0,
+          "copy_cycles": 0,
+          "link_cycles": 0,
+          "store_cycles": 0,
+          "history_cycles": 0,
+          "dflash_cycles": 0
+        },
+        "sha256": "bae39d3a3a74",
+        "runs": [
+          {
+            "in_tok": 71,
+            "out_tok": 200,
+            "tg_tps": 119.2,
+            "wall_ms": 1767.9,
+            "drafts": {
+              "cycles": 62,
+              "accepted": 139,
+              "mtp": 139,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 3.242,
+            "mtp_per_cycle": 2.242,
+            "sha256": "bae39d3a3a74"
+          },
+          {
+            "in_tok": 71,
+            "out_tok": 200,
+            "tg_tps": 119.56,
+            "wall_ms": 1760.2,
+            "drafts": {
+              "cycles": 62,
+              "accepted": 139,
+              "mtp": 139,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 3.242,
+            "mtp_per_cycle": 2.242,
+            "sha256": "bae39d3a3a74"
+          },
+          {
+            "in_tok": 71,
+            "out_tok": 200,
+            "tg_tps": 118.55,
+            "wall_ms": 1777.4,
+            "drafts": {
+              "cycles": 62,
+              "accepted": 139,
+              "mtp": 139,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 3.242,
+            "mtp_per_cycle": 2.242,
+            "sha256": "bae39d3a3a74"
+          }
+        ]
+      },
+      "prose": {
+        "tg_med": 84.07,
+        "tg_vals": [
+          85.03,
+          84.07,
+          83.98
+        ],
+        "acc_len_med": 2.116,
+        "acc_len_vals": [
+          2.116,
+          2.116,
+          2.116
+        ],
+        "drafts_0": {
+          "cycles": 95,
+          "accepted": 106,
+          "mtp": 106,
+          "history": 0,
+          "link": 0,
+          "store": 0,
+          "copy_cycles": 0,
+          "link_cycles": 0,
+          "store_cycles": 0,
+          "history_cycles": 0,
+          "dflash_cycles": 0
+        },
+        "sha256": "1aa749a33568",
+        "runs": [
+          {
+            "in_tok": 76,
+            "out_tok": 200,
+            "tg_tps": 85.03,
+            "wall_ms": 2439.4,
+            "drafts": {
+              "cycles": 95,
+              "accepted": 106,
+              "mtp": 106,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 2.116,
+            "mtp_per_cycle": 1.116,
+            "sha256": "1aa749a33568"
+          },
+          {
+            "in_tok": 76,
+            "out_tok": 200,
+            "tg_tps": 84.07,
+            "wall_ms": 2469.9,
+            "drafts": {
+              "cycles": 95,
+              "accepted": 106,
+              "mtp": 106,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 2.116,
+            "mtp_per_cycle": 1.116,
+            "sha256": "1aa749a33568"
+          },
+          {
+            "in_tok": 76,
+            "out_tok": 200,
+            "tg_tps": 83.98,
+            "wall_ms": 2471.8,
+            "drafts": {
+              "cycles": 95,
+              "accepted": 106,
+              "mtp": 106,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 2.116,
+            "mtp_per_cycle": 1.116,
+            "sha256": "1aa749a33568"
+          }
+        ]
+      },
+      "cold_4k": {
+        "tg_med": 99.14,
+        "tg_vals": [
+          99.8,
+          99.11,
+          99.14
+        ],
+        "acc_len_med": 2.712,
+        "acc_len_vals": [
+          2.712,
+          2.712,
+          2.712
+        ],
+        "drafts_0": {
+          "cycles": 59,
+          "accepted": 101,
+          "mtp": 101,
+          "history": 0,
+          "link": 0,
+          "store": 0,
+          "copy_cycles": 0,
+          "link_cycles": 0,
+          "store_cycles": 0,
+          "history_cycles": 0,
+          "dflash_cycles": 0
+        },
+        "sha256": "43bc3825367f",
+        "runs": [
+          {
+            "in_tok": 4078,
+            "out_tok": 160,
+            "tg_tps": 99.8,
+            "wall_ms": 2908.0,
+            "drafts": {
+              "cycles": 59,
+              "accepted": 101,
+              "mtp": 101,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 2.712,
+            "mtp_per_cycle": 1.712,
+            "sha256": "43bc3825367f"
+          },
+          {
+            "in_tok": 4078,
+            "out_tok": 160,
+            "tg_tps": 99.11,
+            "wall_ms": 3009.5,
+            "drafts": {
+              "cycles": 59,
+              "accepted": 101,
+              "mtp": 101,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 2.712,
+            "mtp_per_cycle": 1.712,
+            "sha256": "43bc3825367f"
+          },
+          {
+            "in_tok": 4078,
+            "out_tok": 160,
+            "tg_tps": 99.14,
+            "wall_ms": 3005.3,
+            "drafts": {
+              "cycles": 59,
+              "accepted": 101,
+              "mtp": 101,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 2.712,
+            "mtp_per_cycle": 1.712,
+            "sha256": "43bc3825367f"
+          }
+        ]
+      },
+      "tool": {
+        "tg_med": 127.94,
+        "tg_vals": [
+          129.84,
+          127.8,
+          127.94
+        ],
+        "acc_len_med": 3.571,
+        "acc_len_vals": [
+          3.571,
+          3.571,
+          3.571
+        ],
+        "drafts_0": {
+          "cycles": 7,
+          "accepted": 18,
+          "mtp": 18,
+          "history": 0,
+          "link": 0,
+          "store": 0,
+          "copy_cycles": 0,
+          "link_cycles": 0,
+          "store_cycles": 0,
+          "history_cycles": 0,
+          "dflash_cycles": 0
+        },
+        "sha256": null,
+        "runs": [
+          {
+            "tg_tps": 129.84,
+            "wall_ms": 358.3,
+            "drafts": {
+              "cycles": 7,
+              "accepted": 18,
+              "mtp": 18,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 3.571,
+            "tool_calls": [
+              {
+                "id": "call_8d93728b25484e9fa023644d",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": "{\"city\": \"Berlin\"}"
+                }
+              }
+            ]
+          },
+          {
+            "tg_tps": 127.8,
+            "wall_ms": 323.8,
+            "drafts": {
+              "cycles": 7,
+              "accepted": 18,
+              "mtp": 18,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 3.571,
+            "tool_calls": [
+              {
+                "id": "call_14c666eba583491682cb1a15",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": "{\"city\": \"Berlin\"}"
+                }
+              }
+            ]
+          },
+          {
+            "tg_tps": 127.94,
+            "wall_ms": 324.2,
+            "drafts": {
+              "cycles": 7,
+              "accepted": 18,
+              "mtp": 18,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 0
+            },
+            "mean_acc_len": 3.571,
+            "tool_calls": [
+              {
+                "id": "call_a65b62a0e57b48ad996beef8",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": "{\"city\": \"Berlin\"}"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "kaizen_dflash_auto": {
+      "boot_s": 15.5,
+      "mtp": "mtp-Qwen4-35B-A3B-kaizen-v1-Q8_0.gguf",
+      "dflash": true,
+      "code": {
+        "tg_med": 137.63,
+        "tg_vals": [
+          139.99,
+          137.63,
+          135.94
+        ],
+        "acc_len_med": 4.188,
+        "acc_len_vals": [
+          4.188,
+          4.188,
+          4.188
+        ],
+        "drafts_0": {
+          "cycles": 48,
+          "accepted": 153,
+          "mtp": 153,
+          "history": 0,
+          "link": 0,
+          "store": 0,
+          "copy_cycles": 0,
+          "link_cycles": 0,
+          "store_cycles": 0,
+          "history_cycles": 0,
+          "dflash_cycles": 40
+        },
+        "sha256": "bae39d3a3a74",
+        "runs": [
+          {
+            "in_tok": 71,
+            "out_tok": 200,
+            "tg_tps": 139.99,
+            "wall_ms": 1519.8,
+            "drafts": {
+              "cycles": 48,
+              "accepted": 153,
+              "mtp": 153,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 40
+            },
+            "mean_acc_len": 4.188,
+            "mtp_per_cycle": 3.188,
+            "sha256": "bae39d3a3a74"
+          },
+          {
+            "in_tok": 71,
+            "out_tok": 200,
+            "tg_tps": 137.63,
+            "wall_ms": 1542.3,
+            "drafts": {
+              "cycles": 48,
+              "accepted": 153,
+              "mtp": 153,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 40
+            },
+            "mean_acc_len": 4.188,
+            "mtp_per_cycle": 3.188,
+            "sha256": "bae39d3a3a74"
+          },
+          {
+            "in_tok": 71,
+            "out_tok": 200,
+            "tg_tps": 135.94,
+            "wall_ms": 1564.3,
+            "drafts": {
+              "cycles": 48,
+              "accepted": 153,
+              "mtp": 153,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 40
+            },
+            "mean_acc_len": 4.188,
+            "mtp_per_cycle": 3.188,
+            "sha256": "bae39d3a3a74"
+          }
+        ]
+      },
+      "prose": {
+        "tg_med": 82.64,
+        "tg_vals": [
+          84.06,
+          82.58,
+          82.64
+        ],
+        "acc_len_med": 2.072,
+        "acc_len_vals": [
+          2.072,
+          2.072,
+          2.072
+        ],
+        "drafts_0": {
+          "cycles": 97,
+          "accepted": 104,
+          "mtp": 104,
+          "history": 0,
+          "link": 0,
+          "store": 0,
+          "copy_cycles": 0,
+          "link_cycles": 0,
+          "store_cycles": 0,
+          "history_cycles": 0,
+          "dflash_cycles": 56
+        },
+        "sha256": "1aa749a33568",
+        "runs": [
+          {
+            "in_tok": 76,
+            "out_tok": 200,
+            "tg_tps": 84.06,
+            "wall_ms": 2466.1,
+            "drafts": {
+              "cycles": 97,
+              "accepted": 104,
+              "mtp": 104,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 56
+            },
+            "mean_acc_len": 2.072,
+            "mtp_per_cycle": 1.072,
+            "sha256": "1aa749a33568"
+          },
+          {
+            "in_tok": 76,
+            "out_tok": 200,
+            "tg_tps": 82.58,
+            "wall_ms": 2513.1,
+            "drafts": {
+              "cycles": 97,
+              "accepted": 104,
+              "mtp": 104,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 56
+            },
+            "mean_acc_len": 2.072,
+            "mtp_per_cycle": 1.072,
+            "sha256": "1aa749a33568"
+          },
+          {
+            "in_tok": 76,
+            "out_tok": 200,
+            "tg_tps": 82.64,
+            "wall_ms": 2511.6,
+            "drafts": {
+              "cycles": 97,
+              "accepted": 104,
+              "mtp": 104,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 56
+            },
+            "mean_acc_len": 2.072,
+            "mtp_per_cycle": 1.072,
+            "sha256": "1aa749a33568"
+          }
+        ]
+      },
+      "cold_4k": {
+        "tg_med": 84.66,
+        "tg_vals": [
+          85.24,
+          84.66,
+          84.6
+        ],
+        "acc_len_med": 2.254,
+        "acc_len_vals": [
+          2.254,
+          2.254,
+          2.254
+        ],
+        "drafts_0": {
+          "cycles": 71,
+          "accepted": 89,
+          "mtp": 89,
+          "history": 0,
+          "link": 0,
+          "store": 0,
+          "copy_cycles": 0,
+          "link_cycles": 0,
+          "store_cycles": 0,
+          "history_cycles": 0,
+          "dflash_cycles": 8
+        },
+        "sha256": "43bc3825367f",
+        "runs": [
+          {
+            "in_tok": 4078,
+            "out_tok": 160,
+            "tg_tps": 85.24,
+            "wall_ms": 3189.2,
+            "drafts": {
+              "cycles": 71,
+              "accepted": 89,
+              "mtp": 89,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 8
+            },
+            "mean_acc_len": 2.254,
+            "mtp_per_cycle": 1.254,
+            "sha256": "43bc3825367f"
+          },
+          {
+            "in_tok": 4078,
+            "out_tok": 160,
+            "tg_tps": 84.66,
+            "wall_ms": 3286.0,
+            "drafts": {
+              "cycles": 71,
+              "accepted": 89,
+              "mtp": 89,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 8
+            },
+            "mean_acc_len": 2.254,
+            "mtp_per_cycle": 1.254,
+            "sha256": "43bc3825367f"
+          },
+          {
+            "in_tok": 4078,
+            "out_tok": 160,
+            "tg_tps": 84.6,
+            "wall_ms": 3286.6,
+            "drafts": {
+              "cycles": 71,
+              "accepted": 89,
+              "mtp": 89,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 8
+            },
+            "mean_acc_len": 2.254,
+            "mtp_per_cycle": 1.254,
+            "sha256": "43bc3825367f"
+          }
+        ]
+      },
+      "tool": {
+        "tg_med": 133.99,
+        "tg_vals": [
+          122.99,
+          134.93,
+          133.99
+        ],
+        "acc_len_med": 4.167,
+        "acc_len_vals": [
+          4.167,
+          4.167,
+          4.167
+        ],
+        "drafts_0": {
+          "cycles": 6,
+          "accepted": 19,
+          "mtp": 8,
+          "history": 0,
+          "link": 11,
+          "store": 0,
+          "copy_cycles": 3,
+          "link_cycles": 3,
+          "store_cycles": 0,
+          "history_cycles": 0,
+          "dflash_cycles": 2
+        },
+        "sha256": null,
+        "runs": [
+          {
+            "tg_tps": 122.99,
+            "wall_ms": 370.7,
+            "drafts": {
+              "cycles": 6,
+              "accepted": 19,
+              "mtp": 8,
+              "history": 0,
+              "link": 11,
+              "store": 0,
+              "copy_cycles": 3,
+              "link_cycles": 3,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 2
+            },
+            "mean_acc_len": 4.167,
+            "tool_calls": [
+              {
+                "id": "call_7aa7c077cfaf48fdb316dfbe",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": "{\"city\": \"Berlin\"}"
+                }
+              }
+            ]
+          },
+          {
+            "tg_tps": 134.93,
+            "wall_ms": 309.2,
+            "drafts": {
+              "cycles": 6,
+              "accepted": 19,
+              "mtp": 8,
+              "history": 0,
+              "link": 11,
+              "store": 0,
+              "copy_cycles": 3,
+              "link_cycles": 3,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 2
+            },
+            "mean_acc_len": 4.167,
+            "tool_calls": [
+              {
+                "id": "call_03b0d3ae8bab4517866dc637",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": "{\"city\": \"Berlin\"}"
+                }
+              }
+            ]
+          },
+          {
+            "tg_tps": 133.99,
+            "wall_ms": 316.2,
+            "drafts": {
+              "cycles": 6,
+              "accepted": 19,
+              "mtp": 8,
+              "history": 0,
+              "link": 11,
+              "store": 0,
+              "copy_cycles": 3,
+              "link_cycles": 3,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 2
+            },
+            "mean_acc_len": 4.167,
+            "tool_calls": [
+              {
+                "id": "call_c59c3260076a459b956a309f",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": "{\"city\": \"Berlin\"}"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "unsloth_dec7_dflash_auto": {
+      "boot_s": 15.5,
+      "mtp": "mtp-Qwen4-35B-A3B-unsloth-dec7-Q8_0.gguf",
+      "dflash": true,
+      "code": {
+        "tg_med": 144.91,
+        "tg_vals": [
+          149.37,
+          144.91,
+          144.5
+        ],
+        "acc_len_med": 4.674,
+        "acc_len_vals": [
+          4.674,
+          4.674,
+          4.674
+        ],
+        "drafts_0": {
+          "cycles": 43,
+          "accepted": 158,
+          "mtp": 158,
+          "history": 0,
+          "link": 0,
+          "store": 0,
+          "copy_cycles": 0,
+          "link_cycles": 0,
+          "store_cycles": 0,
+          "history_cycles": 0,
+          "dflash_cycles": 34
+        },
+        "sha256": "bae39d3a3a74",
+        "runs": [
+          {
+            "in_tok": 71,
+            "out_tok": 200,
+            "tg_tps": 149.37,
+            "wall_ms": 1430.6,
+            "drafts": {
+              "cycles": 43,
+              "accepted": 158,
+              "mtp": 158,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 34
+            },
+            "mean_acc_len": 4.674,
+            "mtp_per_cycle": 3.674,
+            "sha256": "bae39d3a3a74"
+          },
+          {
+            "in_tok": 71,
+            "out_tok": 200,
+            "tg_tps": 144.91,
+            "wall_ms": 1471.9,
+            "drafts": {
+              "cycles": 43,
+              "accepted": 158,
+              "mtp": 158,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 34
+            },
+            "mean_acc_len": 4.674,
+            "mtp_per_cycle": 3.674,
+            "sha256": "bae39d3a3a74"
+          },
+          {
+            "in_tok": 71,
+            "out_tok": 200,
+            "tg_tps": 144.5,
+            "wall_ms": 1476.8,
+            "drafts": {
+              "cycles": 43,
+              "accepted": 158,
+              "mtp": 158,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 34
+            },
+            "mean_acc_len": 4.674,
+            "mtp_per_cycle": 3.674,
+            "sha256": "bae39d3a3a74"
+          }
+        ]
+      },
+      "prose": {
+        "tg_med": 84.77,
+        "tg_vals": [
+          86.38,
+          84.65,
+          84.77
+        ],
+        "acc_len_med": 2.209,
+        "acc_len_vals": [
+          2.209,
+          2.209,
+          2.209
+        ],
+        "drafts_0": {
+          "cycles": 91,
+          "accepted": 110,
+          "mtp": 110,
+          "history": 0,
+          "link": 0,
+          "store": 0,
+          "copy_cycles": 0,
+          "link_cycles": 0,
+          "store_cycles": 0,
+          "history_cycles": 0,
+          "dflash_cycles": 56
+        },
+        "sha256": "1aa749a33568",
+        "runs": [
+          {
+            "in_tok": 76,
+            "out_tok": 200,
+            "tg_tps": 86.38,
+            "wall_ms": 2404.0,
+            "drafts": {
+              "cycles": 91,
+              "accepted": 110,
+              "mtp": 110,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 56
+            },
+            "mean_acc_len": 2.209,
+            "mtp_per_cycle": 1.209,
+            "sha256": "1aa749a33568"
+          },
+          {
+            "in_tok": 76,
+            "out_tok": 200,
+            "tg_tps": 84.65,
+            "wall_ms": 2454.5,
+            "drafts": {
+              "cycles": 91,
+              "accepted": 110,
+              "mtp": 110,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 56
+            },
+            "mean_acc_len": 2.209,
+            "mtp_per_cycle": 1.209,
+            "sha256": "1aa749a33568"
+          },
+          {
+            "in_tok": 76,
+            "out_tok": 200,
+            "tg_tps": 84.77,
+            "wall_ms": 2450.7,
+            "drafts": {
+              "cycles": 91,
+              "accepted": 110,
+              "mtp": 110,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 56
+            },
+            "mean_acc_len": 2.209,
+            "mtp_per_cycle": 1.209,
+            "sha256": "1aa749a33568"
+          }
+        ]
+      },
+      "cold_4k": {
+        "tg_med": 95.84,
+        "tg_vals": [
+          97.02,
+          95.13,
+          95.84
+        ],
+        "acc_len_med": 3.019,
+        "acc_len_vals": [
+          3.019,
+          3.019,
+          3.019
+        ],
+        "drafts_0": {
+          "cycles": 53,
+          "accepted": 107,
+          "mtp": 107,
+          "history": 0,
+          "link": 0,
+          "store": 0,
+          "copy_cycles": 0,
+          "link_cycles": 0,
+          "store_cycles": 0,
+          "history_cycles": 0,
+          "dflash_cycles": 8
+        },
+        "sha256": "43bc3825367f",
+        "runs": [
+          {
+            "in_tok": 4078,
+            "out_tok": 160,
+            "tg_tps": 97.02,
+            "wall_ms": 2955.6,
+            "drafts": {
+              "cycles": 53,
+              "accepted": 107,
+              "mtp": 107,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 8
+            },
+            "mean_acc_len": 3.019,
+            "mtp_per_cycle": 2.019,
+            "sha256": "43bc3825367f"
+          },
+          {
+            "in_tok": 4078,
+            "out_tok": 160,
+            "tg_tps": 95.13,
+            "wall_ms": 3075.7,
+            "drafts": {
+              "cycles": 53,
+              "accepted": 107,
+              "mtp": 107,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 8
+            },
+            "mean_acc_len": 3.019,
+            "mtp_per_cycle": 2.019,
+            "sha256": "43bc3825367f"
+          },
+          {
+            "in_tok": 4078,
+            "out_tok": 160,
+            "tg_tps": 95.84,
+            "wall_ms": 3062.7,
+            "drafts": {
+              "cycles": 53,
+              "accepted": 107,
+              "mtp": 107,
+              "history": 0,
+              "link": 0,
+              "store": 0,
+              "copy_cycles": 0,
+              "link_cycles": 0,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 8
+            },
+            "mean_acc_len": 3.019,
+            "mtp_per_cycle": 2.019,
+            "sha256": "43bc3825367f"
+          }
+        ]
+      },
+      "tool": {
+        "tg_med": 152.16,
+        "tg_vals": [
+          156.23,
+          152.03,
+          152.16
+        ],
+        "acc_len_med": 5.0,
+        "acc_len_vals": [
+          5.0,
+          5.0,
+          5.0
+        ],
+        "drafts_0": {
+          "cycles": 5,
+          "accepted": 20,
+          "mtp": 8,
+          "history": 0,
+          "link": 12,
+          "store": 0,
+          "copy_cycles": 4,
+          "link_cycles": 4,
+          "store_cycles": 0,
+          "history_cycles": 0,
+          "dflash_cycles": 1
+        },
+        "sha256": null,
+        "runs": [
+          {
+            "tg_tps": 156.23,
+            "wall_ms": 328.8,
+            "drafts": {
+              "cycles": 5,
+              "accepted": 20,
+              "mtp": 8,
+              "history": 0,
+              "link": 12,
+              "store": 0,
+              "copy_cycles": 4,
+              "link_cycles": 4,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 1
+            },
+            "mean_acc_len": 5.0,
+            "tool_calls": [
+              {
+                "id": "call_f55c104580f84c19ad4a5342",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": "{\"city\": \"Berlin\"}"
+                }
+              }
+            ]
+          },
+          {
+            "tg_tps": 152.03,
+            "wall_ms": 295.3,
+            "drafts": {
+              "cycles": 5,
+              "accepted": 20,
+              "mtp": 8,
+              "history": 0,
+              "link": 12,
+              "store": 0,
+              "copy_cycles": 4,
+              "link_cycles": 4,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 1
+            },
+            "mean_acc_len": 5.0,
+            "tool_calls": [
+              {
+                "id": "call_d462bdc0ed7c4d07aae8748b",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": "{\"city\": \"Berlin\"}"
+                }
+              }
+            ]
+          },
+          {
+            "tg_tps": 152.16,
+            "wall_ms": 293.5,
+            "drafts": {
+              "cycles": 5,
+              "accepted": 20,
+              "mtp": 8,
+              "history": 0,
+              "link": 12,
+              "store": 0,
+              "copy_cycles": 4,
+              "link_cycles": 4,
+              "store_cycles": 0,
+              "history_cycles": 0,
+              "dflash_cycles": 1
+            },
+            "mean_acc_len": 5.0,
+            "tool_calls": [
+              {
+                "id": "call_7f3eef59e03c4c23bbcea869",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": "{\"city\": \"Berlin\"}"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

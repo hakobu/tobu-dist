@@ -57,12 +57,12 @@ struct SamplingConfig {
   std::shared_ptr<const TokenConstraint> constraint;
   /// Set only for requests whose output starts in, or may open, reasoning.
   std::shared_ptr<const ReasoningBudget> reasoning_budget;
-  // tobu: script ban (no-CJK, tobu-fnx CONFIG "ban_scripts"). Indexed by token, != 0 = banned; null =
-  // no ban, every path stays byte-identical. Hard (−inf): a banned token is not in the candidate set, i.e.
-  // before temperature, top-k, top-p and min-p (the mass is spread over the allowed tokens); relative to the penalties
-  // the order does not matter, because −inf stays −inf. Forced tokens take precedence: the thinking-budget end
-  // (ForcedToken) always, and if the ban left no token in a row that the grammar allows (e.g. a
-  // grammar literal made of banned characters), the row applies without the ban. Preserved by WithoutConstraint().
+  // tobu: Schriften-Sperre (no-CJK, tobu-fnx CONFIG "ban_scripts"). Indexiert nach Token, != 0 = gesperrt; null =
+  // keine Sperre, jeder Pfad bleibt bytegleich. Hart (−inf): ein gesperrtes Token ist nicht im Kandidatenkreis, also
+  // vor Temperatur, top-k, top-p und min-p (die Masse verteilt sich auf die erlaubten Tokens); zu den Strafen ist die
+  // Reihenfolge gleichgültig, weil −inf −inf bleibt. Erzwungene Tokens gehen vor: das Denk-Budget-Ende
+  // (ForcedToken) immer, und ließe die Sperre in einer Zeile kein Token übrig, das die Grammatik erlaubt (z. B. ein
+  // Grammatik-Literal aus gesperrten Zeichen), gilt die Zeile ohne Sperre. Bleibt nach WithoutConstraint() erhalten.
   std::shared_ptr<const std::vector<std::uint8_t>> banned;
 
   void Validate() const;
@@ -70,7 +70,7 @@ struct SamplingConfig {
   [[nodiscard]] bool penalties_enabled() const noexcept;
   [[nodiscard]] bool uses_random_sampling() const noexcept;
   [[nodiscard]] bool can_use_unmodified_argmax() const noexcept;
-  // tobu: script ban; false without a ban and for tokens outside the mask.
+  // tobu: Schriften-Sperre; false ohne Sperre und für Tokens außerhalb der Maske.
   [[nodiscard]] bool is_banned(TokenId token) const noexcept {
     return banned && token < banned->size() && (*banned)[token] != 0;
   }
@@ -160,7 +160,7 @@ public:
   /// Draft q may remain unconstrained; target p always uses this request's
   /// grammar.
   [[nodiscard]] SamplerState WithoutConstraint() const;
-  // tobu: the same copy without the script ban (draft, when the ban would forbid all candidates).
+  // tobu: dieselbe Kopie ohne Schriften-Sperre (Entwurf, wenn die Sperre alle Kandidaten verböte).
   [[nodiscard]] SamplerState WithoutBan() const;
   /// A finite argmax can bypass downloading logits if it satisfies the grammar.
   /// Set penalties_applied only for a winner computed with this state's exact
@@ -174,10 +174,14 @@ public:
   /// tobu: unaffected by the script ban, which the host paths apply themselves;
   /// GPU shortcuts consult CanSelectArgmax and CompactCandidatesCover instead.
   [[nodiscard]] bool NeedsConstraintMask() const;
-  // tobu: Do compact target candidates (DistributionFromCandidates: GPU top-64 of the unpenalized tokens plus all
-  // penalized ones) suffice for the exact top-k despite the script ban? Yes, if at least max(top_k, min_keep, 1) allowed,
-  // unpenalized, finite candidates are among them: every omitted token is unpenalized and no better than any
-  // of them. Otherwise the caller loads the whole row (as with a restricting grammar). Without a ban: true.
+  /// tobu: True when no constraint restricts ordinary free text (no grammar, inside <think>,
+  /// free prose, Qwen raw string parameters, or JSON string bodies) and no token is forced.
+  /// Used to phase-gate DFlash2 on tool-enabled requests without changing target output.
+  [[nodiscard]] bool ConstraintPermissive() const;
+  // tobu: Reichen kompakte Ziel-Kandidaten (DistributionFromCandidates: GPU-Top-64 der ungestraften Tokens plus alle
+  // gestraften) trotz Schriften-Sperre für die genaue Top-k? Ja, wenn mindestens max(top_k, min_keep, 1) erlaubte,
+  // ungestrafte, endliche Kandidaten dabei sind: jedes ausgelassene Token ist ungestraft und nicht besser als jeder
+  // von ihnen. Sonst lädt der Aufrufer die ganze Zeile (wie bei einer einschränkenden Grammatik). Ohne Sperre: true.
   [[nodiscard]] bool CompactCandidatesCover(
       std::span<const LogitCandidate> candidates) const;
   [[nodiscard]] std::span<const TokenId> history() const noexcept;
@@ -226,6 +230,9 @@ public:
   /// Retain a speculative residual draw for the next Sample call. Copies
   /// preserve this draw along with the RNG; resetting history discards it.
   void DeferSample(TokenId token);
+  [[nodiscard]] bool HasDeferredSample() const noexcept {
+    return pending_sample_.has_value();
+  }
   [[nodiscard]] TokenId Sample(std::span<const float> logits);
   [[nodiscard]] TokenId SampleResidual(
       std::span<const float> target_logits,
@@ -236,11 +243,11 @@ public:
 private:
   [[nodiscard]] std::vector<float> ConstrainedLogits(
       std::span<const float> logits, std::span<const TokenId> ids = {}) const;
-  // tobu: row with banned tokens set to −inf; empty if no allowed, finite (and grammar-
-  // permitted) token would remain, in which case the row applies without the ban.
+  // tobu: Zeile mit gesperrten Tokens auf −inf; leer, wenn kein erlaubtes, endliches (und von der Grammatik
+  // zugelassenes) Token bliebe – dann gilt die Zeile ohne Sperre.
   [[nodiscard]] std::vector<float> BannedLogits(
       std::span<const float> logits, std::span<const TokenId> ids = {}) const;
-  // tobu: SampleGreedy/SampleConstrainedGreedy with ban; without a ban or with an allowed winner the same token.
+  // tobu: SampleGreedy/SampleConstrainedGreedy mit Sperre; ohne Sperre oder bei erlaubtem Sieger dasselbe Token.
   [[nodiscard]] TokenId Greedy(std::span<const float> logits) const;
   [[nodiscard]] TokenId ConstrainedGreedy(std::span<const float> logits) const;
   void TrimHistory();

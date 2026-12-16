@@ -437,7 +437,7 @@ def test_state_b():
         for _ in range(3):
             fe.round(v.slot, 8)
         dd = v.draft_diff()
-        check(dd is not None and dd["cycles"] == 3 and {"mtp", "history", "corpus", "store"} <= set(dd),
+        check(dd is not None and dd["cycles"] == 3 and {"mtp", "history", "link", "store"} <= set(dd),
               "j2 draft_diff: Zähler je Quelle seit start()", dd)
         fe.leave()
         from engine_flashnext import CORPUS_DROP, CORPUS_SET
@@ -466,9 +466,11 @@ def test_state_b():
         check(engine_docs() == 4 and len(fe._corpus) == 3 and fe._clive == 60, "j2 Korpus: neue Dateien in Scheiben",
               (engine_docs(), fe._corpus))
         one = ws(["a", "b", "c"]); one["b"] = (0, 0, [7] * 20, [], "")
+        old_b_did = fe._corpus["b"][0]
         fe.sync_corpus(one)
-        check(engine_docs() == 5 and fe._cstale == 20 and fe._clive == 60,
-              "j2 Korpus: geänderte Datei ohne Drop (neue Id, alte zählt tot)", (engine_docs(), fe._cstale))
+        check(engine_docs() == 4 and fe._corpus["b"][0] == old_b_did and fe._clive == 60,
+              "j2 Korpus: geänderte Datei in-place ersetzt (gleiche stabile Id, kein toter Code)",
+              (engine_docs(), fe._corpus.get("b"), fe._clive))
         fe.sync_corpus(ws(["x", "y", "z", "w"], salt=500))
         check(engine_docs() == 5 and len(fe._corpus) == 4 and fe._cstale == 0,
               "j2 Korpus: Sitzungswechsel -> tot > lebend -> einmal leeren, neu setzen, Antwort-Speicher bleibt",

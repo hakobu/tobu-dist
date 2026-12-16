@@ -52,8 +52,8 @@ public:
   /// Upload the weights now instead of in the first Encode. Repeated calls
   /// keep the existing upload.
   void Upload();
-  /// tobu: release the weights from the GPU (idle); the next Encode uploads them again. Call only between
-  /// requests (no embeddings in flight).
+  /// tobu: Gewichte aus der GPU freigeben (Leerlauf); das nächste Encode lädt sie wieder hoch. Nur zwischen
+  /// Anfragen aufrufen (keine Embeddings in Arbeit).
   void Release();
   /// Serialized by the owning model scheduler. Pixel grid is already resized.
   /// Uploads the weights if Upload has not; scratch is bounded by image

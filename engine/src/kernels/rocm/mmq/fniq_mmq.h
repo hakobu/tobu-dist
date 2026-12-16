@@ -1,4 +1,4 @@
-// Parts from llama.cpp/ggml (MIT, The ggml authors) via flash-next-iq-gufo-extension 9ce08ce (MIT); see THIRD_PARTY.md.
+// Parts from llama.cpp/ggml (MIT, The ggml authors) über flash-next-iq-gufo-extension 9ce08ce (MIT); see THIRD_PARTY.md.
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <hip/hip_runtime.h>
@@ -82,6 +82,12 @@ int fniq_mmq_dense_vec_preq(int weight_type, const void* W, const void* X_q8,
                            float* out_f32, int M, int N, int K,
                            hipStream_t stream);
 
+// Fused gate + up + SwiGLU for 1–8 rows over dense Q6_K matrices (shared experts).
+int fniq_mmq_dense_gated_vec_preq(int weight_type, const void* W_gate,
+                                 const void* W_up, const void* X_q8,
+                                 float* out_f32, int M, int N, int K,
+                                 hipStream_t stream);
+
 int fniq_mmq_build_ids_maps(
         const int32_t * ids, int32_t * ids_src1, int32_t * ids_dst, int32_t * expert_bounds,
         int n_experts, int n_tokens, int n_expert_used, int nchannels_y, int si1, int sis1, hipStream_t stream);
@@ -102,6 +108,11 @@ int fniq_mmq_q5_1_moe_raw(
     hipStream_t stream);
 
 int fniq_mmq_q5_K_moe_raw(
+    const void * W, const float * X_f32, const int32_t * ids, float * out,
+    int M, int K, int n_tokens, int n_experts, int n_expert_used,
+    hipStream_t stream);
+
+int fniq_mmq_q6_K_moe_raw(
     const void * W, const float * X_f32, const int32_t * ids, float * out,
     int M, int K, int n_tokens, int n_experts, int n_expert_used,
     hipStream_t stream);

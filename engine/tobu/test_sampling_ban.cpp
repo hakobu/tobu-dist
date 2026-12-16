@@ -1,27 +1,27 @@
-// Test of the script ban in the gufo sampler (SamplingConfig::banned) without GPU, without model; macOS/Linux, system compiler.
-// From engine (the grammar parts need ICU: brew install icu4c; ICU = the
-// prefix containing include/unicode, e.g. ICU=/usr/local/opt/icu4c@78):
+// Test der Schriften-Sperre im Gufo-Sampler (SamplingConfig::banned) ohne GPU, ohne Modell – Mac/Linux, System-Compiler.
+// Aus editions/qwen38-flash-next-gfx1151/engine (die Grammatik-Teile brauchen ICU: brew install icu4c; ICU = das
+// Präfix mit include/unicode, z. B. ICU=/usr/local/opt/icu4c@78):
 //
 //   clang++ -std=c++20 -O1 -ffp-contract=off -I gufo -I gufo/include -I src -I . -I $ICU/include \
 //     tobu/test_sampling_ban.cpp gufo/src/core/sampling.cpp gufo/src/core/sampling_logit_row.cpp \
 //     gufo/src/core/json_constraint.cpp gufo/src/core/json_schema_lexeme.cpp gufo/src/core/json_schema_regex.cpp \
 //     -L $ICU/lib -licuuc -licui18n -o /tmp/test_sampling_ban && /tmp/test_sampling_ban
 //
-// Checked (without tool grammar):
-//  1. Mask without banned tokens = no ban: same distributions and same draws (greedy, penalties, top-k/
-//     top-p/min-p, linear, top-p over > 1024 tokens, min_keep).
-//  2. Ban = sampler without ban on the hand-masked row (−inf): same distributions/draws, never a
-//     banned token; greedy takes the best allowed one, also with penalties.
-//  3. CanSelectArgmax: banned -> false (GPU argmax falls back to the host path), allowed -> true.
-//  4. Compact MTP verification (DistributionFromCandidates, candidates like the GPU: top-64 unpenalized + penalized) =
-//     whole row; too few allowed candidates -> CompactCandidatesCover false (load whole rows).
-//  5. VerifyMtpProposal (whole row, compact): a banned proposal is never accepted, the correction is allowed.
-//  6. MTP draft (SampleMtpProposal): without banned proposals; if all candidates are banned, unbanned (no error).
-//  7. Forced takes precedence: thinking-budget end made of banned tokens is emitted, CanSelectArgmax true.
-//  8. If no allowed finite token remains, the row applies without the ban (no error).
-//  9. BuildDistribution with ban; WithoutConstraint keeps the ban.
-// 10. Grammar (schema enum ["中"]): where it also admits allowed tokens, the ban applies; where it admits only banned
-//     ones (grammar literal), the grammar takes precedence, greedy and sampled, no error. Output {"a":"中"}.
+// Geprüft (ohne Werkzeug-Grammatik):
+//  1. Maske ohne gesperrte Tokens = keine Sperre: gleiche Verteilungen und gleiche Ziehungen (greedy, Strafen, top-k/
+//     top-p/min-p, linear, Top-p über > 1024 Tokens, min_keep).
+//  2. Sperre = Sampler ohne Sperre auf der von Hand maskierten Zeile (−inf): gleiche Verteilungen/Ziehungen, nie ein
+//     gesperrtes Token; Greedy nimmt das beste erlaubte, auch mit Strafen.
+//  3. CanSelectArgmax: gesperrt -> false (GPU-Argmax fällt auf den Host-Pfad zurück), erlaubt -> true.
+//  4. Kompakte MTP-Prüfung (DistributionFromCandidates, Kandidaten wie die GPU: Top-64 ungestraft + gestrafte) =
+//     ganze Zeile; zu wenige erlaubte Kandidaten -> CompactCandidatesCover false (ganze Zeilen laden).
+//  5. VerifyMtpProposal (ganze Zeile, kompakt): ein gesperrter Vorschlag wird nie angenommen, die Korrektur ist erlaubt.
+//  6. MTP-Entwurf (SampleMtpProposal): ohne gesperrte Vorschläge; sind alle Kandidaten gesperrt, ungesperrt (kein Fehler).
+//  7. Erzwungen geht vor: Denk-Budget-Ende aus gesperrten Tokens wird ausgegeben, CanSelectArgmax true.
+//  8. Bleibt kein erlaubtes endliches Token, gilt die Zeile ohne Sperre (kein Fehler).
+//  9. BuildDistribution mit Sperre; WithoutConstraint behält die Sperre.
+// 10. Grammatik (Schema enum ["中"]): wo sie auch erlaubte Tokens zulässt, wirkt die Sperre; wo sie nur gesperrte
+//     zulässt (Grammatik-Literal), geht die Grammatik vor – greedy und gezogen, kein Fehler. Ausgabe {"a":"中"}.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -134,7 +134,7 @@ std::vector<Cfg> Configs() {
   return out;
 }
 
-// Draws with acceptance (penalty history grows along), one new row per step.
+// Ziehungen mit Annahme (Strafen-Verlauf wächst mit), je Schritt eine neue Zeile.
 std::vector<gs::TokenId> Draws(gs::SamplerState st, std::size_t vocab, int n, const Mask& hand = nullptr) {
   std::vector<gs::TokenId> out;
   for (int i = 0; i < n; ++i) {
@@ -153,7 +153,7 @@ int main() {
   const std::vector<gs::TokenId> history = {3, 17, 42, 99, 1234};
   const auto row = Row(kVocab, 1);
   const auto top = TopTokens(row, 200);
-  // Ban: the 30 best tokens, every 7th token and a few from the history
+  // Sperre: die 30 besten Tokens, jedes 7. Token und ein paar aus dem Verlauf
   std::vector<gs::TokenId> ban_ids(top.begin(), top.begin() + 30);
   ban_ids.push_back(17);
   ban_ids.push_back(1234);
@@ -213,8 +213,8 @@ int main() {
           "3 CanSelectArgmax: gesperrt false, erlaubt true, ohne Sperre unverändert");
   }
 
-  // 4: compact candidates like the GPU (VerificationCandidates): top-64 of the unpenalized by raw logit, plus all
-  // penalized ones with raw logit.
+  // 4: kompakte Kandidaten wie die GPU (VerificationCandidates): Top-64 der ungestraften nach Roh-Logit, dazu alle
+  // gestraften mit Roh-Logit.
   {
     gs::SamplingConfig s;
     s.temperature = 0.8F;
@@ -237,7 +237,7 @@ int main() {
       gs::SamplerState st(cfg, history);
       for (auto t : {5U, 17U, 2000U}) st.Accept(t);
       const auto r = Row(kVocab, 500 + seed);
-      // only the best 10 banned (ban bans every 7th token, so enough allowed ones remain among the top-64)
+      // nur die besten 10 gesperrt (ban sperrt jedes 7. Token, also bleiben genug erlaubte unter den Top-64)
       const auto c = compact_for(st, r);
       if (!st.CompactCandidatesCover(c)) {
         covered = false;
@@ -246,7 +246,7 @@ int main() {
       equal = equal && Same(st.DistributionFromCandidates(c), st.Distribution(r));
     }
     check(covered && equal, "4 kompakt mit Sperre = ganze Zeile (50 Zeilen, Strafen, top-k 20, top-p)");
-    // the best 60 of a row banned: fewer than 20 allowed ones remain among the GPU top-64
+    // die besten 60 einer Zeile gesperrt: unter den GPU-Top-64 bleiben < 20 erlaubte
     const auto r = Row(kVocab, 77);
     const auto t = TopTokens(r, 60);
     auto cfg = s;
@@ -264,7 +264,7 @@ int main() {
           "4 zu wenige erlaubte Kandidaten: Cover false (ganze Zeilen), DistributionFromCandidates verweigert");
   }
 
-  // 5: verification of a banned proposal
+  // 5: Prüfung eines gesperrten Vorschlags
   {
     gs::SamplingConfig s;
     s.temperature = 0.8F;
@@ -277,7 +277,7 @@ int main() {
       st.SetRngState(1234 + static_cast<std::uint64_t>(i));
       fni::MtpProposal p;
       p.size = 2;
-      p.ids[0] = top[0];  // banned
+      p.ids[0] = top[0];  // gesperrt
       p.ids[1] = top[30];
       p.probabilities[0] = 0.5F;
       p.probabilities[1] = 0.5F;
@@ -297,7 +297,7 @@ int main() {
     check(ok, "5 VerifyMtpProposal: gesperrter Vorschlag nie angenommen, Korrektur erlaubt, kompakt = ganze Zeile");
   }
 
-  // 6: MTP draft
+  // 6: MTP-Entwurf
   {
     gs::SamplingConfig s;
     s.temperature = 0.8F;
@@ -319,7 +319,7 @@ int main() {
       for (std::size_t k = 0; k < p.size; ++k) clean = clean && !((*ban)[p.ids[k]] && p.probabilities[k] > 0);
       clean = clean && !(*ban)[p.token];
     }
-    c.size = 20;  // the best 20: all banned (ban contains the 30 best)
+    c.size = 20;  // die besten 20: alle gesperrt (ban enthält die 30 besten)
     bool no_throw = true;
     try {
       const auto p = fni::SampleMtpProposal(c, st, &rng);
@@ -330,11 +330,11 @@ int main() {
     check(clean && no_throw, "6 Entwurf ohne gesperrte Vorschläge; alle Kandidaten gesperrt -> ungesperrt, kein Fehler");
   }
 
-  // 7: forced thinking-budget end made of banned tokens
+  // 7: erzwungenes Denk-Budget-Ende aus gesperrten Tokens
   {
     auto budget = std::make_shared<gs::ReasoningBudget>();
     budget->tokens = 0;
-    budget->forced = {top[0], top[1]};  // both banned
+    budget->forced = {top[0], top[1]};  // beide gesperrt
     gs::SamplingConfig g;
     g.banned = ban;
     g.reasoning_budget = budget;
@@ -348,7 +348,7 @@ int main() {
     check(can && a == top[0] && b == top[1] && !(*ban)[c], "7 erzwungen geht vor: Budget-Ende aus gesperrten Tokens");
   }
 
-  // 8: only banned tokens finite
+  // 8: nur gesperrte Tokens endlich
   {
     std::vector<float> r(kVocab, -std::numeric_limits<float>::infinity());
     for (gs::TokenId i = 0; i < kVocab; i += 7) r[i] = static_cast<float>(i % 13);
@@ -380,7 +380,7 @@ int main() {
           "9 BuildDistribution mit Sperre; WithoutConstraint behält sie, WithoutBan nicht");
   }
 
-  // 10: grammar forces a banned literal
+  // 10: Grammatik erzwingt ein gesperrtes Literal
   try {
     const std::vector<std::string> pieces = {"{\"a\":\"", "中", "\"}", "{\"a\":\"中\"}", "{\"a\":\"中", "<e>", "x", " "};
     auto vocab = std::make_shared<const gs::ConstraintVocabulary>(
@@ -392,8 +392,8 @@ int main() {
     auto tc = std::make_shared<gs::TokenConstraint>();
     tc->grammar = gs::JsonConstraint::Compile(schema, true);
     tc->vocabulary = vocab;
-    const Mask cjk = MakeMask(pieces.size(), {1, 3, 4});  // like TokenHasCjk
-    const std::vector<float> r = {10.0F, 50.0F, 0.0F, 50.0F, 50.0F, 1.0F, 50.0F, -30.0F};  // banned ones first
+    const Mask cjk = MakeMask(pieces.size(), {1, 3, 4});  // wie TokenHasCjk
+    const std::vector<float> r = {10.0F, 50.0F, 0.0F, 50.0F, 50.0F, 1.0F, 50.0F, -30.0F};  // gesperrte vorn
     bool ok = true;
     for (const float temperature : {0.0F, 0.7F}) {
       gs::SamplingConfig g;

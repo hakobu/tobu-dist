@@ -1,0 +1,418 @@
+{
+  "description": "Qwen4-35B-A3B UD-Q4_K_XL full prod stack (4x512k slots, mmproj-BF16, DFlash2 auto + MTP + SuffixDecoding), one Strix Halo, 85 W, greedy T=0, n=3",
+  "data": {
+    "prev_engine": {
+      "gtt_mib": 91697.0,
+      "text_code": {
+        "runs": [
+          {
+            "in_tok": 71,
+            "out_tok": 200,
+            "pp_tps": 630.0,
+            "tg_tps": 122.51,
+            "prefill_ms": 112.7,
+            "decode_ms": 1624.3,
+            "wall_ms": 1740.6,
+            "sha256": "d70619decfc0"
+          },
+          {
+            "in_tok": 71,
+            "out_tok": 200,
+            "pp_tps": 646.6,
+            "tg_tps": 125.2,
+            "prefill_ms": 109.8,
+            "decode_ms": 1589.5,
+            "wall_ms": 1703.0,
+            "sha256": "d70619decfc0"
+          },
+          {
+            "in_tok": 71,
+            "out_tok": 200,
+            "pp_tps": 650.8,
+            "tg_tps": 123.13,
+            "prefill_ms": 109.1,
+            "decode_ms": 1616.2,
+            "wall_ms": 1729.8,
+            "sha256": "d70619decfc0"
+          }
+        ],
+        "tg_tps_vals": [
+          122.51,
+          125.2,
+          123.13
+        ],
+        "tg_tps_med": 123.13,
+        "sha_all_equal": true,
+        "sha256": "d70619decfc0"
+      },
+      "cold_4k": {
+        "runs": [
+          {
+            "in_tok": 4104,
+            "out_tok": 160,
+            "pp_tps": 2360.4,
+            "tg_tps": 79.06,
+            "prefill_ms": 1738.7,
+            "decode_ms": 2011.3,
+            "wall_ms": 3761.8,
+            "sha256": "a77fd2d2f55e"
+          },
+          {
+            "in_tok": 4104,
+            "out_tok": 160,
+            "pp_tps": 2265.8,
+            "tg_tps": 81.53,
+            "prefill_ms": 1811.3,
+            "decode_ms": 1950.2,
+            "wall_ms": 3771.0,
+            "sha256": "53cb3ae00f05"
+          },
+          {
+            "in_tok": 4104,
+            "out_tok": 160,
+            "pp_tps": 2227.5,
+            "tg_tps": 82.45,
+            "prefill_ms": 1842.4,
+            "decode_ms": 1928.5,
+            "wall_ms": 3784.6,
+            "sha256": "4c1f635db781"
+          }
+        ],
+        "pp_tps_vals": [
+          2360.4,
+          2265.8,
+          2227.5
+        ],
+        "pp_tps_med": 2265.8,
+        "tg_tps_vals": [
+          79.06,
+          81.53,
+          82.45
+        ],
+        "tg_tps_med": 81.53
+      },
+      "tool_call": {
+        "runs": [
+          {
+            "in_tok": 172,
+            "out_tok": 26,
+            "tg_tps": 118.04,
+            "prefill_ms": 209.1,
+            "decode_ms": 211.8,
+            "wall_ms": 424.7,
+            "content": null,
+            "tool_calls": [
+              {
+                "id": "call_dc12d40106a649d2a34f5885",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": "{\"city\": \"Berlin\"}"
+                }
+              }
+            ]
+          },
+          {
+            "in_tok": 172,
+            "out_tok": 26,
+            "tg_tps": 118.24,
+            "prefill_ms": 151.2,
+            "decode_ms": 211.4,
+            "wall_ms": 367.5,
+            "content": null,
+            "tool_calls": [
+              {
+                "id": "call_a4bf95becbd443d78613ada0",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": "{\"city\": \"Berlin\"}"
+                }
+              }
+            ]
+          },
+          {
+            "in_tok": 172,
+            "out_tok": 26,
+            "tg_tps": 124.36,
+            "prefill_ms": 155.5,
+            "decode_ms": 201.0,
+            "wall_ms": 361.6,
+            "content": null,
+            "tool_calls": [
+              {
+                "id": "call_bd35bbba8bf64f95982c842c",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": "{\"city\": \"Berlin\"}"
+                }
+              }
+            ]
+          }
+        ],
+        "ok_count": 3,
+        "tg_tps_vals": [
+          118.04,
+          118.24,
+          124.36
+        ],
+        "tg_tps_med": 118.24
+      },
+      "image": {
+        "runs": [
+          {
+            "in_tok": 101,
+            "out_tok": 2,
+            "tg_tps": 41.34,
+            "prefill_ms": 185.5,
+            "decode_ms": 24.2,
+            "wall_ms": 214.5,
+            "content": " red",
+            "tool_calls": null
+          },
+          {
+            "in_tok": 101,
+            "out_tok": 2,
+            "tg_tps": 40.79,
+            "prefill_ms": 155.5,
+            "decode_ms": 24.5,
+            "wall_ms": 184.8,
+            "content": " red",
+            "tool_calls": null
+          },
+          {
+            "in_tok": 101,
+            "out_tok": 2,
+            "tg_tps": 40.64,
+            "prefill_ms": 142.1,
+            "decode_ms": 24.6,
+            "wall_ms": 171.4,
+            "content": " red",
+            "tool_calls": null
+          }
+        ],
+        "ok_count": 3,
+        "wall_ms_vals": [
+          214.5,
+          184.8,
+          171.4
+        ],
+        "wall_ms_med": 184.8,
+        "tg_tps_vals": [
+          41.34,
+          40.79,
+          40.64
+        ],
+        "tg_tps_med": 40.79
+      }
+    },
+    "candidate_49cf1d4": {
+      "gtt_mib": 90775.0,
+      "text_code": {
+        "runs": [
+          {
+            "in_tok": 71,
+            "out_tok": 200,
+            "pp_tps": 686.7,
+            "tg_tps": 135.55,
+            "prefill_ms": 103.4,
+            "decode_ms": 1468.1,
+            "wall_ms": 1574.7,
+            "sha256": "bae39d3a3a74"
+          },
+          {
+            "in_tok": 71,
+            "out_tok": 200,
+            "pp_tps": 761.0,
+            "tg_tps": 139.4,
+            "prefill_ms": 93.3,
+            "decode_ms": 1427.5,
+            "wall_ms": 1524.3,
+            "sha256": "bae39d3a3a74"
+          },
+          {
+            "in_tok": 71,
+            "out_tok": 200,
+            "pp_tps": 739.6,
+            "tg_tps": 136.0,
+            "prefill_ms": 96.0,
+            "decode_ms": 1463.3,
+            "wall_ms": 1563.5,
+            "sha256": "bae39d3a3a74"
+          }
+        ],
+        "tg_tps_vals": [
+          135.55,
+          139.4,
+          136.0
+        ],
+        "tg_tps_med": 136.0,
+        "sha_all_equal": true,
+        "sha256": "bae39d3a3a74"
+      },
+      "cold_4k": {
+        "runs": [
+          {
+            "in_tok": 4104,
+            "out_tok": 160,
+            "pp_tps": 3057.2,
+            "tg_tps": 84.49,
+            "prefill_ms": 1342.4,
+            "decode_ms": 1881.9,
+            "wall_ms": 3234.2,
+            "sha256": "a5344172ebc7"
+          },
+          {
+            "in_tok": 4104,
+            "out_tok": 160,
+            "pp_tps": 2880.4,
+            "tg_tps": 90.19,
+            "prefill_ms": 1424.8,
+            "decode_ms": 1763.0,
+            "wall_ms": 3200.8,
+            "sha256": "2ea1b885650f"
+          },
+          {
+            "in_tok": 4104,
+            "out_tok": 160,
+            "pp_tps": 2865.7,
+            "tg_tps": 87.74,
+            "prefill_ms": 1432.1,
+            "decode_ms": 1812.2,
+            "wall_ms": 3257.7,
+            "sha256": "cef340111c97"
+          }
+        ],
+        "pp_tps_vals": [
+          3057.2,
+          2880.4,
+          2865.7
+        ],
+        "pp_tps_med": 2880.4,
+        "tg_tps_vals": [
+          84.49,
+          90.19,
+          87.74
+        ],
+        "tg_tps_med": 87.74
+      },
+      "tool_call": {
+        "runs": [
+          {
+            "in_tok": 172,
+            "out_tok": 26,
+            "tg_tps": 129.67,
+            "prefill_ms": 185.1,
+            "decode_ms": 192.8,
+            "wall_ms": 381.8,
+            "content": null,
+            "tool_calls": [
+              {
+                "id": "call_388997f3908f45559a7f423d",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": "{\"city\": \"Berlin\"}"
+                }
+              }
+            ]
+          },
+          {
+            "in_tok": 172,
+            "out_tok": 26,
+            "tg_tps": 131.72,
+            "prefill_ms": 125.6,
+            "decode_ms": 189.8,
+            "wall_ms": 320.5,
+            "content": null,
+            "tool_calls": [
+              {
+                "id": "call_6b7b7aa741d84a179f62deee",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": "{\"city\": \"Berlin\"}"
+                }
+              }
+            ]
+          },
+          {
+            "in_tok": 172,
+            "out_tok": 26,
+            "tg_tps": 135.15,
+            "prefill_ms": 124.3,
+            "decode_ms": 185.0,
+            "wall_ms": 314.4,
+            "content": null,
+            "tool_calls": [
+              {
+                "id": "call_736dde46f3344886ae2ae1f4",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": "{\"city\": \"Berlin\"}"
+                }
+              }
+            ]
+          }
+        ],
+        "ok_count": 3,
+        "tg_tps_vals": [
+          129.67,
+          131.72,
+          135.15
+        ],
+        "tg_tps_med": 131.72
+      },
+      "image": {
+        "runs": [
+          {
+            "in_tok": 101,
+            "out_tok": 2,
+            "tg_tps": 44.84,
+            "prefill_ms": 160.8,
+            "decode_ms": 22.3,
+            "wall_ms": 186.9,
+            "content": " red",
+            "tool_calls": null
+          },
+          {
+            "in_tok": 101,
+            "out_tok": 2,
+            "tg_tps": 44.75,
+            "prefill_ms": 125.3,
+            "decode_ms": 22.3,
+            "wall_ms": 152.7,
+            "content": " red",
+            "tool_calls": null
+          },
+          {
+            "in_tok": 101,
+            "out_tok": 2,
+            "tg_tps": 45.18,
+            "prefill_ms": 125.4,
+            "decode_ms": 22.1,
+            "wall_ms": 151.6,
+            "content": " red",
+            "tool_calls": null
+          }
+        ],
+        "ok_count": 3,
+        "wall_ms_vals": [
+          186.9,
+          152.7,
+          151.6
+        ],
+        "wall_ms_med": 152.7,
+        "tg_tps_vals": [
+          44.84,
+          44.75,
+          45.18
+        ],
+        "tg_tps_med": 44.84
+      },
+      "boot_s": 18.0
+    }
+  }
+}

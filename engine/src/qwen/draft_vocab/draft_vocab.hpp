@@ -31,6 +31,33 @@ inline constexpr std::uint32_t kDraftVocabPrefix = 98304;
 /// tokens above kDraftVocabPrefix in first-use order.
 inline constexpr std::uint32_t kDraftVocabExtraRows = 1024;
 
+/// Runtime-configurable shortlist prefix (TOBU_FNX_DRAFT_VOCAB_PREFIX, default
+/// 98304; e.g. 32768 / 49152 / 65536 / 98304; 0 disables the small head).
+/// Rounded down to a multiple of 256 so quantized output rows stay block-aligned.
+[[nodiscard]] inline std::uint32_t ResolvedDraftVocabPrefix(
+    std::uint32_t vocab_size) noexcept {
+  if (vocab_size <= kDraftVocabExtraRows + 4096)
+    return 0;
+  std::uint32_t prefix = kDraftVocabPrefix;
+  if (const char* e = std::getenv("TOBU_FNX_DRAFT_VOCAB_PREFIX");
+      e != nullptr && e[0] != '\0') {
+    char* end = nullptr;
+    const unsigned long parsed = std::strtoul(e, &end, 10);
+    if (end != e) {
+      if (parsed == 0)
+        return 0;
+      prefix = static_cast<std::uint32_t>(parsed);
+    }
+  }
+  const std::uint32_t max_prefix = vocab_size - kDraftVocabExtraRows;
+  if (prefix > max_prefix)
+    prefix = max_prefix;
+  if (prefix < 4096)
+    prefix = 4096;
+  prefix = (prefix / 256U) * 256U;
+  return prefix;
+}
+
 /// Committed tokens the head choice looks back over.
 inline constexpr std::size_t kDraftVocabWindow = 32;
 
@@ -96,6 +123,25 @@ public:
     }
   }
 
+  /// tobu: Pre-seeds rare tokens (e.g. from active tobu-link files/symbols) into the
+  /// request's small-head table without affecting `scanned_` or miss recency.
+  template<typename Common>
+  void Seed(std::span<const std::int32_t> tokens, Common common,
+            std::vector<std::int32_t>* added) {
+    for (const std::int32_t id : tokens) {
+      if (id < 0 || common(id) || Known(id))
+        continue;
+      if (rare_.size() >= capacity_)
+        break;
+      if (known_.size() <= static_cast<std::size_t>(id))
+        known_.resize(static_cast<std::size_t>(id) + 1, false);
+      known_[static_cast<std::size_t>(id)] = true;
+      rare_.push_back(id);
+      if (added != nullptr)
+        added->push_back(id);
+    }
+  }
+
   /// Whether a cycle anchored on `anchor`, after the scanned tokens, drafts
   /// through the small head.
   template<typename Common>
@@ -105,8 +151,8 @@ public:
 
   /// Whether the window allows the small head; Fits also needs the anchor.
   [[nodiscard]] bool Quiet() const noexcept {
-    // tobu: window via TOBU_FNX_DRAFT_VOCAB_WINDOW (default 32 as in gufo; 0 = small head as soon as the anchor fits).
-    // Only changes drafts, never the output (verification over the full vocabulary).
+    // tobu: Fenster per TOBU_FNX_DRAFT_VOCAB_WINDOW (Standard 32 wie Gufo; 0 = kleiner Kopf, sobald der Anker passt).
+    // Ändert nur Entwürfe, nie die Ausgabe (Prüfung über das volle Vokabular).
     static const std::size_t window = [] {
       const char* e = std::getenv("TOBU_FNX_DRAFT_VOCAB_WINDOW");
       return e != nullptr ? static_cast<std::size_t>(std::strtoul(e, nullptr, 10)) : kDraftVocabWindow;
@@ -115,6 +161,7 @@ public:
   }
 
   [[nodiscard]] std::size_t scanned() const noexcept { return scanned_; }
+  [[nodiscard]] std::optional<std::size_t> last_miss() const noexcept { return last_miss_; }
   /// Tabled rare tokens, in table order.
   [[nodiscard]] std::span<const std::int32_t> rare() const noexcept {
     return rare_;

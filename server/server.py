@@ -75,6 +75,8 @@ import tool_format                              # noqa: E402
 import chat                                     # noqa: E402
 import sampling                                 # noqa: E402
 import think_budget                             # noqa: E402  TOB-32: thinking budget
+import loop_brake                               # noqa: E402  thinking-loop brake (TOBU_LOOP_BRAKE=1)
+import client_gone                              # noqa: E402  non-stream disconnect detection
 
 # One worker thread for loading, warm-up and (without --slots) the requests.
 WORKER = ThreadPoolExecutor(max_workers=1)
@@ -146,6 +148,20 @@ def repeating(toks: list[int], n_new: int) -> bool:
         if n >= L + p and toks[n - L:] == toks[n - L - p: n - p]:
             return True
     return False
+def _tools_need_json_esc(tools: list[dict] | None) -> bool:
+    """True only when tools declare structured JSON object/array parameters (including anyOf/oneOf/allOf/$ref)."""
+    for t in tools or ():
+        fn = t.get("function") or t
+        params = fn.get("parameters") or fn.get("input_schema") or {}
+        props = params.get("properties") or {} if isinstance(params, dict) else {}
+        for p in props.values():
+            if not isinstance(p, dict):
+                continue
+            if chat._schema_types(p, params) & {"object", "array"}:
+                return True
+    return False
+
+
 KEEPALIVE_S = 10
 ARMS = ("A", "M", "B", "C")
 
@@ -162,17 +178,27 @@ class Backend:
         self.template = a.template or None
         self.kmax = a.kmax or 8
         style = "qwen35"
-        if a.engine == "flashnext":                # Qwen3.8-Flash-Next on gfx1151 (tobu-fnx, engine/)
+        if a.engine in ("flashnext", "q4-35b", "tobu-q4-35b"):  # Qwen4-35B-A3B / Qwen3.8-Flash-Next on gfx1151
             from engine_flashnext import FlashNextEngine
 
             self.eng = FlashNextEngine(a.gguf, exe=getattr(a, "fnx_exe", ""), mtp=getattr(a, "fnx_mtp", ""),
-                                       max_len=a.max_len, kmax=self.kmax, sessions=max(1, a.slots))
+                                       max_len=a.max_len, kmax=self.kmax, sessions=max(1, a.slots),
+                                       dflash=getattr(a, "dflash", ""))
+            if self.eng.dflash["mode"] != "off":
+                print(f"DFlash2 drafts: {self.eng.dflash['mode']} ({self.eng.dflash['model']})", flush=True)
             self.tok = HFTok(self.eng.hf_tok)
-            self.model = a.model or "qwen38-flash-next"
-            # template knows reasoning_effort xhigh/medium/low/none (default xhigh = very long thinking): if not given
-            # medium, "high" (rejected by the template) -> medium; budget cap per level in api.EFFORT_BUDGET
-            api.EFFORT_DEFAULT, api.EFFORT_TEMPLATE = "medium", {"high": "medium"}
-            api.VISION = bool(getattr(self.eng, "vision", False))   # TOB-37: images only with vision tower (TOBU_FNX_MMPROJ)
+            is_q4 = getattr(self.eng, "is_qwen4_35b", False) or a.engine in ("q4-35b", "tobu-q4-35b")
+            if is_q4:
+                self.model = a.model or "qwen4-35b-a3b"
+                sampling.DEFAULTS.update(sampling.DEFAULTS_QWEN4)
+                api.EFFORT_DEFAULT = "high"
+                api.EFFORT_OFF = "off"
+                api.EFFORT_TEMPLATE = {"max": "xhigh", "medium": "high", "minimal": "low", "none": "off"}
+                api.EFFORT_BUDGET = {"low": 4096, "medium": 16384, "high": 16384, "xhigh": 24576, "max": 24576}
+            else:
+                self.model = a.model or "qwen38-flash-next"
+                api.EFFORT_DEFAULT, api.EFFORT_TEMPLATE = "medium", {"high": "medium"}
+            api.VISION = bool(getattr(self.eng, "vision", False))   # images only with vision tower (TOBU_FNX_MMPROJ)
             if api.VISION:
                 print("images: on (vision tower, limits " + json.dumps(__import__("media").limits()) + ")", flush=True)
             ti = chat.template_info(self.eng.template)
@@ -243,6 +269,10 @@ class Backend:
         # only assignments in the hot path (no locks), no contents
         self.live: dict[str, dict] = {}
         self.recent_metrics: collections.deque = collections.deque(maxlen=200)
+        self.client_gone_lock = threading.Lock()
+        self.loop_brake_cfg = loop_brake.Config.from_env()
+        self.loop_brake = {"enabled": self.loop_brake_cfg.enabled, "fired": 0, "line": 0, "window": 0,
+                           "continued": 0, "errors": 0}
         self.warm = threading.Event()            # main() sets it only after the warm-up (/health, /chat/ready/tobu)
         self.warm.set()
         self.warmup_s = None
@@ -454,8 +484,10 @@ class Backend:
                 and (not client_ip or m["client_ip"] == client_ip) and (not harness or m["harness"] == harness)
                 and (probes or harness == PROBE or m["harness"] != PROBE)][-max(1, min(limit, 200)):]
         return {"t": round(now, 3), "model": self.model,
+                **({"dflash": self.eng.dflash} if getattr(self.eng, "dflash", None) else {}),
                 "live": {"slots_busy": self._slots_busy(), "slots_total": total, "active_requests": len(act),
-                         "tok_s_now": round(tps, 1), "requests": act},
+                         "tok_s_now": round(tps, 1), "requests": act,
+                         "loop_brake": dict(self.loop_brake)},
                 "requests": reqs}
 
     def context_info(self) -> dict:
@@ -573,6 +605,8 @@ class Backend:
 
         def put(evs):
             for e in evs:
+                if e[0] == "think" and lb is not None and not lb.fired:
+                    lb.feed(e[1])
                 n_tool[0] += e[0] == "tool"
                 sink(e)
 
@@ -585,11 +619,21 @@ class Backend:
             rep["tok"] += new
             if flag.get("_tick") is not None:    # /tobu/metrics: tokens of this answer and phase (also in the middle of a call)
                 flag["_tick"](len(rep["tok"]), sp.phase)
+            if lb is not None and lb.fired and not flag.get("loop_brake"):
+                flag["loop_brake"] = lb.fired
+                return True
             if repeating(rep["tok"], len(new)):          # endless loop: abort like at max_tokens
                 flag["repetition"] = True
             return sf.hit is not None or flag.get("cancel", False) or flag.get("repetition", False)
 
-        res = generate(v, ids, n=req.max_tokens, stop=self.stop, use_self=use_self, on_tokens=on_tokens)
+        lb = self._loop_brake_for(req, native)
+        try:
+            res = generate(v, ids, n=req.max_tokens, stop=self.stop, use_self=use_self, on_tokens=on_tokens)
+        finally:
+            if hasattr(base_v, "finish"):
+                base_v.finish()
+        if flag.get("loop_brake") and not flag.get("cancel") and sf.hit is None:
+            res = self._loop_brake_continue(req, ids, res, rep, on_tokens, flag, self.stop, use_self, lb)
         put(sp.feed(sf.feed(det.flush()) + sf.flush()) + sp.finish())
         toks = res.tokens
         if sf.hit is not None:
@@ -656,6 +700,8 @@ class Backend:
             tobu["out_tokens"] = toks
         if flag.get("repetition"):
             tobu["stop_reason"] = "repetition"
+        if flag.get("loop_brake"):
+            tobu["loop_brake"] = {"reason": flag["loop_brake"], "at_token": flag.get("loop_brake_at")}
         if req.ignored:
             tobu["ignored"] = req.ignored
         if native and (base_v.config or {}).get("ban_scripts"):    # script ban active in the engine
@@ -715,6 +761,68 @@ class Backend:
              "drafts": dr}
         self.recent_metrics.append(m)
         return m
+
+    def _loop_brake_for(self, req, native):
+        cfg = self.loop_brake_cfg
+        if not cfg.enabled or not req.thinking or not native or req.structured or self.think_ids is None:
+            return None
+        gp = req.gen_prompt + req.prefill
+        if "<think>" not in gp or "</think>" in gp[gp.rfind("<think>"):]:
+            return None
+        return loop_brake.LoopBrake(cfg)
+
+    def _loop_brake_continue(self, req, ids, res, rep, on_tokens, flag, stop_ids, use_self, lb):
+        import copy
+
+        from decoder import Result
+
+        with self.client_gone_lock:
+            self.loop_brake["fired"] += 1
+            self.loop_brake[lb.fired] = self.loop_brake.get(lb.fired, 0) + 1
+        flag["loop_brake_at"] = len(rep["tok"])
+        reasoning = self.tok.decode(rep["tok"])
+        if getattr(self.eng, "is_qwen4_35b", False) or reasoning.endswith("\n"):
+            close = self.tok.encode("</think>" if getattr(self.eng, "is_qwen4_35b", False) else "</think>\n\n")
+        else:
+            close = self.tok.encode("\n</think>\n\n")
+        print(f"loop brake ({lb.fired}) after {len(rep['tok'])} tokens: {lb.what[:100]!r}", flush=True)
+        on_tokens(close)
+        merged = Result(tokens=list(rep["tok"]), rounds=list(res.rounds), t_first=res.t_first, t_decode=res.t_decode,
+                        t_propose=res.t_propose)
+        left = req.max_tokens - len(rep["tok"])
+        if left <= 0:
+            return merged
+        req2 = copy.copy(req)
+        req2.thinking = False
+        ids2 = list(ids) + list(rep["tok"])
+        try:
+            v2 = self.eng.make(ids2)
+            if hasattr(v2, "cancel"):
+                v2.cancel = lambda: bool(flag.get("cancel"))
+            if hasattr(v2, "budget"):
+                v2.budget = left
+            if hasattr(v2, "use_mtp"):
+                v2.use_mtp = use_self
+            v2.config = self._native_config(req2, flag)
+            try:
+                r2 = generate(v2, ids2, n=left, stop=stop_ids, use_self=use_self, on_tokens=on_tokens)
+            finally:
+                if hasattr(v2, "finish"):
+                    v2.finish()
+        except Exception as e:  # noqa: BLE001
+            with self.client_gone_lock:
+                self.loop_brake["errors"] += 1
+            print(f"loop brake: second pass failed ({type(e).__name__}: {e})", flush=True)
+            return merged
+        with self.client_gone_lock:
+            self.loop_brake["continued"] += 1
+        merged.tokens = list(rep["tok"])
+        merged.rounds += r2.rounds
+        merged.t_decode += r2.t_first + r2.t_decode
+        merged.t_propose += r2.t_propose
+        cut = next((i + 1 for i, t in enumerate(merged.tokens) if t in stop_ids), len(merged.tokens))
+        merged.tokens = merged.tokens[: min(cut, req.max_tokens)]
+        return merged
 
     def _native_config(self, req, flag) -> dict:
         """Settings per request for engines that enforce grammar/thinking budget/sampling themselves (flashnext).
@@ -1148,12 +1256,13 @@ def make_handler(B: Backend):
 def build_parser() -> argparse.ArgumentParser:
     """All switches of the server (factored out of main so that tests without GPU can parse and check them)."""
     ap = argparse.ArgumentParser()
-    ap.add_argument("--engine", default="flashnext", help="flashnext (Qwen3.8-Flash-Next, tobu-fnx on gfx1151) | "
-                    "test engines without GPU: toy | keyed:<json> | script:<json> (with --tokenizer)")
-    ap.add_argument("--gguf", default="", help="--engine flashnext: first part of the Flash-Next GGUF")
-    ap.add_argument("--fnx-exe", default="", help="--engine flashnext: command for tobu-fnx (default: TOBU_FNX or "
-                    "scripts/run-fnx.sh engine/build/tobu-fnx)")
-    ap.add_argument("--fnx-mtp", default="", help="--engine flashnext: MTP GGUF (draft head), empty = without MTP")
+    ap.add_argument("--engine", default="q4-35b", help="q4-35b (Qwen4-35B-A3B, tobu-q4-35b on gfx1151) | "
+                    "flashnext (Qwen3.8-Flash-Next, tobu-fnx) | test engines without GPU: toy | keyed:<json> | script:<json>")
+    ap.add_argument("--gguf", default="", help="--engine q4-35b / flashnext: first shard of the model GGUF")
+    ap.add_argument("--fnx-exe", default="", help="command for tobu-q4-35b / tobu-fnx (default: TOBU_Q4_35B / TOBU_FNX or "
+                    "scripts/run-fnx.sh engine/build/tobu-q4-35b)")
+    ap.add_argument("--fnx-mtp", default="", help="MTP draft head GGUF, empty = without MTP")
+    ap.add_argument("--dflash", default="", help="DFlash2 causal block drafter GGUF (exact verification), empty = off")
     ap.add_argument("--tokenizer", default="", help="tokenizer.json for the test engines (flashnext reads it from the GGUF)")
     ap.add_argument("--chat", default="auto", help="template of the test engines: auto (by engine) | bonsai | qwen35")
     ap.add_argument("--template", default="", help="chat template (jinja2 file) instead of the template from the GGUF")
@@ -1194,7 +1303,7 @@ def build_parser() -> argparse.ArgumentParser:
                     "--slots), 0 = off")
     ap.add_argument("--rewarm-n", type=int, default=4, help="--rewarm-after: remember this many last prompts")
     ap.add_argument("--no-warmup", action="store_true", help="no warm-up after loading (only for measurements)")
-    ap.add_argument("--model", default="", help="model name in the answers (default qwen38-flash-next)")
+    ap.add_argument("--model", default="", help="model name in the answers (default qwen4-35b-a3b / qwen38-flash-next)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--log", default="", help="JSONL log per request (counters and hashes, no contents)")
@@ -1276,8 +1385,8 @@ def _harness(headers) -> str:
 
 def main():
     a = build_parser().parse_args()
-    if a.engine == "flashnext" and not a.gguf:
-        sys.exit("tobu: --engine flashnext needs --gguf <model-00001-of-0000N.gguf>")
+    if a.engine in ("flashnext", "q4-35b", "tobu-q4-35b") and not a.gguf:
+        sys.exit(f"tobu: --engine {a.engine} needs --gguf <model-00001-of-0000N.gguf>")
     import signal
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))      # atexit: prefix memory to the SSD
     B = WORKER.submit(Backend, a).result()

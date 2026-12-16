@@ -1,15 +1,15 @@
-"""TOB-37: image input for tobu-fnx (Qwen3.8-Flash-Next, vision tower via --mmproj).
+"""TOB-37: Bild-Eingabe für tobu-fnx (Qwen3.8-Flash-Next, Vision-Turm per --mmproj).
 
-The server decodes (Pillow, EXIF orientation, RGB8) and checks limits; scaling happens in the engine (Gufo
-ResizeImage, bicubic, grid 32 px). `grid()` computes the same dimensions in advance (tokens per image = gh*gw) – the engine
-reports them back on IMAGE, the adapter compares.
+Der Server dekodiert (Pillow, EXIF-Ausrichtung, RGB8) und prüft Grenzen; skaliert wird in der Engine (Gufo
+ResizeImage, bikubisch, Raster 32 px). `grid()` rechnet dieselben Maße vorab (Tokenzahl je Bild = gh*gw) – die Engine
+meldet sie bei IMAGE zurück, der Adapter vergleicht.
 
-Sources: `data:image/...;base64,...` (OpenAI image_url) and Anthropic `source.type == "base64"`. http(s) URLs only with
-TOBU_IMAGE_FETCH=1 (phase 4, SSRF protection) – until then 400 with a reason. No `file:`.
+Quellen: `data:image/...;base64,...` (OpenAI image_url) und Anthropic `source.type == "base64"`. http(s)-URLs nur mit
+TOBU_IMAGE_FETCH=1 (Phase 4, SSRF-Schutz) – bis dahin 400 mit Grund. Kein `file:`.
 
-Limits (environment, defaults): TOBU_IMAGE_MAX_MB 20 (encoded), 32 MP decoded, TOBU_IMAGE_MAX_PIXELS 1048576
-after scaling (= ≤ 1,024 tokens/image), TOBU_IMAGE_MAX_COUNT 32 per request, TOBU_IMAGE_MAX_TOKENS 32768 per request
-(agent clients resend all earlier images of the conversation every turn; older ones are mostly prefix hits).
+Grenzen (Umgebung, Standard = Produktionsrechner): TOBU_IMAGE_MAX_MB 20 (kodiert), 32 MP dekodiert, TOBU_IMAGE_MAX_PIXELS 1048576
+nach dem Skalieren (= ≤ 1.024 Tokens/Bild), TOBU_IMAGE_MAX_COUNT 32 je Anfrage, TOBU_IMAGE_MAX_TOKENS 32768 je Anfrage
+(Agenten-Clients schicken alle früheren Bilder des Gesprächs mit jeder Runde neu; ältere sind meist Prefix-Treffer).
 """
 
 from __future__ import annotations
@@ -24,11 +24,11 @@ import re
 from dataclasses import dataclass, field
 
 PATCH, MERGE = 16, 2
-FACTOR = PATCH * MERGE                    # 32 px per language-token side
+FACTOR = PATCH * MERGE                    # 32 px je Sprach-Token-Seite
 MIN_PIXELS = 65536
 MAX_PIXELS_LIMIT = 16777216
 LOW_MAX_SIDE = 512
-DECODED_MAX = 32 * 1024 * 1024            # like Gufo core::kMaxImagePixels
+DECODED_MAX = 32 * 1024 * 1024            # wie Gufo core::kMaxImagePixels
 FORMATS = {"PNG", "JPEG", "WEBP", "GIF"}
 
 
@@ -66,7 +66,7 @@ def _round_even(x: float) -> int:
 
 
 def grid(width: int, height: int, detail: int = 0, max_pixels: int = MAX_PIXELS_LIMIT) -> tuple[int, int]:
-    """Dimensions after Gufo ResizeImage (prompt.cpp) -> (gh, gw) language tokens. Integer/float steps as there."""
+    """Maße nach Gufo ResizeImage (prompt.cpp) -> (gh, gw) Sprach-Tokens. Ganzzahl-/Gleitkomma-Schritte wie dort."""
     max_px = min(max(max_pixels, MIN_PIXELS), MAX_PIXELS_LIMIT)
     if width <= 0 or height <= 0 or width * height > DECODED_MAX or max(width, height) / min(width, height) > 200:
         raise MediaError("invalid image dimensions or aspect ratio")
@@ -99,13 +99,13 @@ def grid(width: int, height: int, detail: int = 0, max_pixels: int = MAX_PIXELS_
 
 
 def decode(raw: bytes, detail: int = 0, lim: dict | None = None) -> Image:
-    """Encoded bytes -> RGB8 in display orientation, limits checked, grid in advance."""
+    """Kodierte Bytes -> RGB8 in Anzeige-Ausrichtung, Grenzen geprüft, Raster vorab."""
     from PIL import Image as PImage, ImageOps
 
     lim = lim or limits()
     if len(raw) > lim["max_bytes"]:
         raise MediaError(f"image too large: {len(raw)} bytes > {lim['max_bytes']}")
-    PImage.MAX_IMAGE_PIXELS = DECODED_MAX           # decompression bomb -> error instead of memory
+    PImage.MAX_IMAGE_PIXELS = DECODED_MAX           # Dekompressionsbombe -> Fehler statt Speicher
     try:
         im = PImage.open(io.BytesIO(raw))
         if im.format not in FORMATS:
@@ -116,7 +116,7 @@ def decode(raw: bytes, detail: int = 0, lim: dict | None = None) -> Image:
         im = im.convert("RGB")
     except MediaError:
         raise
-    except Exception as e:  # noqa: BLE001 – Pillow raises many things (UnidentifiedImageError, DecompressionBomb, OSError)
+    except Exception as e:  # noqa: BLE001 – Pillow wirft vieles (UnidentifiedImageError, DecompressionBomb, OSError)
         raise MediaError(f"image could not be decoded: {type(e).__name__}") from e
     gh, gw = grid(im.width, im.height, detail, lim["max_pixels"])
     rgb = im.tobytes()
@@ -177,10 +177,10 @@ def check_request(images: list[Image], lim: dict | None = None):
                          f"use detail: low or smaller images)")
 
 
-# ------------------------------------------------------------------------------------------- fetch (phase 4)
+# ------------------------------------------------------------------------------------------- Abruf (Phase 4)
 def public_ip(ip: str) -> bool:
-    """Only globally reachable addresses (like Gufo IsPublicImageAddress): no loopback, private (RFC 1918), CGNAT
-    100.64/10, link-local, ULA, multicast, reserved; v4-in-v6 (mapped, NAT64, 6to4, Teredo) by the inner v4."""
+    """Nur global erreichbare Adressen (wie Gufo IsPublicImageAddress): kein Loopback, privat (RFC 1918), CGNAT
+    100.64/10, Link-Local, ULA, Multicast, reserviert; v4-in-v6 (mapped, NAT64, 6to4, Teredo) nach der inneren v4."""
     import ipaddress
 
     a = ipaddress.ip_address(ip)
@@ -196,8 +196,8 @@ def public_ip(ip: str) -> bool:
 
 
 def fetch(url: str, lim: dict | None = None, redirects: int = 3) -> bytes:
-    """Fetch an http(s) image: DNS once, all addresses public, connection to the checked IP (no DNS rebinding),
-    Host/SNI = original, redirects each checked anew, connect 3 s, total 10 s, abort via max_bytes,
+    """http(s)-Bild abrufen: DNS einmal, alle Adressen öffentlich, Verbindung zur geprüften IP (kein DNS-Rebinding),
+    Host/SNI = Original, Weiterleitungen je neu geprüft, Verbindung 3 s, gesamt 10 s, Abbruch über max_bytes,
     Content-Type image/*."""
     import http.client
     import socket
@@ -226,7 +226,7 @@ def fetch(url: str, lim: dict | None = None, redirects: int = 3) -> bytes:
         if u.scheme == "https":
             sock = ssl.create_default_context().wrap_socket(sock, server_hostname=u.hostname)
         conn = http.client.HTTPConnection(u.hostname, port, timeout=sock.gettimeout())
-        conn.sock = sock                       # checked IP; the Host header stays the name
+        conn.sock = sock                       # geprüfte IP; Host-Kopf bleibt der Name
         path = (u.path or "/") + (f"?{u.query}" if u.query else "")
         try:
             conn.request("GET", path, headers={"Host": u.netloc.split("@")[-1], "User-Agent": "tobu-image-fetch",

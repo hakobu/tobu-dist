@@ -48,7 +48,7 @@ def load_install_env(path: str = os.path.join(ROOT, ".tobu.env")) -> None:
 
 load_install_env()
 DEFAULT_GGUF = os.path.expanduser(os.environ.get(
-    "TOBU_GGUF", "~/models/Qwen3.8-Flash-Next-UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf"))
+    "TOBU_GGUF", "~/models/Qwen4-35B-A3B-UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"))
 PREFILL = ("ctx-8k", "ctx-32k")
 
 

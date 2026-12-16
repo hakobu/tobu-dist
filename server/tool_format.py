@@ -1,23 +1,23 @@
-"""Format grammar for tool calls (L33, decision 20.10.2026): enforces the tool-call scaffold like the fork.
+"""Formatgrammatik für Tool-Aufrufe (L33, Entscheidung 20.10.2026): erzwingt das Tool-Call-Gerüst wie der Fork.
 
-Modelled on llama.cpp (PrismML fork prism-b10777, `common_chat_params_init_qwen3_coder` + json-schema-to-grammar):
-a *lazy* GBNF grammar that only takes effect once the model begins a tool call (token `<tool_call>` or the
-text `<function=NAME>`), and then enforces tags, function names, parameter names and required fields. String parameters
-are free up to the first `\\n</parameter>\\n`; parameters of other types follow their JSON schema (as in the fork).
-Normal answers stay pure greedy.
+Vorbild ist llama.cpp (PrismML-Fork prism-b10777, `common_chat_params_init_qwen3_coder` + json-schema-to-grammar):
+eine *lazy* GBNF-Grammatik, die erst greift, wenn das Modell einen Tool-Aufruf beginnt (Token `<tool_call>` oder der
+Text `<function=NAME>`), und dann Tags, Funktionsnamen, Parameternamen und Pflichtfelder erzwingt. String-Parameter
+sind frei bis zum ersten `\\n</parameter>\\n`; Parameter anderer Typen folgen ihrem JSON-Schema (wie im Fork).
+Normale Antworten bleiben reines Greedy.
 
-Selection as in the fork at temperature 0 (common_sampler_sample): first the unconstrained argmax; if it doesn't fit the
-grammar, the argmax among the allowed tokens. So the output is token-identical to "greedy + the same grammar"
-without speculation: drafts are cut to the allowed beginning before verifying, accepted draft tokens are
-unconstrained argmaxes *and* allowed, only the bonus token is checked and if needed replaced from the logits of this row
-(`FormatVerifier`).
+Auswahl wie im Fork bei temperature 0 (common_sampler_sample): erst das ungeschränkte Argmax; passt es nicht zur
+Grammatik, das Argmax unter den erlaubten Tokens. Damit ist die Ausgabe tokengleich zu „greedy + dieselbe Grammatik“
+ohne Spekulation: Entwürfe werden vor dem Prüfen auf den erlaubten Anfang gekürzt, angenommene Entwurfs-Tokens sind
+ungeschränkte Argmaxe *und* erlaubt, nur das Bonus-Token wird geprüft und bei Bedarf aus den Logits dieser Zeile
+ersetzt (`FormatVerifier`).
 
-Building blocks:
-  fork_gbnf(tools, parallel)  GBNF text as the fork generates it (test: same language as the text reported by the fork)
-  Grammar(text)               GBNF parser (subset as in llama.cpp: literals, character classes, groups, * + ? {m,n})
-  Matcher                     stack automaton like llama-grammar.cpp (per code point, incomplete UTF-8 at the token end)
-  ToolFormat                  lazy trigger (token ID or word), allowed/accept/best per token
-  FormatVerifier              engine wrapper for decoder.generate (start/verify with grammar)
+Bausteine:
+  fork_gbnf(tools, parallel)  GBNF-Text wie der Fork ihn erzeugt (Test: gleiche Sprache wie der vom Fork gemeldete Text)
+  Grammar(text)               GBNF-Parser (Teilmenge wie llama.cpp: Literale, Zeichenklassen, Gruppen, * + ? {m,n})
+  Matcher                     Stapel-Automat wie llama-grammar.cpp (je Codepoint, unvollständiges UTF-8 am Token-Ende)
+  ToolFormat                  lazy Auslöser (Token-ID bzw. Wort), allowed/accept/best je Token
+  FormatVerifier              Engine-Hülle für kaizen.generate (start/verify mit Grammatik)
 """
 
 from __future__ import annotations
@@ -33,12 +33,12 @@ import numpy as np
 
 import json_schema_to_grammar as j2g
 
-# ------------------------------------------------------------------------------------------------ GBNF like the fork
+# ------------------------------------------------------------------------------------------------ GBNF wie der Fork
 PARAM_END = "\n</parameter>\n"
 
 
 def lit(s: str) -> str:
-    """GBNF literal (format_literal in the fork)."""
+    """GBNF-Literal (format_literal im Fork)."""
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "\\r").replace("\n", "\\n") + '"'
 
 
@@ -47,7 +47,7 @@ def _type(s: dict):
 
 
 def resolves_to_string(s, refs: dict | None = None, seen: frozenset = frozenset()) -> bool:
-    """common_schema_info::resolves_to_string (refs: resolved $ref targets from resolve_refs)."""
+    """common_schema_info::resolves_to_string (refs: aufgelöste $ref-Ziele aus resolve_refs)."""
     if not isinstance(s, dict):
         return False
     ref = s.get("$ref")
@@ -71,7 +71,7 @@ class _Unsupported(Exception):
 
 
 def _esc_len(p: str, pos: int) -> int:
-    """gbnf_escape_length (C++ in the fork)."""
+    """gbnf_escape_length (C++ im Fork)."""
     if pos + 1 >= len(p) or p[pos] != "\\":
         return 0
     c = p[pos + 1]
@@ -91,7 +91,7 @@ def _stoi(x: str) -> int:
 
 
 def _rep(item: str, lo: int, hi: int | None) -> str:
-    """build_repetition (C++) without separator; hi None = unbounded."""
+    """build_repetition (C++) ohne Trenner; hi None = unbegrenzt."""
     if hi == 0:
         return ""
     if lo == 0 and hi == 1:
@@ -104,12 +104,12 @@ def _rep(item: str, lo: int, hi: int | None) -> str:
 
 
 class _ForkConverter(j2g.SchemaConverter):
-    """The C++ version in the fork (common/json-schema-to-grammar.cpp) differs from the Python reference; here as in the fork:
-    - patterns (`pattern`): _pattern_to_rule rebuilt from the C++ version (MIT, The ggml authors), byte-wise as there.
-      Patterns without an equivalent in GBNF (not anchored with ^…$, \\d, (?=…), inner anchors, …) become an
-      arbitrary string; only invalid patterns (unbalanced brackets, open character class, quantifier without target,
-      backslash at the end) are an error.
-    - remote $ref (https://…) are not loaded; the fork substitutes an arbitrary JSON object for them."""
+    """Die C++-Version im Fork (common/json-schema-to-grammar.cpp) weicht von der Python-Referenz ab; hier wie der Fork:
+    - Muster (`pattern`): _pattern_to_rule aus der C++-Version nachgebaut (MIT, The ggml authors), byteweise wie dort.
+      Muster ohne Entsprechung in GBNF (nicht mit ^…$ verankert, \\d, (?=…), Anker innen, …) werden zu einem
+      beliebigen String; nur ungültige Muster (unausgeglichene Klammern, offene Zeichenklasse, Quantor ohne Ziel,
+      Backslash am Ende) sind ein Fehler.
+    - Entfernte $ref (https://…) werden nicht geladen; der Fork setzt dafür ein beliebiges JSON-Objekt ein."""
 
     def _visit_pattern(self, pattern, name):
         snap = dict(self._rules)
@@ -261,7 +261,7 @@ class _ForkConverter(j2g.SchemaConverter):
         if st["depth"] != 0:
             raise ValueError(f"Invalid pattern {pattern}: unbalanced parentheses")
         body = '"\\"" (' + rule + ') "\\""'
-        try:                             # bytes as in the C++ text; no valid UTF-8 -> the fork can't load the GBNF
+        try:                             # Bytes wie im C++-Text; kein gültiges UTF-8 -> der Fork kann die GBNF nicht laden
             body = body.encode("latin-1").decode("utf-8")
         except UnicodeDecodeError:
             raise ValueError(f"failed to parse grammar (pattern {pattern.encode('latin-1').decode('utf-8', 'replace')})")
@@ -284,8 +284,8 @@ class _ForkConverter(j2g.SchemaConverter):
 
 
 class _Rules:
-    """Rule collection like the fork's GBNF builder. JSON schemas are converted by the fork's schema converter
-    (json_schema_to_grammar.py, taken over verbatim); own rules (tool scaffold, thinking block) are added."""
+    """Regelsammlung wie der GBNF-Builder des Forks. JSON-Schemas setzt der Schema-Konverter des Forks um
+    (json_schema_to_grammar.py, wörtlich übernommen); eigene Regeln (Tool-Gerüst, Denkblock) kommen dazu."""
 
     def __init__(self):
         self.conv = _ForkConverter(prop_order={}, allow_fetch=False, dotall=False, raw_pattern=False)
@@ -300,24 +300,24 @@ class _Rules:
 
 
 def resolve_refs(R: _Rules, sch, url: str):
-    """Resolve $ref like builder.resolve_refs in the fork (only local '#/…', no fetches over the network). The Python reference
-    does not descend further below a $ref; the fork's C++ version does (e.g. root {"$ref": "#/$defs/node",
-    "$defs": …} with recursion). Hence resolve everything except the root $ref first, then the root."""
+    """$ref auflösen wie builder.resolve_refs im Fork (nur lokale '#/…', keine Abrufe übers Netz). Die Python-Referenz
+    steigt unter einem $ref nicht weiter ab; die C++-Version des Forks schon (z. B. Wurzel {"$ref": "#/$defs/node",
+    "$defs": …} mit Rekursion). Deshalb erst alles außer dem Wurzel-$ref auflösen, dann die Wurzel."""
     if not isinstance(sch, dict):
         return {}
     sch = copy.deepcopy(sch)
     if "$ref" in sch:
-        R.conv.resolve_refs({k: v for k, v in sch.items() if k != "$ref"}, url)   # the same sub-objects
+        R.conv.resolve_refs({k: v for k, v in sch.items() if k != "$ref"}, url)   # dieselben Teil-Objekte
     return R.conv.resolve_refs(sch, url)
 
 
 def schema_rule(R: _Rules, sch, name: str) -> str:
-    """builder.add_schema in the fork: rule for an (already resolved) JSON schema."""
+    """builder.add_schema im Fork: Regel für ein (bereits aufgelöstes) JSON-Schema."""
     return R.conv.visit(sch if isinstance(sch, dict) else {}, name)
 
 
 def _including(R: _Rules, name: str, delim: str) -> str:
-    """Everything up to and including the first occurrence of delim (gbnf_including_grammar, KMP instead of Aho-Corasick)."""
+    """Alles bis einschließlich des ersten Vorkommens von delim (gbnf_including_grammar, KMP statt Aho-Corasick)."""
     L = len(delim)
     fail = [0] * (L + 1)
     for i in range(1, L):
@@ -350,7 +350,7 @@ def _including(R: _Rules, name: str, delim: str) -> str:
 
 
 def _excluding(R: _Rules, name: str, delims: list[str]) -> str:
-    """Text that contains none of the delimiters (gbnf_excluding_grammar in the fork, Aho-Corasick over prefixes)."""
+    """Text, der keinen der Begrenzer enthält (gbnf_excluding_grammar im Fork, Aho-Corasick über Präfixe)."""
     prefixes = sorted({d[:i] for d in delims for i in range(len(d))}, key=lambda s: (len(s), s))
     ids = {s: i for i, s in enumerate(prefixes)}
     alphabet = sorted(set("".join(delims)))
@@ -360,7 +360,7 @@ def _excluding(R: _Rules, name: str, delims: list[str]) -> str:
     def nxt(s, c):
         x = s + c
         if any(x.endswith(d) for d in delims):
-            return None                          # delimiter complete: forbidden
+            return None                          # Begrenzer vollständig: verboten
         while x and x not in ids:
             x = x[1:]
         return ids[x]
@@ -379,13 +379,13 @@ def _excluding(R: _Rules, name: str, delims: list[str]) -> str:
 
 
 class SchemaError(ValueError):
-    """Schema cannot be converted (in the fork: "JSON schema conversion failed")."""
+    """Schema lässt sich nicht umsetzen (im Fork: „JSON schema conversion failed“)."""
 
 
 def format_gbnf(schema: dict | None = None, grammar: str | None = None) -> str:
-    """Structured output like the fork (common_chat_params_init_qwen3_coder with json_schema, not lazy): generation
-    prompt, optional thinking block (text without </think> and <tool_call>), then the JSON per schema. grammar: free GBNF
-    (llama.cpp field `grammar`) unchanged."""
+    """Structured Output wie der Fork (common_chat_params_init_qwen3_coder mit json_schema, nicht lazy): Generierungs-
+    Prompt, optional Denkblock (Text ohne </think> und <tool_call>), dann das JSON nach Schema. grammar: freie GBNF
+    (llama.cpp-Feld `grammar`) unverändert."""
     if grammar is not None:
         return grammar
     R = _Rules()
@@ -400,8 +400,8 @@ def format_gbnf(schema: dict | None = None, grammar: str | None = None) -> str:
 
 
 def fork_gbnf(tools: list[dict], parallel: bool = True, required: bool = False, escape: bool = False) -> str:
-    """Grammar like common_chat_params_init_qwen3_coder (tools in OpenAI form). escape (TOB-59): escape hatch for a
-    name in no tool list (_escape_rules) – without it the language stays exactly the fork's."""
+    """Grammatik wie common_chat_params_init_qwen3_coder (tools in OpenAI-Form). escape (TOB-59): Ausweg für einen
+    Namen in keiner Werkzeugliste (_escape_rules) – ohne ihn bleibt die Sprache genau die des Forks."""
     try:
         return _fork_gbnf(tools, parallel, required, escape)
     except (AssertionError, AttributeError, ValueError, KeyError, TypeError, RuntimeError, RecursionError) as e:
@@ -409,15 +409,16 @@ def fork_gbnf(tools: list[dict], parallel: bool = True, required: bool = False, 
 
 
 def _cls(chars) -> str:
-    """Characters for a GBNF class (each as a \\U escape, so that ]^-\\ mean nothing)."""
+    """Zeichen für eine GBNF-Klasse (jedes als \\U-Escape, damit ]^-\\ nichts bedeuten)."""
     return "".join(f"\\U{ord(c):08X}" for c in sorted(chars))
 
 
 def _escape_rules(R: _Rules, names: list[str]) -> str:
-    """TOB-59: escape hatch for a tool name in no list (previously the grammar bent it onto a listed one). Trie over the listed names: along a listed prefix the next character may
-    follow the trie or leave it; off it (or at a prefix that is not a listed name) the name may
-    end. After that only ">" or ">\\n" and end of output – the server reports "unknown tool" (Splitter.malformed).
-    Listed names keep their argument grammar. Returns the rule from the name on (after "<function=")."""
+    """TOB-59: Ausweg für einen Werkzeugnamen in keiner Liste (vorher bog die Grammatik ihn auf einen gelisteten um,
+    Vorfall 20.11.). Trie über die gelisteten Namen: entlang eines gelisteten Präfixes darf das nächste Zeichen dem
+    Trie folgen oder ihn verlassen; abseits davon (oder an einem Präfix, das kein gelisteter Name ist) darf der Name
+    enden. Danach nur ">" bzw. ">\\n" und Ende der Ausgabe – der Server meldet „unknown tool“ (Splitter.malformed).
+    Gelistete Namen behalten ihre Argument-Grammatik. Liefert die Regel ab dem Namen (nach "<function=")."""
     stop = {">", "\n"}
     end = R.add("tool-esc-end", lit(">") + " " + lit("\n") + "?")
     rest = R.add("tool-esc-rest", "[^" + _cls(stop) + "]* " + end)
@@ -460,7 +461,7 @@ def _fork_gbnf(tools: list[dict], parallel: bool, required: bool, escape: bool =
                 val = schema_rule(R, ps, f"tool-{name}-arg-{p}-schema") + " " + lit(PARAM_END)
             r = R.add(f"tool-{name}-arg-{p}", "(" + lit("<parameter=") + " " + lit(p) + " " + lit(">\n") + ") " + val)
             (req if p in need else opt).append(r)
-        # required parameters in any order (p.permute), then optional ones any number of times
+        # Pflichtparameter in beliebiger Reihenfolge (p.permute), danach optionale beliebig oft
         if len(req) > 1:
             perm = R.add(f"tool-{name}-args", " | ".join(" ".join(x) for x in permutations(req)))
         else:
@@ -475,20 +476,20 @@ def _fork_gbnf(tools: list[dict], parallel: bool, required: bool, escape: bool =
     R.rules["tool-call-first"] = lit("<tool_call>\n") + "? " + ch + ' "</tool_call>" space'
     R.rules["tool-call"] = lit("<tool_call>\n") + " " + ch + ' "</tool_call>" space'
     body = "tool-call-first tool-call*" if parallel else "tool-call-first"
-    if escape:          # TOB-59: unknown name ends the output after the head (also after valid calls)
+    if escape:          # TOB-59: unbekannter Name beendet die Ausgabe nach dem Kopf (auch nach gültigen Aufrufen)
         esc = lit("<function=") + " " + _escape_rules(R, [(t.get("function", t))["name"] for t in tools])
         R.rules["tool-call-esc-first"] = lit("<tool_call>\n") + "? " + esc
         R.rules["tool-call-esc"] = lit("<tool_call>\n") + " " + esc
         body = ("tool-call-first tool-call* tool-call-esc? | tool-call-esc-first" if parallel
                 else "tool-call-first | tool-call-esc-first")
-    R.rules["tool-call-root"] = f"({body})" if required else f"({body})?"      # tool_choice required: at least 1 call
+    R.rules["tool-call-root"] = f"({body})" if required else f"({body})?"      # tool_choice required: min. 1 Aufruf
     return R.text()
 
 
-# ------------------------------------------------------------------------------------------------ GBNF parser
+# ------------------------------------------------------------------------------------------------ GBNF-Parser
 class Grammar:
-    """GBNF -> sequences. Element: ("c", neg, ((lo, hi), ...)) or ("r", rule). Repetitions are resolved into helper rules as in
-    llama.cpp."""
+    """GBNF -> Sequenzen. Element: ("c", neg, ((lo, hi), ...)) oder ("r", regel). Wiederholungen werden wie in
+    llama.cpp in Hilfsregeln aufgelöst."""
 
     def __init__(self, text: str, root: str = "root"):
         self.rules: dict[str, list[tuple]] = {}
@@ -503,8 +504,8 @@ class Grammar:
         self.root = root
 
     def _left_recursion(self):
-        """Like llama_grammar_detect_left_recursion: a rule that (via empty prefixes) starts with itself again
-        is not loaded by llama.cpp ("failed to parse grammar"), e.g. "a"** from a pattern."""
+        """Wie llama_grammar_detect_left_recursion: eine Regel, die (über leere Präfixe) wieder bei sich selbst
+        beginnt, lädt llama.cpp nicht („failed to parse grammar“), z. B. "a"** aus einem Muster."""
         empty: set[str] = set()
         changed = True
         while changed:
@@ -661,7 +662,7 @@ class Grammar:
             self._aux += 1
             self.rules[name] = [item + (("r", name),), ()]
             res.append(("r", name))
-        elif hi > lo:                                      # x? x? ... nested like llama.cpp
+        elif hi > lo:                                      # x? x? ... verschachtelt wie llama.cpp
             tail: tuple = ()
             for _ in range(hi - lo):
                 tail = (("r", self._new_rule([item + tail, ()])),)
@@ -669,10 +670,10 @@ class Grammar:
         return res
 
 
-# ------------------------------------------------------------------------------------------------ stack automaton
+# ------------------------------------------------------------------------------------------------ Stapel-Automat
 class Matcher:
-    """Set of stacks like llama-grammar.cpp. Stack = tuple of (rule, alternative, position), top = last
-    element; empty stack = grammar complete."""
+    """Menge von Stapeln wie llama-grammar.cpp. Stapel = Tupel von (Regel, Alternative, Position), oben = letztes
+    Element; leerer Stapel = Grammatik vollständig."""
 
     def __init__(self, g: Grammar):
         self.g = g
@@ -725,7 +726,7 @@ class Matcher:
         return frozenset(out)
 
     def partial_ok(self, stacks: frozenset, lo: int) -> bool:
-        """Incomplete UTF-8 at the token end: does any code point >= lo fit (roughly like match_partial_char)."""
+        """Unvollständiges UTF-8 am Token-Ende: passt irgendein Codepoint >= lo (grob wie match_partial_char)."""
         for st in stacks:
             if st:
                 el = self._el(st)
@@ -735,7 +736,7 @@ class Matcher:
 
 
 def _utf8(buf: bytes):
-    """-> (code points, incomplete rest)."""
+    """-> (Codepoints, unvollständiger Rest)."""
     cps, i = [], 0
     while i < len(buf):
         b = buf[i]
@@ -751,9 +752,9 @@ def _utf8(buf: bytes):
     return cps, b""
 
 
-# ------------------------------------------------------------------------------------------------ token level
+# ------------------------------------------------------------------------------------------------ Token-Ebene
 def _byte_decoder() -> dict:
-    """GPT-2 bytes_to_unicode, reversed (Qwen's byte-BPE alphabet)."""
+    """GPT-2 bytes_to_unicode, umgekehrt (Byte-BPE-Alphabet von Qwen)."""
     bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("¡"), ord("¬") + 1)) + list(range(ord("®"), ord("ÿ") + 1))
     cs = bs[:]
     n = 0
@@ -766,7 +767,7 @@ def _byte_decoder() -> dict:
 
 
 class TokenBytes:
-    """Bytes per token like llama.cpp's token_to_piece(special=true); first byte per token as array (preselection)."""
+    """Bytes je Token wie llama.cpps token_to_piece(special=true); erstes Byte je Token als Feld (Vorauswahl)."""
 
     def __init__(self, hf_tok):
         t = hf_tok.t if hasattr(hf_tok, "t") else hf_tok
@@ -794,8 +795,8 @@ class TokenBytes:
         self._ix = None
 
     def index(self):
-        """(bytes -> IDs, sorted bytes, IDs in this order) for ToolFormat.single; empty bytes count as allowed
-        and are therefore never part of a point mass (the Qwen vocabulary has none)."""
+        """(Bytes -> IDs, sortierte Bytes, IDs in dieser Folge) für ToolFormat.single; leere Bytes zählen als erlaubt
+        und sind deshalb nie Teil eines Punktmaßes (im Qwen-Vokabular gibt es keine)."""
         if self._ix is None:
             by: dict = {}
             for i, x in enumerate(self.b):
@@ -803,7 +804,7 @@ class TokenBytes:
             order = sorted(range(len(self.b)), key=lambda i: self.b[i])
             self._ix = (by, [self.b[i] for i in order], order)
             if b"" in by:
-                self._ix = ({}, [], [])          # an empty token fits everywhere: never exactly one allowed
+                self._ix = ({}, [], [])          # ein leeres Token passt überall: nie genau eins erlaubt
                 self._empty = True
         return self._ix
 
@@ -823,47 +824,47 @@ def _matcher(text: str) -> Matcher:
     return Matcher(Grammar(text))
 
 
-STRICT_REQUIRED = True          # L49: tool_choice required/named strict (server --tool-choice-lax: as before)
+STRICT_REQUIRED = True          # L49: tool_choice required/benannt streng (server --tool-choice-lax: wie bisher)
 
 
 class ToolFormat:
-    """Lazy grammar per request (llama_grammar_accept_impl): free before the trigger; trigger = token ID
-    (<tool_call>) or word (<function=NAME>) in the text generated so far; after that only allowed tokens, EOG only with
-    a complete grammar."""
+    """Lazy Grammatik je Anfrage (llama_grammar_accept_impl): vor dem Auslöser frei; Auslöser = Token-ID
+    (<tool_call>) oder Wort (<function=NAME>) im bisher erzeugten Text; danach nur erlaubte Tokens, EOG nur bei
+    vollständiger Grammatik."""
 
     def __init__(self, tools: list[dict], tb: TokenBytes, trigger_ids: set[int], eog: set[int], parallel: bool = True,
                  force: list | None = None, think: tuple | None = None, thinking: bool = False):
-        """force (tool_choice): None = auto; [] = some call required; [name] = only this tool, required.
-        Required means as in the fork: text before it is free, but no end (EOG) before the first call.
-        think = (token <think>, {tokens that end the thinking: </think>, <tool_call>}), thinking = the prompt ends in the
-        thinking block. As in the fork (reasoning budget, lazy grammar): while thinking, the grammar sees nothing and
-        constrains nothing; the token that ends the thinking is fed to it afterwards (<tool_call> triggers)."""
+        """force (tool_choice): None = auto; [] = irgendein Aufruf Pflicht; [name] = nur dieses Werkzeug, Pflicht.
+        Pflicht heißt wie im Fork: Text davor frei, aber kein Ende (EOG) vor dem ersten Aufruf.
+        think = (Token <think>, {Tokens, die das Denken beenden: </think>, <tool_call>}), thinking = der Prompt endet im
+        Denkblock. Wie im Fork (reasoning budget, lazy Grammatik): solange gedacht wird, sieht die Grammatik nichts und
+        schränkt nichts ein; das Token, das das Denken beendet, wird ihr danach nachgereicht (<tool_call> löst aus)."""
         self.think_start, self.think_end = (think[0], set(think[1])) if think else (None, set())
         self.reasoning = bool(thinking and think)
         if force:
             tools = [t for t in tools if (t.get("function", t)).get("name") in force] or tools
         self.required = force is not None
-        # L49: required now means as in the OpenAI API: after the thinking only whitespace, then the call (previously:
-        # text before it free, just no end -> small models wrote text without a call up to max_tokens)
+        # L49: Pflicht heißt jetzt wie in der OpenAI-API: nach dem Denken nur Leerraum, dann der Aufruf (vorher:
+        # Text davor frei, nur kein Ende -> kleine Modelle schrieben bis max_tokens Text ohne Aufruf)
         self.strict = self.required and STRICT_REQUIRED
-        # TOB-59: escape hatch for names in no list, except with a named tool_choice (there only that tool counts)
+        # TOB-59: Ausweg für Namen in keiner Liste, außer bei benanntem tool_choice (dort gilt nur dieses Werkzeug)
         self.text = fork_gbnf(tools, parallel, self.required, escape=not force)
         self.m = _matcher(self.text)
         self.tb, self.eog = tb, set(eog)
         self.trigger_ids = set(trigger_ids)
         self.words = [("<function=" + (t.get("function", t))["name"] + ">").encode() for t in tools]
         self.active = False
-        self.buf = b""                  # text since the start, as long as the trigger is missing
+        self.buf = b""                  # Text seit Beginn, solange der Auslöser fehlt
         self.stacks = frozenset()
         self.partial = b""
-        self.n_fixed = 0                # how often the unconstrained argmax was replaced
-        self.fixes: list = []           # (unconstrained, allowed) per replacement (evaluation)
-        self.acc = b""                  # accepted output (bytes), for drafts from the grammar
+        self.n_fixed = 0                # wie oft das ungeschränkte Argmax ersetzt wurde
+        self.fixes: list = []           # (ungeschränkt, erlaubt) je Ersetzung (Auswertung)
+        self.acc = b""                  # angenommene Ausgabe (Bytes), für Entwürfe aus der Grammatik
 
     @classmethod
     def eager(cls, text: str, tb: TokenBytes, eog: set[int], prefill: str = ""):
-        """Non-lazy grammar (structured output, free GBNF): applies from the first token on; prefill = generation
-        prompt that the fork gives the grammar up front (common_grammar_needs_prefill), empty for free GBNF."""
+        """Nicht-lazy Grammatik (Structured Output, freie GBNF): gilt ab dem ersten Token; prefill = Generierungs-
+        Prompt, den der Fork der Grammatik vorab gibt (common_grammar_needs_prefill), bei freier GBNF leer."""
         self = cls.__new__(cls)
         self.think_start, self.think_end, self.reasoning = None, set(), False
         self.required, self.text = False, text
@@ -880,8 +881,8 @@ class ToolFormat:
         return self
 
     def forced_text(self, state=None, limit: int = 64) -> str:
-        """Text that the grammar fixes unambiguously from the state (all stacks allow exactly one character, none
-        is finished): grammar jump, verified as one draft."""
+        """Text, den die Grammatik ab dem Zustand eindeutig festlegt (alle Stapel erlauben genau ein Zeichen, keiner
+        ist fertig): Grammatik-Sprung, als Entwurf am Stück geprüft."""
         st = self.state() if state is None else state
         if not st[0] or st[4] or st[3]:
             return ""
@@ -900,7 +901,7 @@ class ToolFormat:
             stacks = self.m.step(stacks, cp)
         return "".join(out)
 
-    # --- state (immutable: (active, buf, stacks, partial, reasoning))
+    # --- Zustand (unveränderlich: (active, buf, stacks, partial, reasoning))
     def state(self):
         return (self.active, self.buf, self.stacks, self.partial, self.reasoning)
 
@@ -916,11 +917,11 @@ class ToolFormat:
         return stacks, rest
 
     def _next(self, state, tok: int):
-        """State after tok or None (not allowed)."""
-        if state[4]:                                   # while thinking: grammar is idle
+        """Zustand nach tok oder None (nicht erlaubt)."""
+        if state[4]:                                   # im Denken: Grammatik ruht
             if tok in self.think_end:
                 if getattr(self, "strict", False) and tok not in self.trigger_ids:
-                    return state[:4] + (False,)        # L49 strict: </think> only ends the thinking
+                    return state[:4] + (False,)        # L49 streng: </think> beendet nur das Denken
                 return self._next(state[:4] + (False,), tok)
             return state
         nx = self._next4(state[:4], tok)
@@ -936,11 +937,11 @@ class ToolFormat:
             if tok in self.trigger_ids:
                 r = self._feed((self.m.start(), b""), self.tb.b[tok])
                 return None if r is None else (True, b"", r[0], r[1])
-            if getattr(self, "strict", False):          # at most 4 whitespace bytes before the call
+            if getattr(self, "strict", False):          # höchstens 4 Leerraum-Bytes vor dem Aufruf
                 b = self.tb.b[tok]
                 return (False, buf + b, stacks, part) if b and not b.strip() and len(buf) + len(b) <= 4 else None
             if self.required and tok in self.eog:
-                return None                  # tool_choice required: do not end without a call
+                return None                  # tool_choice required: nicht ohne Aufruf enden
             nb = buf + self.tb.b[tok]
             hits = [nb.find(w) for w in self.words]
             hits = [h for h in hits if h >= 0]
@@ -956,7 +957,7 @@ class ToolFormat:
     def allowed(self, tok: int, state=None) -> bool:
         st = self.state() if state is None else state
         if st[4] or (not st[0] and not getattr(self, "strict", False) and not (self.required and tok in self.eog)):
-            return True                 # free before the trigger (including the trigger itself)
+            return True                 # vor dem Auslöser frei (auch der Auslöser selbst)
         return self._next(st, tok) is not None
 
     def accept(self, tok: int):
@@ -967,9 +968,9 @@ class ToolFormat:
         self.acc += self.tb.b[tok] if 0 <= tok < len(self.tb.b) else b""
 
     def single(self):
-        """The only allowed token in the current state, else None (L38, 6a: then the distribution is a point mass
-        and nothing is sampled). Allowed are exactly the tokens whose bytes are a prefix of the forced text,
-        and the longer ones that start with it and still fit afterwards; cached per state."""
+        """Das einzige erlaubte Token im aktuellen Zustand, sonst None (L38, 6a: dann ist die Verteilung ein Punktmaß
+        und es wird nicht gezogen). Erlaubt sind genau die Tokens, deren Bytes ein Präfix des erzwungenen Texts sind,
+        und die längeren, die mit ihm beginnen und danach noch passen; je Zustand gemerkt."""
         st = self.state()
         if not st[0] or st[4] or st[3]:
             return None
@@ -985,14 +986,14 @@ class ToolFormat:
             return None
         ix = self.tb.index()
         found = []
-        for n in range(1, len(fb) + 1):                  # prefixes of the forced text
+        for n in range(1, len(fb) + 1):                  # Präfixe des erzwungenen Texts
             for t in ix[0].get(fb[:n], ()):
                 if self._next(st, t) is not None:
                     found.append(t)
                     if len(found) > 1:
                         return None
         keys, ids = ix[1], ix[2]
-        i = bisect.bisect_right(keys, fb)                # longer tokens that start with the forced text
+        i = bisect.bisect_right(keys, fb)                # längere Tokens, die mit dem erzwungenen Text beginnen
         while i < len(keys) and keys[i].startswith(fb):
             if self._next(st, ids[i]) is not None:
                 found.append(ids[i])
@@ -1002,7 +1003,7 @@ class ToolFormat:
         return found[0] if len(found) == 1 else None
 
     def state_after(self, text: str):
-        """State after the text accepted so far + rest of text (for drafts), None if it doesn't fit."""
+        """Zustand nach dem bisher angenommenen Text + Rest von text (für Entwürfe), None wenn unpassend."""
         b = text.encode("utf-8")
         if not b.startswith(self.acc):
             return None
@@ -1013,7 +1014,7 @@ class ToolFormat:
         return None if r is None else (True, b"", r[0], r[1], False)
 
     def prefix(self, toks: list[int]) -> int:
-        """How many tokens of toks are allowed one after another (cut the draft)."""
+        """Wie viele Tokens von toks nacheinander erlaubt sind (Entwurf kürzen)."""
         st = self.state()
         for i, t in enumerate(toks):
             nx = self._next(st, t)
@@ -1023,10 +1024,10 @@ class ToolFormat:
         return len(toks)
 
     def best(self, logits) -> int:
-        """Argmax among the allowed tokens (like the fork after masking)."""
+        """Argmax unter den erlaubten Tokens (wie der Fork nach dem Maskieren)."""
         st = self.state()
         lg = np.asarray(logits, dtype=np.float32)[: self.tb.n]
-        if not st[0] and getattr(self, "strict", False):     # L49 strict: trigger or some whitespace
+        if not st[0] and getattr(self, "strict", False):     # L49 streng: Auslöser oder etwas Leerraum
             ws = self.__dict__.get("_ws")
             if ws is None:
                 ws = self._ws = np.array(sorted({i for i, x in enumerate(self.tb.b) if x and not x.strip()} |
@@ -1035,13 +1036,13 @@ class ToolFormat:
             for t in ws[np.argsort(-lg[ws], kind="stable")]:
                 if self._next(st, int(t)) is not None:
                     return int(t)
-        if not st[0]:                   # before the trigger (tool_choice required): everything except the end
+        if not st[0]:                   # vor dem Auslöser (tool_choice required): alles außer dem Ende
             for tk in np.argsort(-lg, kind="stable")[: len(self.eog) + 1]:
                 if int(tk) not in self.eog:
                     return int(tk)
-        ok_first = np.zeros(256, dtype=bool)          # preselection by the first byte, checked exactly afterwards
+        ok_first = np.zeros(256, dtype=bool)          # Vorauswahl nach dem ersten Byte, geprüft wird danach genau
         if st[3]:
-            ok_first[:] = True                          # incomplete UTF-8 open: continuation bytes possible
+            ok_first[:] = True                          # unvollständiges UTF-8 offen: Fortsetzungsbytes möglich
         for stack in st[2]:
             if not stack:
                 continue
@@ -1060,12 +1061,12 @@ class ToolFormat:
         raise ValueError("format grammar: no allowed token")
 
     def ranked(self, x, want: int) -> list:
-        """The first `want` allowed tokens by x descending (tie: smaller ID first) – the same as a
-        loop over the whole sorted row, but active only over the preselection by the first byte (like best();
-        sampling with mask, L38)."""
+        """Die ersten `want` erlaubten Tokens nach x absteigend (Gleichstand: kleinere ID zuerst) – dasselbe wie eine
+        Schleife über die ganze sortierte Zeile, aber aktiv nur über die Vorauswahl nach dem ersten Byte (wie best();
+        Sampling mit Maske, L38)."""
         st = self.state()
         x = np.asarray(x)
-        if st[4] or not st[0]:          # free (thinking) or before the trigger: everything except possibly the end
+        if st[4] or not st[0]:          # frei (Denken) bzw. vor dem Auslöser: alles außer ggf. dem Ende
             out = []
             for tk in np.lexsort((np.arange(x.size), -x))[: want + len(self.eog)]:
                 if self.allowed(int(tk), st):
@@ -1073,7 +1074,7 @@ class ToolFormat:
                     if len(out) >= want:
                         break
             return out
-        lg = x[: self.tb.n]             # active: tokens without a bytes entry are never allowed
+        lg = x[: self.tb.n]             # aktiv: Tokens ohne Bytes-Eintrag sind nie erlaubt
         ok_first = np.zeros(256, dtype=bool)
         if st[3]:
             ok_first[:] = True
@@ -1098,18 +1099,18 @@ class ToolFormat:
 
 
 class FormatVerifier:
-    """Engine with format grammar for decoder.generate: cut drafts to the allowed beginning, check the bonus token
-    (unconstrained argmax) and, if it doesn't fit, replace it with the allowed argmax from the logits of the same row
-    (engine.logits(row), engine.resample). Output = greedy + grammar without speculation.
-    mask (L38 item 5, --draft-mask): mask per draft position. If the unconstrained argmax of a verify row is forbidden,
-    the allowed argmax of that row counts; if it equals the draft, the draft token is accepted and verification
-    continues (without mask the round ended there). Reference per position stays "greedy + grammar" -> bit-identical.
-    Needs engine.verify_argmax(draft) (verify without committing) and engine.commit(m, tok)."""
+    """Engine mit Formatgrammatik für kaizen.generate: Entwürfe auf den erlaubten Anfang kürzen, das Bonus-Token
+    (ungeschränktes Argmax) prüfen und, wenn es nicht passt, durch das erlaubte Argmax aus den Logits derselben Zeile
+    ersetzen (engine.logits(row), engine.resample). Ausgabe = greedy + Grammatik ohne Spekulation.
+    mask (L38 Punkt 5, --draft-mask): Maske je Entwurfsposition. Ist das ungeschränkte Argmax einer Prüfzeile verboten,
+    gilt das erlaubte Argmax dieser Zeile; gleicht es dem Entwurf, ist das Entwurfs-Token angenommen und die Prüfung
+    geht weiter (ohne Maske endete die Runde dort). Referenz je Position bleibt „greedy + Grammatik“ -> bitgleich.
+    Braucht engine.verify_argmax(draft) (prüfen ohne Übernahme) und engine.commit(m, tok)."""
 
     def __init__(self, v, fmt: ToolFormat, mask: bool = False):
         self.v, self.fmt = v, fmt
         self.mask = bool(mask) and callable(getattr(v, "verify_argmax", None))
-        self.n_mask_acc = 0             # draft tokens accepted only thanks to the mask
+        self.n_mask_acc = 0             # Entwurfs-Tokens, die nur dank der Maske angenommen wurden
 
     def __getattr__(self, k):
         return getattr(self.v, k)
@@ -1133,7 +1134,7 @@ class FormatVerifier:
     def verify(self, draft):
         draft = list(draft)[: self.fmt.prefix(list(draft))]
         e = next((i for i, t in enumerate(draft) if t in self.fmt.eog), None)
-        if e is not None:                 # check nothing more after the end
+        if e is not None:                 # nach dem Ende nichts mehr prüfen
             draft = draft[: e + 1]
         if self.mask:
             return self._verify_masked(draft)
@@ -1141,7 +1142,7 @@ class FormatVerifier:
         for t in draft[:m]:
             self.fmt.accept(t)
         if m and draft[m - 1] in self.fmt.eog:
-            return m, nxt                 # output ends at the stop token, the following token doesn't count
+            return m, nxt                 # Ausgabe endet am Stopp-Token, das Folgetoken zählt nicht
         return m, self._fix(nxt, m)
 
     def _verify_masked(self, draft):
@@ -1152,7 +1153,7 @@ class FormatVerifier:
         while True:
             t = vout[m]
             masked = not f.allowed(t)
-            if masked:                    # allowed argmax of this row (like _fix, only before committing)
+            if masked:                    # erlaubtes Argmax dieser Zeile (wie _fix, nur vor der Übernahme)
                 t = f.best(self.v.logits(m))
                 f.n_fixed += 1
                 f.fixes.append((vout[m], t))
@@ -1160,7 +1161,7 @@ class FormatVerifier:
                 f.accept(t)
                 self.n_mask_acc += masked
                 m += 1
-                if t in f.eog:            # end in the draft: following token doesn't count
+                if t in f.eog:            # Ende im Entwurf: Folgetoken zählt nicht
                     self.v.commit(m, vout[m])
                     return m, vout[m]
                 continue
@@ -1171,9 +1172,9 @@ class FormatVerifier:
 
 
 class GrammarDrafts:
-    """Grammar jump from the format grammar itself (structured output): interface of a draft proposer
-    (forced/field/field_kind) for the proposer. What the grammar fixes unambiguously (keys, brackets, prefixes
-    of enum values) comes as a draft and is verified in the same exact verify pass as any draft."""
+    """Grammatik-Sprung aus der Formatgrammatik selbst (Structured Output): Schnittstelle wie kaizen.ToolGrammar
+    (forced/field/field_kind) für den Vorschlager. Was die Grammatik eindeutig festlegt (Schlüssel, Klammern, Präfixe
+    von Enum-Werten), kommt als Entwurf und wird im selben exakten Prüfdurchgang geprüft wie jeder Entwurf."""
 
     def __init__(self, fmt: ToolFormat):
         self.fmt = fmt
@@ -1194,7 +1195,7 @@ class GrammarDrafts:
 
 
 class _NoDrafts:
-    """Measurement (X-Tobu-Jump: off): no drafts from the grammar (lookup/MTP stay)."""
+    """Messung (X-Tobu-Jump: off): keine Entwürfe aus der Grammatik (Lookup/MTP bleiben)."""
     paths: list = []
 
     def forced(self, text):

@@ -368,4 +368,74 @@ bool NgramTable::WaitRead() {
   return !failed_;
 }
 
+bool NgramTable::ReadWholeTable(
+    const std::function<bool(std::uint64_t offset, const void* data,
+                             std::size_t bytes)>& sink) {
+  if (file_ == platform::kInvalidFile || rows_ == 0 || row_bytes_ == 0)
+    return false;
+  const std::uint64_t total = TotalBytes();
+  constexpr std::size_t kChunk = 16ULL << 20;
+  std::vector<std::uint8_t> raw(kChunk + 2 * kPage);
+  auto* aligned =
+      reinterpret_cast<std::uintptr_t>(raw.data()) % kPage == 0
+          ? raw.data()
+          : raw.data() +
+                (kPage - reinterpret_cast<std::uintptr_t>(raw.data()) % kPage);
+  std::uint64_t done = 0;
+  while (done < total) {
+    const std::size_t want =
+        static_cast<std::size_t>(std::min<std::uint64_t>(kChunk, total - done));
+    const std::uint64_t file_off = base_offset_ + done;
+    const std::uint64_t begin = direct_ ? (file_off & ~(kPage - 1)) : file_off;
+    const std::size_t lead = static_cast<std::size_t>(file_off - begin);
+    const std::uint64_t end =
+        direct_ ? ((file_off + want + kPage - 1) & ~(kPage - 1))
+                : (file_off + want);
+    const std::size_t read_len = static_cast<std::size_t>(end - begin);
+    const std::size_t needed = lead + want;
+    std::size_t got = 0;
+    std::error_code ec;
+    while (got < needed) {
+      const std::size_t n =
+          platform::ReadAt(file_, begin + got, aligned + got, read_len - got, ec);
+      if (n == 0 && ec == std::errc::interrupted)
+        continue;
+      if (n == 0)
+        return false;
+      got += n;
+    }
+    if (!direct_) {
+      platform::Advise(file_, platform::AdviseHint::kDontNeed, begin, read_len);
+    }
+    if (!sink(done, aligned + lead, want))
+      return false;
+    done += want;
+  }
+  return true;
+}
+
+void NgramTable::ReleaseCpuResources() {
+  (void)WaitRead();
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    stop_ = true;
+  }
+  wake_.notify_all();
+  for (auto& w : workers_) {
+    if (w.joinable())
+      w.join();
+  }
+  workers_.clear();
+  cache_entries_.reset();
+  std::vector<std::uint8_t>().swap(cache_rows_);
+  cache_count_ = 0;
+  std::vector<std::size_t>().swap(first_rows_);
+  std::vector<Job>().swap(jobs_);
+  std::vector<Copy>().swap(copies_);
+  if (file_ != platform::kInvalidFile) {
+    platform::CloseFile(file_);
+    file_ = platform::kInvalidFile;
+  }
+}
+
 }  // namespace gufo::models::flash_next_iq

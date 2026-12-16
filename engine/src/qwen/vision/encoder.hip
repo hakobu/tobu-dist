@@ -10,6 +10,7 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
@@ -392,7 +393,7 @@ struct Encoder::Impl {
     expect("clip.vision.attention.head_count", kHeads);
     expect("clip.vision.spatial_merge_size", 2);
     expect("clip.vision.image_size", 768);
-    if ((width != 5120 && width != 2560) ||
+    if ((width != 5120 && width != 2560 && width != 2048) ||
         reader->GetMetadataString("general.architecture") != "clip" ||
         reader->GetMetadataString("general.type") != "mmproj" ||
         reader->GetMetadataBool("clip.has_vision_encoder") != true ||
@@ -537,11 +538,16 @@ struct Encoder::Impl {
                 patch.size() * sizeof(std::uint16_t));
     weights.emplace("patch", std::move(buffer));
     Check(hipStreamSynchronize(stream));
+    if (reader) {
+      const char* drop = std::getenv("TOBU_FNX_DROP_SIDECAR_CACHE");
+      if (drop == nullptr || std::strcmp(drop, "0") != 0)
+        reader->DropPageCache();
+    }
     resident_bytes.store(bytes_uploaded + patch.size() * sizeof(std::uint16_t));
     uploaded = true;
   }
 
-  void Release() {   // tobu: idle
+  void Release() {   // tobu: Leerlauf
     if (!uploaded)
       return;
     if (stream != nullptr)

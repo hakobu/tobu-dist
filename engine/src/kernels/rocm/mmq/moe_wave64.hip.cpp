@@ -1,4 +1,4 @@
-// Parts from llama.cpp/ggml (MIT, The ggml authors) via flash-next-iq-gufo-extension 9ce08ce (MIT); see THIRD_PARTY.md.
+// Parts from llama.cpp/ggml (MIT, The ggml authors) über flash-next-iq-gufo-extension 9ce08ce (MIT); see THIRD_PARTY.md.
 // Batched Q4_K/IQ3_S/IQ4_XS/IQ3_XXS/IQ2_S experts share one wave64 while
 // retaining 32-lane dot reductions.
 #include "fniq_mmq_prelude.h"
@@ -20,9 +20,11 @@ __launch_bounds__(64) static __global__ void mul_mat_vec_moe_batch(
   // changes FP32 contraction on the production compiler.
   for (int anchor = blockIdx.y; anchor < count; anchor += gridDim.y) {
     constexpr bool q4 = type == GGML_TYPE_Q4_K;
+    constexpr bool q5 = type == GGML_TYPE_Q5_K;
     constexpr int qk = QK_K;
     constexpr int qi = ggml_hip_type_traits<type>::qi;
     constexpr int vdr = q4                        ? VDR_Q4_K_Q8_1_MMVQ
+                        : q5                      ? VDR_Q5_K_Q8_1_MMVQ
                         : type == GGML_TYPE_IQ3_S ? VDR_IQ3_S_Q8_1_MMVQ
                         : type == GGML_TYPE_IQ3_XXS
                             ? VDR_IQ3_XXS_Q8_1_MMVQ
@@ -30,6 +32,7 @@ __launch_bounds__(64) static __global__ void mul_mat_vec_moe_batch(
                                                   : VDR_IQ4_XS_Q8_1_MMVQ;
     constexpr int blocks_per_iter = vdr * 32 / qi;
     constexpr auto dot = q4                        ? vec_dot_q4_K_q8_1
+                         : q5                      ? vec_dot_q5_K_q8_1
                          : type == GGML_TYPE_IQ3_S ? vec_dot_iq3_s_q8_1
                          : type == GGML_TYPE_IQ3_XXS ? vec_dot_iq3_xxs_q8_1
                          : type == GGML_TYPE_IQ2_S ? vec_dot_iq2_s_q8_1
@@ -71,10 +74,18 @@ __launch_bounds__(64) static __global__ void mul_mat_vec_moe_batch(
     float sum[columns][2] = {};
     for (int kb = lane / (qi / vdr); kb < blocks_per_row; kb += blocks_per_iter) {
       const int kqs = vdr * (lane % (qi / vdr));
-      if constexpr ((q4 || type == GGML_TYPE_IQ3_S) && !single_request) {
+      if constexpr ((q4 || q5 || type == GGML_TYPE_IQ3_S ||
+                     type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ2_S) &&
+                    !single_request) {
         // Decode each weight fragment once for every grouped input.
-        using Fragment =
-            std::conditional_t<q4, Q4MoeFragment, Iq3sMoeFragment>;
+        using Fragment = std::conditional_t<
+            q4, Q4MoeFragment,
+            std::conditional_t<
+                q5, Q5kMoeFragment,
+                std::conditional_t<
+                    type == GGML_TYPE_IQ3_S, Iq3sMoeFragment,
+                    std::conditional_t<type == GGML_TYPE_IQ3_XXS, Iq3xxsMoeFragment,
+                                       Iq2sMoeFragment>>>>;
         const Fragment w0(
             weights, (expert * rows + row0) * blocks_per_row + kb, kqs);
         const Fragment w1(
@@ -160,6 +171,10 @@ void mul_mat_vec_moe_batch_wave64(const void* gate, const void* up,
   switch (type) {
     case GGML_TYPE_Q4_K:
       launch_moe_batch<GGML_TYPE_Q4_K>(gate, up, input, groups, output, k, rows,
+                                       experts_used, input_stride, stream);
+      break;
+    case GGML_TYPE_Q5_K:
+      launch_moe_batch<GGML_TYPE_Q5_K>(gate, up, input, groups, output, k, rows,
                                        experts_used, input_stride, stream);
       break;
     case GGML_TYPE_IQ3_S:
