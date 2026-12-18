@@ -1,21 +1,25 @@
 #!/bin/bash
-# tobu install for AMD Strix Halo (Ryzen AI Max+ 395, gfx1151, 128 GB): Qwen4-35B-A3B edition.
-# Downloads and verifies the engine binary + model weights (UD-Q4_K_XL + official Dec-7 MTP + DFlash2 + mmproj),
-# then starts the OpenAI- and Anthropic-compatible server on 127.0.0.1:8080.
+# tobu install for AMD Strix Halo (Ryzen AI Max+ 395, gfx1151, 128 GB). Default: the Qwen4-35B-A3B edition.
+# Downloads and verifies the engine binary + model weights of the chosen engine(s) (engines/registry.json), then starts
+# the OpenAI- and Anthropic-compatible server on 127.0.0.1:8080.
 #
-#   ./install.sh                 download + verify + start
+#   ./install.sh                 download + verify + start the default engine (qwen4-35b-a3b, same as v0.9.0)
 #   ./install.sh --no-start      download + verify only
 #   ./install.sh --build         build the engine from source in Docker instead of downloading the release binary
 #   ./install.sh --no-vision     skip downloading mmproj-BF16.gguf (~861 MB)
 #   ./install.sh --no-dflash     skip downloading dflash-Qwen4-35B-A3B-Q8_0.gguf (~412 MB)
+#   ./install.sh --engine ID     install engine ID instead (model id or alias; comma-separated or repeated for several:
+#                                the first one is started and becomes the default of ./tobu serve)
+#   ./install.sh --preset NAME   server preset of the started engine (engines/<edition>/manifest.json, e.g. low-mem)
+#   ./install.sh --list-engines  show the engines of this checkout (incl. coming soon) and exit
 #
-# What it does NOT do: no sudo, no system packages, no services, no changes outside this folder and TOBU_MODELS.
-# It checks prerequisites (Docker with GPU access, python3, curl, sha256sum, ~42 GB free disk).
-# Env: TOBU_MODELS (model folder, default ~/models/Qwen4-35B-A3B-UD-Q4_K_XL), TOBU_RELEASE (release tag),
-#      TOBU_REPO (GitHub repo of the release asset), TOBU_IMAGE (default tobu-build:gfx1151),
-#      TOBU_PY (Python with server/requirements.txt).
-# The chosen settings (model folder and files, MTP head, DFlash2, vision, image) are saved in .tobu.env, so
-# ./tobu serve and ./tobu bench use them without exporting anything again.
+# What it does NOT do: no sudo, no system packages, no services, no changes outside this folder and the model folders.
+# It checks prerequisites (Docker with GPU access, python3, curl, sha256sum, free disk as the engine needs).
+# Env: TOBU_MODELS (model folder of the first engine, default ~/models/<model_dir of the engine>), TOBU_MODELS_ROOT
+#      (parent of the other engines' model folders, default ~/models), TOBU_RELEASE (release tag), TOBU_REPO (GitHub
+#      repo of the release asset), TOBU_IMAGE (default tobu-build:gfx1151), TOBU_PY (Python with server/requirements.txt).
+# The chosen settings (engine, model folder and files, MTP head, DFlash2, vision, image) are saved in .tobu.env (first
+# engine) and .tobu.d/<model id>.env (each engine), so ./tobu serve and ./tobu bench use them without exporting again.
 set -euo pipefail
 main() {
 is_checkout() { [ -d "$1/docker" ] && [ -d "$1/engine" ] && [ -d "$1/scripts" ]; }
@@ -34,48 +38,75 @@ if ! is_checkout "$H"; then
   fi
   exec bash "$D/install.sh" "$@"
 fi
-USER_PY=${TOBU_PY:-}
-. "$H/scripts/tobu-env.sh" && tobu_load_env "$H" TOBU_MODELS TOBU_IMAGE TOBU_PY
-M=${TOBU_MODELS:-$HOME/models/Qwen4-35B-A3B-UD-Q4_K_XL}
-REPO=${TOBU_REPO:-hakobu/tobu-dist}
-TAG=${TOBU_RELEASE:-v0.9.3}
-IMAGE=${TOBU_IMAGE:-tobu-build:gfx1151}
-BIN=$H/engine/build/tobu-q4-35b
-
-# Model: unsloth/Qwen4-35B-A3B-GGUF, pinned revision (Apache License 2.0).
-# Includes UD-Q4_K_XL (2 shards, ~34 GiB), official Dec-7 Q8_0 MTP head (~1.9 GiB),
-# optional DFlash2 Q8_0 causal block drafter (~412 MiB, converted from RadixArk/Qwen4-35B-A3B-Dflash2, Apache-2.0),
-# and optional mmproj-BF16.gguf (~861 MiB) for vision input.
-HF=https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad
-MODEL_FILES=(
-  "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6"
-  "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf 419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
-  "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf 09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6"
-)
-DFLASH_ENTRY="MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf 641fb7844ce537112ac48b6a73d24dc5069eddb206e8a4f9e2fe21511640546c"
-MMPROJ_ENTRY="mmproj-BF16.gguf db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"
-QWEN_LICENSE=https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/3260a77d6f04ad2a5b227b1915b6a1d148140fad/LICENSE
-# Release binary checksum (reproducible engine/build.sh output; pin to final release tag binary before publishing).
-BIN_SHA256=${TOBU_BIN_SHA256:-235246e4c94977ef7f2a47787c272abc1826739cf78e3735f225df7a1474f6be}
-
-START=1; BUILD=0; WITH_DFLASH=1; WITH_VISION=1
-for a in "$@"; do
-  case "$a" in
-    --no-start) START=0 ;;
-    --build) BUILD=1 ;;
-    --no-dflash) WITH_DFLASH=0 ;;
-    --no-vision) WITH_VISION=0 ;;
-    -h|--help) sed -n 2,18p "$H/install.sh"; exit 0 ;;
-    *) echo "unknown option $a"; exit 2 ;;
-  esac
-done
-
-[ "$WITH_DFLASH" = 1 ] && MODEL_FILES+=("$DFLASH_ENTRY")
-[ "$WITH_VISION" = 1 ] && MODEL_FILES+=("$MMPROJ_ENTRY")
 
 say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 sha() { sha256sum "$1" | cut -d' ' -f1; }
+
+START=1; BUILD=0; WITH_DFLASH=1; WITH_VISION=1; LIST=0; PRESET=""; WANT=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --no-start) START=0 ;;
+    --build) BUILD=1 ;;
+    --no-dflash) WITH_DFLASH=0 ;;
+    --no-vision) WITH_VISION=0 ;;
+    --list-engines) LIST=1 ;;
+    --engine|--preset)
+      [ $# -ge 2 ] && [ -n "$2" ] || { echo "option $1 needs a value"; exit 2; }
+      if [ "$1" = --engine ]; then IFS=, read -r -a e <<< "$2"; WANT+=("${e[@]}"); else PRESET=$2; fi
+      shift ;;
+    --engine=*) IFS=, read -r -a e <<< "${1#--engine=}"; WANT+=("${e[@]}") ;;
+    --preset=*) PRESET=${1#--preset=} ;;
+    -h|--help) sed -n 2,22p "$H/install.sh"; exit 0 ;;
+    *) echo "unknown option $1"; exit 2 ;;
+  esac
+  shift
+done
+
+# ---- engines (engines/registry.json + engines/<edition>/manifest.json, read with the system python3) ---------------
+command -v python3 >/dev/null || die "python3 not found – please install it"
+reg() { python3 -I "$H/scripts/engines.py" "$@"; }
+load_ed() { local out; out=$(reg shell "$@") || exit 1; eval "$out"; }   # sets ED_* (see scripts/engines.py shell)
+if [ "$LIST" = 1 ]; then reg list --all; echo "(* = default; install one with ./install.sh --engine <model id>)"; exit 0; fi
+[ ${#WANT[@]} -gt 0 ] || WANT=("$(reg default)")
+OPT=""; [ "$WITH_DFLASH" = 1 ] && OPT+="dflash,"; [ "$WITH_VISION" = 1 ] && OPT+="vision,"
+ENGINES=()
+for w in "${WANT[@]}"; do
+  id=$(reg resolve "$w") || exit 1
+  case " ${ENGINES[*]-} " in *" $id "*) continue ;; esac
+  ENGINES+=("$id")
+done
+NEED_BUILD=$BUILD; MIN_MEM=0
+for id in "${ENGINES[@]}"; do
+  load_ed "$id"
+  case "$ED_STATUS" in
+    coming-soon) die "$ED_MODEL_ID is coming soon and cannot be installed from this checkout yet (see docs/MULTI-ENGINE.md)" ;;
+    source-only) NEED_BUILD=1 ;;
+  esac
+  [ "$ED_BOXES" = 1 ] || die "$ED_MODEL_ID needs $ED_BOXES boxes ($ED_LINK); multi-box install is not supported by install.sh yet"
+  if [ "$ED_MIN_MEM_GIB" -gt "$MIN_MEM" ]; then MIN_MEM=$ED_MIN_MEM_GIB; fi
+done
+PRIMARY=${ENGINES[0]}
+[ -z "$PRESET" ] || reg shell "$PRIMARY" --preset "$PRESET" >/dev/null || exit 1
+
+# Settings of an earlier run (.tobu.env, .tobu.d/<id>.env). A saved TOBU_MODELS only counts for the engine it was saved
+# for (a .tobu.env without TOBU_EDITION comes from v0.9.0 and belongs to the default engine).
+USER_PY=${TOBU_PY:-}; USER_MODELS=${TOBU_MODELS:-}
+. "$H/scripts/tobu-env.sh" && tobu_load_env "$H" TOBU_IMAGE TOBU_PY
+saved() { sed -n "s/^$2=//p" "$1" 2>/dev/null | tail -n 1; }   # saved <file> <KEY>
+SAVED_EDITION=$(saved "$H/.tobu.env" TOBU_EDITION); SAVED_EDITION=$(reg resolve "${SAVED_EDITION:-$(reg default)}" 2>/dev/null || true)
+SAVED_MODELS=$(saved "$H/.tobu.env" TOBU_MODELS)   # read once: .tobu.env is rewritten below
+model_dir() { # model_dir <model id> <model_dir of the manifest>
+  local m=""
+  if [ "$1" = "$PRIMARY" ]; then m=$USER_MODELS; fi
+  if [ -z "$m" ]; then m=$(saved "$H/.tobu.d/$1.env" TOBU_MODELS); fi
+  if [ -z "$m" ] && [ "$1" = "$SAVED_EDITION" ]; then m=$SAVED_MODELS; fi
+  echo "${m:-$MODELS_ROOT/$2}"
+}
+REPO=${TOBU_REPO:-}
+TAG=${TOBU_RELEASE:-}
+IMAGE=${TOBU_IMAGE:-tobu-build:gfx1151}
+MODELS_ROOT=${TOBU_MODELS_ROOT:-$HOME/models}
 
 # ---- prerequisites (checked, never installed) ----------------------------------------------------------------------
 for c in docker python3 curl sha256sum; do command -v $c >/dev/null || die "$c not found – please install it"; done
@@ -86,7 +117,8 @@ grep -q gfx1151 /sys/class/kfd/kfd/topology/nodes/*/properties 2>/dev/null || \
   grep -qi "gfx_target_version 110501" /sys/class/kfd/kfd/topology/nodes/*/properties 2>/dev/null || \
   echo "warning: no gfx1151 GPU found in the KFD topology – this edition is built for Strix Halo only"
 mem=$(awk '/MemTotal/{print int($2/1048576)}' /proc/meminfo)
-[ "$mem" -ge 64 ] || echo "warning: ${mem} GB RAM visible; Qwen4-35B-A3B UD-Q4_K_XL with 4 slots needs ~64-96 GB of unified memory"
+[ "$mem" -ge "$MIN_MEM" ] || echo "warning: ${mem} GB RAM visible; ${ENGINES[*]} needs ~${MIN_MEM} GB or more of unified memory"
+[ ${#ENGINES[@]} -eq 1 ] || echo "note: several engines are installed; each one alone needs most of the unified memory, so run one at a time (or use the low-mem preset)"
 
 if [ -n "${TOBU_PY:-}" ]; then
   PY=$TOBU_PY
@@ -121,76 +153,101 @@ if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
   else docker build -t "$IMAGE" "$H/docker"; fi
 fi
 
-# ---- engine binary ---------------------------------------------------------------------------------------------------
-if [ "$BUILD" = 1 ]; then
-  say "building tobu-q4-35b from source (10–20 min)"
+# ---- engine binaries (engine/build.sh builds every target of this checkout: tobu-q4-35b and tobu-fnx) ---------------
+if [ "$NEED_BUILD" = 1 ]; then
+  say "building ${ENGINES[*]} engine(s) from source (10–20 min)"
   TOBU_IMAGE=$IMAGE "$H/engine/build.sh" "$H/engine/build"
-  if [ "$(sha "$BIN")" = "$BIN_SHA256" ]; then say "source build reproduces the release binary (sha256 ${BIN_SHA256:0:16}…)"
-  else echo "note: built binary sha256 $(sha "$BIN" | cut -c1-16)… (release pin ${BIN_SHA256:0:16}…)"; fi
-elif [ ! -x "$BIN" ] || [ "$(sha "$BIN")" != "$BIN_SHA256" ]; then
-  say "downloading tobu-q4-35b ($TAG)"
-  mkdir -p "$(dirname "$BIN")"
-  if ! curl -fL --retry 3 -o "$BIN.part" "https://github.com/$REPO/releases/download/$TAG/tobu-q4-35b"; then
-    rm -f "$BIN.part"
-    die "could not download release binary ($TAG/tobu-q4-35b); run ./install.sh --build to build from source"
-  fi
-  [ "$(sha "$BIN.part")" = "$BIN_SHA256" ] || { rm -f "$BIN.part"; die "tobu-q4-35b checksum mismatch"; }
-  chmod +x "$BIN.part" && mv "$BIN.part" "$BIN"
 fi
-say "engine: $BIN ($(sha "$BIN" | cut -c1-16)…)"
-
-# ---- model (~34 GiB UD-Q4_K_XL + 1.9 GiB MTP + 0.4 GiB DFlash2 + 0.9 GiB mmproj) -------------------------------------
-mkdir -p "$M"
-need=0
-for e in "${MODEL_FILES[@]}"; do set -- $e; [ -f "$M/$(basename "$1")" ] || need=1; done
-if [ "$need" = 1 ]; then
-  free=$(df -Pk "$M" | awk 'NR==2{print int($4/1048576)}')
-  [ "$free" -ge 42 ] || die "only ${free} GB free in $M, ~42 GB needed"
-  say "model weights: unsloth/Qwen4-35B-A3B-GGUF (Apache License 2.0)"
-  echo "    $QWEN_LICENSE"
-  echo "    The weights keep their publishers' terms and are not bundled with tobu."
-fi
-for e in "${MODEL_FILES[@]}"; do
-  set -- $e; f="$M/$(basename "$1")"
-  if [ -f "$f" ] && [ -f "$f.ok" ] && [ "$(cat "$f.ok")" = "$2" ]; then continue; fi
-  if [ -f "$f" ]; then
-    say "checking existing $(basename "$1")"
-    if [ "$(sha "$f")" = "$2" ]; then echo "$2" > "$f.ok"; continue; fi
-    die "$f exists but its checksum does not match the pinned revision – move it away and run again"
+for id in "${ENGINES[@]}"; do
+  load_ed "$id"
+  BIN=$H/engine/build/$ED_BIN
+  BIN_SHA256=${TOBU_BIN_SHA256:-$ED_BIN_SHA256}
+  [ ${#ENGINES[@]} -eq 1 ] || BIN_SHA256=$ED_BIN_SHA256   # one override cannot fit several binaries
+  if [ -z "$BIN_SHA256" ]; then
+    [ -x "$BIN" ] || die "$ED_BIN was not built (see $H/engine/build/build.log)"
+  elif [ "$BUILD" = 1 ]; then
+    if [ "$(sha "$BIN")" = "$BIN_SHA256" ]; then say "source build reproduces the release binary (sha256 ${BIN_SHA256:0:16}…)"
+    else echo "note: built binary sha256 $(sha "$BIN" | cut -c1-16)… (release pin ${BIN_SHA256:0:16}…)"; fi
+  elif [ ! -x "$BIN" ] || [ "$(sha "$BIN")" != "$BIN_SHA256" ]; then
+    T=${TAG:-$ED_TAG}; R=${REPO:-$ED_REPO}
+    say "downloading $ED_ASSET ($T)"
+    mkdir -p "$(dirname "$BIN")"
+    if ! curl -fL --retry 3 -o "$BIN.part" "https://github.com/$R/releases/download/$T/$ED_ASSET"; then
+      rm -f "$BIN.part"
+      die "could not download release binary ($T/$ED_ASSET); run ./install.sh --build to build from source"
+    fi
+    [ "$(sha "$BIN.part")" = "$BIN_SHA256" ] || { rm -f "$BIN.part"; die "$ED_ASSET checksum mismatch"; }
+    chmod +x "$BIN.part" && mv "$BIN.part" "$BIN"
   fi
-  say "downloading $(basename "$1")"
-  curl -fL --retry 5 -C - -o "$f.part" "$HF/$1"
-  say "verifying $(basename "$1")"
-  [ "$(sha "$f.part")" = "$2" ] || die "checksum mismatch for $(basename "$1") (delete $f.part and retry)"
-  mv "$f.part" "$f" && echo "$2" > "$f.ok"
+  say "engine: $BIN ($(sha "$BIN" | cut -c1-16)…)"
 done
-say "model: $M"
 
-export TOBU_GGUF=$M/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
-export TOBU_MTP=$M/mtp-Qwen4-35B-A3B-Q8_0.gguf
-export TOBU_DFLASH=$([ "$WITH_DFLASH" = 1 ] && echo "$M/dflash-Qwen4-35B-A3B-Q8_0.gguf" || echo "")
-export TOBU_FNX_MMPROJ=$([ "$WITH_VISION" = 1 ] && echo "$M/mmproj-BF16.gguf" || echo "")
+# ---- model weights per engine (pinned Hugging Face revision, sha256 per file) -----------------------------------------
+mkdir -p "$H/.tobu.d"
+for id in "${ENGINES[@]}"; do
+  load_ed "$id" --with "$OPT"
+  M=$(model_dir "$id" "$ED_MODEL_DIR")
+  mkdir -p "$M"
+  need=0
+  for e in "${ED_FILES[@]}"; do set -- $e; [ -f "$M/$(basename "$1")" ] || need=1; done
+  if [ "$need" = 1 ]; then
+    free=$(df -Pk "$M" | awk 'NR==2{print int($4/1048576)}')
+    [ "$free" -ge "$ED_DISK_GIB" ] || die "only ${free} GB free in $M, ~$ED_DISK_GIB GB needed"
+    lic=$ED_LICENSE; [ "$lic" = Apache-2.0 ] && lic="Apache License 2.0"
+    say "model weights: $ED_HF_REPO ($lic)"
+    echo "    $ED_LICENSE_URL"
+    echo "    The weights keep their publishers' terms and are not bundled with tobu."
+  fi
+  for e in "${ED_FILES[@]}"; do
+    set -- $e; f="$M/$(basename "$1")"
+    if [ -f "$f" ] && [ -f "$f.ok" ] && [ "$(cat "$f.ok")" = "$2" ]; then continue; fi
+    if [ -f "$f" ]; then
+      say "checking existing $(basename "$1")"
+      if [ "$(sha "$f")" = "$2" ]; then echo "$2" > "$f.ok"; continue; fi
+      die "$f exists but its checksum does not match the pinned revision – move it away and run again"
+    fi
+    say "downloading $(basename "$1")"
+    curl -fL --retry 5 -C - -o "$f.part" "$ED_HF_BASE/$1"
+    say "verifying $(basename "$1")"
+    [ "$(sha "$f.part")" = "$2" ] || die "checksum mismatch for $(basename "$1") (delete $f.part and retry)"
+    mv "$f.part" "$f" && echo "$2" > "$f.ok"
+  done
+  say "model: $M"
 
-# ---- settings for ./tobu serve / ./tobu bench (.tobu.env; the environment still wins) -------------------------------
-{ echo "TOBU_MODELS=$M"
-  echo "TOBU_GGUF=$TOBU_GGUF"
-  echo "TOBU_MTP=$TOBU_MTP"
-  [ -n "$TOBU_DFLASH" ] && echo "TOBU_DFLASH=$TOBU_DFLASH"
-  [ -n "$TOBU_FNX_MMPROJ" ] && echo "TOBU_FNX_MMPROJ=$TOBU_FNX_MMPROJ"
-  echo "TOBU_IMAGE=$IMAGE"
-  [ -n "$USER_PY" ] && echo "TOBU_PY=$USER_PY"
-  true; } > "$H/.tobu.env"
-say "settings saved in $H/.tobu.env (model, MTP head, DFlash2, vision, image)"
+  # ---- settings for ./tobu serve / ./tobu bench (.tobu.d/<id>.env; first engine also .tobu.env; environment wins) -----
+  gguf=$M/$ED_GGUF
+  dflash=""; [ -n "$ED_DFLASH" ] && [ "$WITH_DFLASH" = 1 ] && dflash=$M/$ED_DFLASH
+  mmproj=""; [ -n "$ED_MMPROJ" ] && [ "$WITH_VISION" = 1 ] && mmproj=$M/$ED_MMPROJ
+  { echo "TOBU_MODELS=$M"
+    echo "TOBU_GGUF=$gguf"
+    [ -n "$ED_MTP" ] && echo "TOBU_MTP=$M/$ED_MTP"
+    [ -n "$dflash" ] && echo "TOBU_DFLASH=$dflash"
+    [ -n "$mmproj" ] && echo "TOBU_FNX_MMPROJ=$mmproj"
+    echo "TOBU_IMAGE=$IMAGE"
+    [ -n "$USER_PY" ] && echo "TOBU_PY=$USER_PY"
+    echo "TOBU_EDITION=$ED_MODEL_ID"
+    [ "$id" = "$PRIMARY" ] && [ -n "$PRESET" ] && echo "TOBU_PRESET=$PRESET"
+    true; } > "$H/.tobu.d/$ED_MODEL_ID.env"
+  if [ "$id" = "$PRIMARY" ]; then
+    cp "$H/.tobu.d/$ED_MODEL_ID.env" "$H/.tobu.env"
+    export TOBU_GGUF=$gguf TOBU_MTP=${ED_MTP:+$M/$ED_MTP} TOBU_DFLASH=$dflash TOBU_FNX_MMPROJ=$mmproj
+    PRIMARY_PORT=$ED_PORT
+  fi
+done
+say "settings saved in $H/.tobu.env and $H/.tobu.d/ (engine, model, MTP head, DFlash2, vision, image)"
 [ "$START" = 1 ] || { say "installed. Start with: ./tobu serve start"; exit 0; }
-say "starting the server (first load ~20–40 s)"
-"$H/scripts/serve.sh" start
+say "starting $PRIMARY (first load ~20–40 s)"
+TOBU_EDITION=$PRIMARY TOBU_ENV_FILE=$H/.tobu.env "$H/scripts/serve.sh" start
 cat <<EOF
 
-tobu is running: OpenAI-compatible API at http://127.0.0.1:8080/v1 (model: qwen4-35b-a3b), chat page at http://127.0.0.1:8080/chat
-  curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \\
+tobu is running: OpenAI-compatible API at http://127.0.0.1:${TOBU_PORT:-$PRIMARY_PORT}/v1 (model: $PRIMARY), chat page at http://127.0.0.1:${TOBU_PORT:-$PRIMARY_PORT}/chat
+  curl -s http://127.0.0.1:${TOBU_PORT:-$PRIMARY_PORT}/v1/chat/completions -H 'Content-Type: application/json' \\
     -d '{"messages":[{"role":"user","content":"Hello"}],"max_tokens":512}'
 Stop: ./tobu serve stop      Benchmark: ./tobu bench (--quick for 1 run per prompt)
 EOF
+if [ ${#ENGINES[@]} -gt 1 ]; then
+  echo "Other engines: ./tobu serve start --engine <model id> (stop the running one first, or give it its own TOBU_PORT)"
+fi
 }
 
 main "$@"

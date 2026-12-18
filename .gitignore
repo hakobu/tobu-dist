@@ -5,3 +5,4 @@ __pycache__/
 .venv/
 .tobu.env
 .ruff_cache/
+.tobu.d/

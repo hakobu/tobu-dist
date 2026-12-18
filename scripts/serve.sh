@@ -1,80 +1,82 @@
 #!/usr/bin/env bash
-# Start/stop the tobu server (Qwen4-35B-A3B on gfx1151, engine in a container via scripts/run-fnx.sh).
+# Start/stop the tobu server for one engine (default: the engine saved by install.sh, else the registry default
+# qwen4-35b-a3b). The engine runs in a container via scripts/run-fnx.sh; engines/<edition>/manifest.json gives the
+# model files, server engine, port, slots, context and the preset with the engine flags.
 #
-#   scripts/serve.sh start [--fast] | stop | status
+#   scripts/serve.sh start | stop | status [--engine ID] [--preset NAME]
 #
-# Environment (defaults in brackets):
-#   TOBU_Q4_FAST   opt-in distribution-exact fast preset (0 [default, exact] | 1, or pass --fast):
-#                  sets TOBU_FNX_PREFILL_CHUNK=16384 (bit-exact greedy, +~6% long-context prefill,
-#                  ~2.9 GiB extra GTT scratch) and TOBU_FNX_DFLASH_SAMPLED_CUT=0.25 (exact
-#                  distribution-preserving speculative sampling, faster unseeded sampled decode).
-#   TOBU_GGUF      first shard of the model [$HOME/models/Qwen4-35B-A3B-UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf]
-#   TOBU_MTP       MTP draft head [$HOME/models/Qwen4-35B-A3B-UD-Q4_K_XL/mtp-Qwen4-35B-A3B-Q8_0.gguf];
-#                  missing file -> start without MTP (slower, same output)
-#   TOBU_DFLASH    DFlash2 causal block drafter [$HOME/models/Qwen4-35B-A3B-UD-Q4_K_XL/dflash-Qwen4-35B-A3B-Q8_0.gguf];
+# Environment (defaults in brackets; [manifest] = engines/<edition>/manifest.json of the engine):
+#   TOBU_EDITION   engine (model id or alias) when --engine is not given [saved by install.sh, else registry default]
+#   TOBU_PRESET    preset when --preset is not given [manifest serve.default_preset]; the preset's KEY=value lines
+#                  (e.g. TOBU_FNX_*) are exported unless already set
+#   TOBU_GGUF      first shard of the model [$HOME/models/<model_dir>/<model file>]
+#   TOBU_MTP       MTP draft head [$HOME/models/<model_dir>/<mtp file>]; missing file -> start without MTP (slower, same output)
+#   TOBU_DFLASH    DFlash2 causal block drafter [$HOME/models/<model_dir>/<dflash file>, if the engine has one];
 #                  set empty (TOBU_DFLASH=) to disable DFlash2 and keep MTP + SuffixDecoding
-#   TOBU_FNX_MMPROJ optional vision projector [$HOME/models/Qwen4-35B-A3B-UD-Q4_K_XL/mmproj-BF16.gguf]
-#   TOBU_SLOTS [4]  TOBU_HOST [127.0.0.1]  TOBU_PORT [8080]  TOBU_MAX_LEN [131072] (up to 524288)
+#   TOBU_FNX_MMPROJ optional vision projector [$HOME/models/<model_dir>/<mmproj file>, if present]
+#   TOBU_SLOTS [manifest]  TOBU_HOST [127.0.0.1]  TOBU_PORT [manifest, 8080]  TOBU_MAX_LEN [manifest]
 #   TOBU_PY        [<repo>/.venv/bin/python if present, else python3]
 #   TOBU_STATE     directory for PID file and log [$HOME/.local/state/tobu]
 #   TOBU_ARGS      extra server flags, e.g. "--ban-scripts cjk --default-thinking-budget 16384"
 #   TOBU_START_TIMEOUT  seconds to wait for /health 200 [900]
 #   TOBU_DOCKER    [docker]; image/mount settings: see scripts/run-fnx.sh
-# Settings saved by install.sh in <checkout>/.tobu.env are used unless already set in the environment.
+#   TOBU_ENV_FILE  settings file [<checkout>/.tobu.d/<model id>.env if it exists, else <checkout>/.tobu.env when it
+#                  belongs to the engine]
+# Settings saved by install.sh are used unless already set in the environment.
 set -u
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-. "$ROOT/scripts/tobu-env.sh" && tobu_load_env "$ROOT"
-MODEL_DIR_DEFAULT=$HOME/models/Qwen4-35B-A3B-UD-Q4_K_XL
-export TOBU_GGUF=${TOBU_GGUF:-$MODEL_DIR_DEFAULT/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf}
-export TOBU_MTP=${TOBU_MTP:-$MODEL_DIR_DEFAULT/mtp-Qwen4-35B-A3B-Q8_0.gguf}
-export TOBU_DFLASH=${TOBU_DFLASH-$MODEL_DIR_DEFAULT/dflash-Qwen4-35B-A3B-Q8_0.gguf}
-if [ -z "${TOBU_FNX_MMPROJ+x}" ] && [ -f "$MODEL_DIR_DEFAULT/mmproj-BF16.gguf" ]; then
-  export TOBU_FNX_MMPROJ=$MODEL_DIR_DEFAULT/mmproj-BF16.gguf
-fi
-
-# Parse optional --fast anywhere on the command line (e.g. `serve.sh start --fast` or `serve.sh --fast start`).
-CMD=""
-for arg in "$@"; do
-  case "$arg" in
-    --fast) export TOBU_Q4_FAST=1 ;;
-    *) [ -z "$CMD" ] && CMD="$arg" || { echo "usage: $0 start [--fast]|stop|status" >&2; exit 2; } ;;
+. "$ROOT/scripts/tobu-env.sh"
+CMD=${1:-status}; [ $# -gt 0 ] && shift
+ENGINE_ARG=""; PRESET_ARG=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --engine|--preset) [ $# -ge 2 ] || { echo "$1 needs a value" >&2; exit 2; }
+      if [ "$1" = --engine ]; then ENGINE_ARG=$2; else PRESET_ARG=$2; fi; shift ;;
+    --engine=*) ENGINE_ARG=${1#--engine=} ;;
+    --preset=*) PRESET_ARG=${1#--preset=} ;;
+    *) echo "usage: $0 start|stop|status [--engine ID] [--preset NAME]" >&2; exit 2 ;;
   esac
+  shift
 done
-CMD=${CMD:-status}
-export TOBU_Q4_FAST=${TOBU_Q4_FAST:-0}
-
-# Production Qwen4-35B-A3B speculative decoding & prefix-cache defaults (all lossless / distribution-exact).
-export TOBU_FNX_PLE_GPU=${TOBU_FNX_PLE_GPU:-1}
-export TOBU_FNX_SAVE_BORROWED=${TOBU_FNX_SAVE_BORROWED:-1}
-export TOBU_FNX_XSTORE_TOKENS=${TOBU_FNX_XSTORE_TOKENS:-0}
-if [ "$TOBU_Q4_FAST" = "1" ]; then
-  export TOBU_FNX_PREFILL_CHUNK=${TOBU_FNX_PREFILL_CHUNK:-16384}
-  export TOBU_FNX_DFLASH_SAMPLED_CUT=${TOBU_FNX_DFLASH_SAMPLED_CUT:-0.25}
-else
-  export TOBU_FNX_PREFILL_CHUNK=${TOBU_FNX_PREFILL_CHUNK:-4096}
-  export TOBU_FNX_DFLASH_SAMPLED_CUT=${TOBU_FNX_DFLASH_SAMPLED_CUT:-0.65}
+reg() { python3 -I "$ROOT/scripts/engines.py" "$@"; }
+saved_edition() { local e; e=$(sed -n 's/^TOBU_EDITION=//p' "$1" 2>/dev/null | tail -n 1); echo "${e:-$(reg default)}"; }
+REQ=${ENGINE_ARG:-${TOBU_EDITION:-}}
+if [ -z "${TOBU_ENV_FILE:-}" ]; then
+  TOBU_ENV_FILE=$ROOT/.tobu.env
+  if [ -n "$REQ" ]; then
+    id=$(reg resolve "$REQ") || exit 2
+    if [ -f "$ROOT/.tobu.d/$id.env" ]; then TOBU_ENV_FILE=$ROOT/.tobu.d/$id.env
+    elif [ "$(reg resolve "$(saved_edition "$ROOT/.tobu.env")")" != "$id" ]; then TOBU_ENV_FILE=/dev/null   # other engine's
+    fi
+  fi
 fi
-export TOBU_FNX_POSTDECODE_CP=${TOBU_FNX_POSTDECODE_CP:-1}
-export TOBU_FNX_AUTO_TOOLS_CP=${TOBU_FNX_AUTO_TOOLS_CP:-1}
-export TOBU_FNX_MSG_CP=${TOBU_FNX_MSG_CP:-1}
-export TOBU_FNX_SUFFIX=${TOBU_FNX_SUFFIX:-1}
-export TOBU_FNX_DEFER_LOGITS=${TOBU_FNX_DEFER_LOGITS:-1}
-export TOBU_FNX_DRAFT_LATIN=${TOBU_FNX_DRAFT_LATIN:-1}
-export TOBU_FNX_ASYNC_MTP_KV=${TOBU_FNX_ASYNC_MTP_KV:-1}
-export TOBU_FNX_DFLASH_MODE=${TOBU_FNX_DFLASH_MODE:-auto}
-export TOBU_FNX_DFLASH_CUT=${TOBU_FNX_DFLASH_CUT:-0.40}
-export TOBU_FNX_DFLASH_SAMPLED=${TOBU_FNX_DFLASH_SAMPLED:-1}
-export TOBU_FNX_DFLASH_MIN_TOKENS=${TOBU_FNX_DFLASH_MIN_TOKENS:-3.0}
-export TOBU_FNX_MTP_SAMPLED_GATE=${TOBU_FNX_MTP_SAMPLED_GATE:-0.95}
-export TOBU_FNX_MTP_SAMPLED_WEAK_DROP=${TOBU_FNX_MTP_SAMPLED_WEAK_DROP:-0.55}
-export TOBU_FNX_MTP_RETRY_TOKENS=${TOBU_FNX_MTP_RETRY_TOKENS:-4}
-export TOBU_LOOP_BRAKE=${TOBU_LOOP_BRAKE:-1}
-export TOBU_DOCKER_LABEL=${TOBU_DOCKER_LABEL:-tobu=q4-35b}
+export TOBU_ENV_FILE
+tobu_load_env "$ROOT"
+TOBU_ENV_FILE=$ROOT/.tobu.env tobu_load_env "$ROOT" TOBU_PY TOBU_IMAGE   # shared by all engines
+[ -n "$ENGINE_ARG" ] && export TOBU_EDITION=$ENGINE_ARG
+EDITION=$(reg resolve "${TOBU_EDITION:-$(saved_edition "$TOBU_ENV_FILE")}") || exit 2
+export TOBU_EDITION=$EDITION
+ed=$(reg shell "$EDITION" --preset "${PRESET_ARG:-${TOBU_PRESET:-}}") || exit 2
+eval "$ed"
+case "$ED_STATUS" in coming-soon) echo "$ED_MODEL_ID is coming soon (no engine in this checkout yet)" >&2; exit 2 ;; esac
+[ "$ED_RUNTIME" = tobu-server ] || { echo "$ED_MODEL_ID: runtime $ED_RUNTIME is not started by serve.sh" >&2; exit 2; }
+
+MODEL_DIR_DEFAULT=$HOME/models/$ED_MODEL_DIR
+export TOBU_GGUF=${TOBU_GGUF:-$MODEL_DIR_DEFAULT/$ED_GGUF}
+if [ -n "$ED_MTP" ]; then export TOBU_MTP=${TOBU_MTP:-$MODEL_DIR_DEFAULT/$ED_MTP}; else export TOBU_MTP=${TOBU_MTP:-}; fi
+if [ -n "$ED_DFLASH" ]; then export TOBU_DFLASH=${TOBU_DFLASH-$MODEL_DIR_DEFAULT/$ED_DFLASH}; else export TOBU_DFLASH=${TOBU_DFLASH-}; fi
+if [ -n "$ED_MMPROJ" ] && [ -z "${TOBU_FNX_MMPROJ+x}" ] && [ -f "$MODEL_DIR_DEFAULT/$ED_MMPROJ" ]; then
+  export TOBU_FNX_MMPROJ=$MODEL_DIR_DEFAULT/$ED_MMPROJ
+fi
+
+# Engine defaults of the preset (engines/<edition>/presets/<preset>.env; all lossless / bit-exact for the shipped ones).
+tobu_load_preset "$ED_PRESET_FILE"
+export TOBU_DOCKER_LABEL=${TOBU_DOCKER_LABEL:-$ED_LABEL}
 
 HOST=${TOBU_HOST:-127.0.0.1}
-PORT=${TOBU_PORT:-8080}
+PORT=${TOBU_PORT:-$ED_PORT}
 PY=${TOBU_PY:-$([ -x "$ROOT/.venv/bin/python" ] && echo "$ROOT/.venv/bin/python" || echo python3)}
-LEN=${TOBU_MAX_LEN:-131072}; SLOTS=${TOBU_SLOTS:-4}
+LEN=${TOBU_MAX_LEN:-$ED_MAX_LEN}; SLOTS=${TOBU_SLOTS:-$ED_SLOTS}
 STATE=${TOBU_STATE:-$HOME/.local/state/tobu}
 TIMEOUT=${TOBU_START_TIMEOUT:-900}
 DOCKER=${TOBU_DOCKER:-docker}
@@ -114,16 +116,16 @@ case "$CMD" in
     mkdir -p "$STATE"
     echo "===== start $(date -u +%FT%TZ) =====" >> "$LOG"
     # shellcheck disable=SC2086  # TOBU_ARGS: extra flags, split on purpose
-    nohup "$PY" -I "$ROOT/server/server.py" --engine q4-35b --gguf "$TOBU_GGUF" ${extra[@]+"${extra[@]}"} \
-      --max-len "$LEN" --slots "$SLOTS" --host "$HOST" --port "$PORT" --arm C ${TOBU_ARGS:-} </dev/null >>"$LOG" 2>&1 &
+    nohup "$PY" -I "$ROOT/server/server.py" --engine "$ED_SERVER_ENGINE" --gguf "$TOBU_GGUF" ${extra[@]+"${extra[@]}"} \
+      --max-len "$LEN" --slots "$SLOTS" --host "$HOST" --port "$PORT" ${ED_ARGS[@]+"${ED_ARGS[@]}"} ${TOBU_ARGS:-} </dev/null >>"$LOG" 2>&1 &
     echo $! > "$PID"
     t0=$(date +%s)
     while :; do
-      if health; then echo "ready (PID $(cat "$PID"), http://$URL_HOST:$PORT, log $LOG)"; exit 0; fi
+      if health; then echo "ready (PID $(cat "$PID"), http://$URL_HOST:$PORT, engine $EDITION, log $LOG)"; exit 0; fi
       if ! running; then echo "server exited, see $LOG" >&2; tail -n 20 "$LOG" >&2; rm -f "$PID"; exit 1; fi
       if [ $(( $(date +%s) - t0 )) -ge "$TIMEOUT" ]; then
         echo "not ready after ${TIMEOUT} s - stopping (log $LOG)" >&2
-        "$0" stop >/dev/null
+        "$0" stop --engine "$EDITION" >/dev/null
         exit 1
       fi
       sleep 2
@@ -149,11 +151,11 @@ case "$CMD" in
     echo "stopped" ;;
   status)
     if running; then
-      echo "running (PID $(cat "$PID"), http://$URL_HOST:$PORT)"
+      echo "running (PID $(cat "$PID"), http://$URL_HOST:$PORT, engine $EDITION)"
       health && echo "health: ok" || echo "health: not ready"
     else
       echo "not running"; exit 3
     fi ;;
   *)
-    echo "usage: $0 start [--fast]|stop|status" >&2; exit 2 ;;
+    echo "usage: $0 start|stop|status [--engine ID] [--preset NAME]" >&2; exit 2 ;;
 esac
