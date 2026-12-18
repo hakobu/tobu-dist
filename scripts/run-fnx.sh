@@ -22,7 +22,11 @@ DOCKER=${TOBU_DOCKER:-docker}
 MODELS=${TOBU_MODELS:-$HOME/models}
 LABEL=${TOBU_DOCKER_LABEL:-tobu=q4-35b}
 
-export TOBU_FNX_PREFILL_CHUNK=${TOBU_FNX_PREFILL_CHUNK:-4096}
+if [ "${TOBU_Q4_FAST:-0}" = "1" ]; then
+  export TOBU_FNX_PREFILL_CHUNK=${TOBU_FNX_PREFILL_CHUNK:-16384}
+else
+  export TOBU_FNX_PREFILL_CHUNK=${TOBU_FNX_PREFILL_CHUNK:-4096}
+fi
 
 [ $# -ge 1 ] || { echo "usage: $0 <tobu-q4-35b binary> [engine args...]" >&2; exit 2; }
 BIN=$1
@@ -79,7 +83,7 @@ ENV_ARGS=(-e HOME=/tmp)
 ENV_ARGS+=(-e "LD_LIBRARY_PATH=${TOBU_CONTAINER_LD_LIBRARY_PATH:-/opt/rocm/core-10.1/lib}")
 while IFS= read -r v; do
   [ -n "$v" ] && ENV_ARGS+=(-e "$v")
-done < <(compgen -e | grep -E '^(TOBU_FNX_|GUFO_)' || true)
+done < <(compgen -e | grep -E '^(TOBU_FNX_|TOBU_Q4_|GUFO_)' || true)
 
 exec "$DOCKER" run --rm -i --label "$LABEL" --oom-score-adj "${TOBU_FNX_OOM_ADJ:-0}" --network none \
   --device /dev/kfd --device /dev/dri ${GROUPS_ARGS[@]+"${GROUPS_ARGS[@]}"} \

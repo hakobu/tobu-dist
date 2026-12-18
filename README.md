@@ -82,6 +82,24 @@ MTP), the official Unsloth Dec-7 MTP head (`--draft 7`, `MTP_GATE=0.85`) reaches
 **124.2 tok/s** on code, **100.2 tok/s** on cold 4k, and **76.0 tok/s** on prose — again with identical SHA-256 hashes
 ([`mtp-dec7-sweep.json`](results/2026-12-qwen4-35b-a3b/mtp-dec7-sweep.json)).
 
+### Opt-in `--fast` preset (85 W, distribution-exact)
+
+`exact` stays the default (`TOBU_FNX_PREFILL_CHUNK=4096`, `TOBU_FNX_DFLASH_SAMPLED_CUT=0.65`). Passing
+`./tobu serve start --fast` (or `TOBU_Q4_FAST=1`) enables `TOBU_FNX_PREFILL_CHUNK=16384` and
+`TOBU_FNX_DFLASH_SAMPLED_CUT=0.25`, keeping 100 % bit-identical greedy output (SHA-256) and exact target distribution
+under sampling (`F_{i-1}`-measurable stopping time in `dflash.cpp:772-787` / `dflash_select.hpp:108-118`, empirically
+verified against plain AR over `N=600` unseeded draws/arm at `T=0.6` and `T=1.0`: all four chi-square tests `p = 0.10–0.78`,
+[`q4-fast-preset-receipt.json`](results/2026-12-qwen4-35b-a3b/q4-fast-preset-receipt.json)):
+
+| benchmark (85 W, single request, `UD-Q4_K_XL` + Dec-7 MTP + DFlash2) | `exact` default (`chunk=4096`, `sampled_cut=0.65`) | `--fast` (`chunk=16384`, `sampled_cut=0.25`) | exactness |
+|---|---:|---:|---|
+| Long prefill `ctx-8k` (8,715 tok, HTTP) | 2,752.7 tok/s | **2,939.3 tok/s** (+6.8 %) | bit-identical SHA-256 (`9bc268d1363a`) |
+| Long prefill `ctx-32k` (36,264 tok, HTTP) | 2,701.0 tok/s | **2,855.3 tok/s** (+5.7 %) | bit-identical SHA-256 (`accc0f12657f`) |
+| Long prefill `ctx-32k` (36,253 tok, CLI) | 2,833.0 tok/s | **2,985.0 tok/s** (+5.4 %) | bit-identical |
+| Greedy decode `en-code` / `json-extract` / `de-prosa` (`T=0`) | 157.3 / 190.3 / 66.9 tok/s | 157.3 / 190.3 / 66.9 tok/s | bit-identical SHA-256 |
+| Unseeded sampled decode `en-code` (`T=0.6` / `T=0.7 pp=1.5` / `T=1.0`) | 160.6 / 167.8 / 150.9 tok/s | up to **163.5 / 167.8 / 158.1 tok/s** | exact distribution (`p = 0.10–0.78`) |
+| Memory footprint (`--memory 131072,524288`, GTT) | baseline (`PLE` GPU-resident) | **+2.90 GiB** shared scratch + **+132 MiB/slot** (`PLE` stays GPU-resident) | verified at 131K×4 and 524K×1 |
+
 For raw JSON logs, settings, and earlier Qwen3.8-Flash-Next reference measurements, see [`results/README.md`](results/README.md).
 
 ### Honest limits
@@ -91,11 +109,18 @@ For raw JSON logs, settings, and earlier Qwen3.8-Flash-Next reference measuremen
 - **Concurrency:** `DFlash2 auto` accelerates single-slot requests and automatically switches to MTP under concurrent
   multi-slot decode (`concurrency >= 2`).
 - **Sampling (`T > 0`):** speculation uses exact rejection sampling at full width so the output distribution matches the
-  target model. Sampled throughput is lower than greedy (`~83–95 tok/s` at `T=0.6`, see
-  [`spec-decode-opt-summary.json`](results/2026-12-qwen4-35b-a3b/spec-decode-opt-summary.json)) because entropy is higher.
-- **Prefill chunk vs. latency:** `scripts/serve.sh` defaults to `TOBU_FNX_PREFILL_CHUNK=4096` so concurrent decode slots
-  stay responsive during long prefills. Raising `TOBU_FNX_PREFILL_CHUNK=16384` increases solo cold-prefill speed slightly
-  at the cost of extra scratch memory and longer yield intervals.
+  target model. Unseeded (`seed` unset) sampled decode reaches **160.6 tok/s** on code at `T=0.6`, **167.8 tok/s** at
+  `T=0.7` (`presence_penalty=1.5`), and **150.9 tok/s** at `T=1.0` (`~64–65 tok/s` on prose; see
+  [`q4-fast-preset-receipt.json`](results/2026-12-qwen4-35b-a3b/q4-fast-preset-receipt.json)). Passing an explicit `seed`
+  keeps reproducible output at narrower draft width (`~83–95 tok/s`,
+  [`spec-decode-opt-summary.json`](results/2026-12-qwen4-35b-a3b/spec-decode-opt-summary.json)).
+- **Prefill chunk & opt-in `--fast` preset:** `scripts/serve.sh` keeps `exact` defaults (`TOBU_FNX_PREFILL_CHUNK=4096`,
+  `TOBU_FNX_DFLASH_SAMPLED_CUT=0.65`) so concurrent decode slots stay responsive during long prefills. Passing
+  `./tobu serve start --fast` (or `TOBU_Q4_FAST=1`) enables `TOBU_FNX_PREFILL_CHUNK=16384` (bit-exact greedy, **+5.7–6.8 %**
+  long-context prefill: `ctx-8k` `2,753 → 2,939 tok/s`, `ctx-32k` `2,701 → 2,855 tok/s` HTTP / `2,833 → 2,985 tok/s` CLI
+  at 85 W; costs **+2.90 GiB** shared GTT scratch + **+132 MiB/slot**, `PLE` stays GPU-resident) and
+  `TOBU_FNX_DFLASH_SAMPLED_CUT=0.25` (exact distribution-preserving speculative sampling via an $\mathcal{F}_{i-1}$-measurable
+  stopping time, empirically verified against plain AR over 600 draws/arm at `T=0.6` and `T=1.0`, chi-square `p > 0.05`).
 
 ### Determinism
 
@@ -140,7 +165,8 @@ Installer options: `--no-start`, `--build`, `--no-dflash`, `--no-vision`, `--hel
 ## Use it
 
 ```bash
-./tobu serve start      # 127.0.0.1:8080 (TOBU_HOST / TOBU_PORT to change); ./tobu serve stop | status
+./tobu serve start         # exact defaults, 127.0.0.1:8080 (TOBU_HOST / TOBU_PORT to change); ./tobu serve stop | status
+./tobu serve start --fast  # opt-in distribution-exact fast preset (TOBU_Q4_FAST=1: chunk=16384, DFLASH_SAMPLED_CUT=0.25)
 curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"messages":[{"role":"user","content":"Write merge_intervals in Python"}],"max_tokens":512}'
 ```

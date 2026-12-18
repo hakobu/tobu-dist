@@ -8,5 +8,5 @@ case "$cmd" in
   bench) exec "$PY" -I "$H/bench/tobu_bench.py" "$@" ;;
   serve) exec "$H/scripts/serve.sh" "$@" ;;
   install) exec "$H/install.sh" "$@" ;;
-  *) echo "usage: ./tobu bench [--quick] [--help] | ./tobu serve start|stop|status | ./tobu install [--build] [--no-start] [--head-p]"; [ "$cmd" = help ] ;;
+  *) echo "usage: ./tobu bench [--quick] [--help] | ./tobu serve start [--fast]|stop|status | ./tobu install [--build] [--no-start] [--head-p]"; [ "$cmd" = help ] ;;
 esac

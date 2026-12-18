@@ -206,6 +206,8 @@ std::unique_ptr<Dflash> Dflash::Create(Executor& exec, const DeviceModel& model,
     const float v = std::strtof(e, nullptr);
     if (v >= 0.0F && v <= 1.0F)
       d->sampled_cut_ = v;
+  } else if (const char* fast = std::getenv("TOBU_Q4_FAST"); fast != nullptr && fast[0] == '1') {
+    d->sampled_cut_ = 0.25F;
   }
   const char* vocab = std::getenv("TOBU_FNX_DFLASH_VOCAB");
   const char* mode = std::getenv("TOBU_FNX_DFLASH_MODE");

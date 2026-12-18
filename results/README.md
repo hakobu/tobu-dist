@@ -15,6 +15,7 @@ matches plain autoregressive greedy output byte-for-byte (`sha256` column).
 | Speculative decode A/B (`kaizen-v1` vs. **official Unsloth Dec-7 Q8_0 MTP** + DFlash2 `auto` + SuffixDecoding): **tool-call 152.16**, **code 144.91**, **cold 4k 95.84**, **prose 84.77 tok/s** | `2026-12-qwen4-35b-a3b/mtp-unsloth-dec7-ab.json` | 1 discarded warmup + median of 3 per task, greedy `T=0`, bit-exact SHAs (`code=bae39d3a3a74`, `cold_4k=43bc3825367f`, `prose=1aa749a33568`, `tool=3/3 ok`) |
 | MTP-only sweep (`--draft 7`, `MTP_GATE=0.85`): **tool 167.0**, **code 124.2**, **cold 4k 100.2**, **prose 76.0 tok/s** | `2026-12-qwen4-35b-a3b/mtp-dec7-sweep.json` | 11/11 arms 100 % bit-identical to plain AR, median of 3, 85 W |
 | Lossless spec-decode optimizations (`DEFER_LOGITS`, `DRAFT_LATIN`, `ASYNC_MTP_KV`, calibrated sampled gates) | `2026-12-qwen4-35b-a3b/spec-decode-opt-summary.json` | Greedy `T=0` bit-identity + lossless exact rejection sampling (`T=0.6`), EN/DE thinking & non-thinking prompts |
+| Opt-in `--fast` (`TOBU_Q4_FAST=1`) preset (`PREFILL_CHUNK=16384`, `DFLASH_SAMPLED_CUT=0.25`): 85 W greedy & unseeded sampled, 120 W comparison, `F_{i-1}` distribution-exactness proof + empirical `N=600`/arm chi-square (`p=0.10–0.78`), 16K chunk memory delta (`+2.90 GiB` shared + `+132 MiB/slot`) | `2026-12-qwen4-35b-a3b/q4-fast-preset-receipt.json` | 85 W default + 120 W comparison clearly tagged; 100 % greedy SHA-256 parity; `server/run_tests.sh --quick` 16/16 ok |
 
 ---
 

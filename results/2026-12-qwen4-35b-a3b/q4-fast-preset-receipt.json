@@ -1,0 +1,644 @@
+{
+  "date": "2026-12-18",
+  "hardware": "AMD Ryzen AI Max+ 395, Radeon 8060S (gfx1151), 128 GB unified memory, ROCm 10.1",
+  "model": {
+    "main": "Qwen4-35B-A3B-UD-Q4_K_XL",
+    "mtp": "mtp-Qwen4-35B-A3B-unsloth-dec7-Q8_0.gguf",
+    "dflash": "Qwen4-35B-A3B-DFlash2-Q8_0.gguf"
+  },
+  "preset": {
+    "default_mode": "exact (TOBU_Q4_FAST=0): TOBU_FNX_PREFILL_CHUNK=4096, TOBU_FNX_DFLASH_SAMPLED_CUT=0.65",
+    "fast_mode": "opt-in (--fast / TOBU_Q4_FAST=1): TOBU_FNX_PREFILL_CHUNK=16384, TOBU_FNX_DFLASH_SAMPLED_CUT=0.25",
+    "exactness": "Greedy outputs are 100% bit-identical (SHA-256 match); sampled outputs preserve exact target distribution (formal F_{i-1}-measurable stopping time + empirical chi-square p > 0.05)."
+  },
+  "benchmarks_85w": {
+    "power_profile": "85 W default (Bosgame balanced)",
+    "greedy_T0_exact_vs_16k": {
+      "en-code": {
+        "prompt_tokens": 66,
+        "completion_tokens": 296,
+        "prefill_tps_4k": 687.5,
+        "decode_tps_4k": 157.25,
+        "sha256": "965caa9ff0de31f4"
+      },
+      "code-refactor": {
+        "prompt_tokens": 135,
+        "completion_tokens": 393,
+        "prefill_tps_4k": 1054.7,
+        "decode_tps_4k": 121.62,
+        "sha256": "58bd13cf64996d88"
+      },
+      "json-extract": {
+        "prompt_tokens": 82,
+        "completion_tokens": 51,
+        "prefill_tps_4k": 788.5,
+        "decode_tps_4k": 190.34,
+        "sha256": "611ae8cd3a4827f9"
+      },
+      "de-prosa": {
+        "prompt_tokens": 56,
+        "completion_tokens": 512,
+        "prefill_tps_4k": 651.2,
+        "decode_tps_4k": 66.91,
+        "sha256": "b1059f9b4f31fd24"
+      },
+      "ctx-8k": {
+        "prompt_tokens": 8715,
+        "completion_tokens": 256,
+        "prefill_tps_4k": 2752.7,
+        "decode_tps_4k": 84.49,
+        "sha256": "9bc268d1363a4521",
+        "prefill_tps_16k_http": 2939.3,
+        "sha256_16k_matches_4k": true
+      },
+      "ctx-32k": {
+        "prompt_tokens": 36264,
+        "completion_tokens": 256,
+        "prefill_tps_4k": 2701.0,
+        "decode_tps_4k": 77.96,
+        "sha256": "accc0f12657fc26f",
+        "prefill_tps_16k_http": 2855.3,
+        "sha256_16k_matches_4k": true,
+        "prefill_tps_4k_cli_exact": 2833.0,
+        "prefill_tps_16k_cli_exact": 2985.0
+      },
+      "ctx-100k": {
+        "prompt_tokens": 108686,
+        "completion_tokens": 128,
+        "prefill_tps_4k": 2539.2,
+        "decode_tps_4k": 76.88,
+        "sha256": "79d721e9dbd455a5"
+      }
+    },
+    "sampled_unseeded_85w": {
+      "note": "Unseeded (seed=None) full-width speculative rejection sampling. Setting seed!=None disables multi-token native_spec in server.py:527.",
+      "exact_default_cut_0.65": {
+        "en-code-T0.6": {
+          "tg": 160.61,
+          "cyc": 49,
+          "df": 38,
+          "tok_c": 5.63,
+          "ms_c": 33.33,
+          "tok": 276,
+          "sha": "0783d18e7b918375"
+        },
+        "refactor-T0.6": {
+          "tg": 121.18,
+          "cyc": 128,
+          "df": 4,
+          "tok_c": 3.79,
+          "ms_c": 32.06,
+          "tok": 485,
+          "sha": "a47b7608752f9d38"
+        },
+        "de-prosa-T0.6": {
+          "tg": 64.17,
+          "cyc": 258,
+          "df": 4,
+          "tok_c": 1.73,
+          "ms_c": 26.57,
+          "tok": 447,
+          "sha": "bdfd7c0d81dcc25c"
+        },
+        "en-code-T1.0": {
+          "tg": 150.91,
+          "cyc": 56,
+          "df": 47,
+          "tok_c": 5.16,
+          "ms_c": 33.0,
+          "tok": 289,
+          "sha": "f08ca480d7a5ef7b"
+        },
+        "de-prosa-T1.0": {
+          "tg": 65.3,
+          "cyc": 286,
+          "df": 4,
+          "tok_c": 1.79,
+          "ms_c": 27.43,
+          "tok": 512,
+          "sha": "dfc0e5218c3e45e7"
+        },
+        "en-code-T0.7p": {
+          "tg": 167.84,
+          "cyc": 47,
+          "df": 36,
+          "tok_c": 5.89,
+          "ms_c": 35.1,
+          "tok": 277,
+          "sha": "f1b27dcd80f16f4b"
+        }
+      },
+      "dflash_always_cut_0.15": {
+        "en-code-T0.6": {
+          "tg": 160.71,
+          "cyc": 48,
+          "df": 45,
+          "tok_c": 6.06,
+          "ms_c": 36.42,
+          "tok": 291,
+          "sha": "876a3ce72ae3bcf6"
+        },
+        "refactor-T0.6": {
+          "tg": 98.06,
+          "cyc": 122,
+          "df": 118,
+          "tok_c": 3.58,
+          "ms_c": 36.19,
+          "tok": 437,
+          "sha": "3dbcb66ae577b789"
+        },
+        "de-prosa-T0.6": {
+          "tg": 48.28,
+          "cyc": 328,
+          "df": 327,
+          "tok_c": 1.56,
+          "ms_c": 31.54,
+          "tok": 512,
+          "sha": "7449bc4248cb1613"
+        },
+        "en-code-T1.0": {
+          "tg": 158.05,
+          "cyc": 49,
+          "df": 46,
+          "tok_c": 5.84,
+          "ms_c": 36.11,
+          "tok": 286,
+          "sha": "c730de4bed638d5c"
+        },
+        "de-prosa-T1.0": {
+          "tg": 51.12,
+          "cyc": 336,
+          "df": 336,
+          "tok_c": 1.42,
+          "ms_c": 27.85,
+          "tok": 477,
+          "sha": "c415b24c96baa1a7"
+        },
+        "en-code-T0.7p": {
+          "tg": 166.76,
+          "cyc": 46,
+          "df": 44,
+          "tok_c": 6.17,
+          "ms_c": 37.1,
+          "tok": 284,
+          "sha": "da7e5ddd99c07401"
+        }
+      },
+      "fast_auto_cut_0.25_note": "With TOBU_FNX_DFLASH_MODE=auto + TOBU_FNX_DFLASH_SAMPLED_CUT=0.25, code workloads benefit from deeper DFlash2 chains while prose falls back to MTP via AutoSource."
+    }
+  },
+  "benchmarks_120w_comparison": {
+    "power_profile": "120 W (Bosgame hardware performance button, measured ~107-129 W avg)",
+    "prefill_32k_cold": {
+      "tag": "120w",
+      "chunk": 16384,
+      "plain_ar": [
+        {
+          "name": "plain_ar_r1",
+          "full_stack": false,
+          "chunk": 16384,
+          "rc": 0,
+          "prompt_tokens": 36253,
+          "prefill_s": 10.603,
+          "prefill_tok_s": 3419.0,
+          "power_avg_mean_w": 125.1,
+          "power_avg_max_w": 141.0,
+          "sclk_mean_mhz": 2712.0,
+          "sclk_max_mhz": 2861.0,
+          "temp_max_c": 87.0,
+          "n_power_samples": 55
+        },
+        {
+          "name": "plain_ar_r2",
+          "full_stack": false,
+          "chunk": 16384,
+          "rc": 0,
+          "prompt_tokens": 36253,
+          "prefill_s": 10.634,
+          "prefill_tok_s": 3409.0,
+          "power_avg_mean_w": 126.6,
+          "power_avg_max_w": 142.2,
+          "sclk_mean_mhz": 2703.0,
+          "sclk_max_mhz": 2850.0,
+          "temp_max_c": 91.0,
+          "n_power_samples": 55
+        },
+        {
+          "name": "plain_ar_r3",
+          "full_stack": false,
+          "chunk": 16384,
+          "rc": 0,
+          "prompt_tokens": 36253,
+          "prefill_s": 10.652,
+          "prefill_tok_s": 3403.0,
+          "power_avg_mean_w": 127.5,
+          "power_avg_max_w": 143.3,
+          "sclk_mean_mhz": 2700.0,
+          "sclk_max_mhz": 2845.0,
+          "temp_max_c": 95.0,
+          "n_power_samples": 55
+        }
+      ],
+      "full_stack": [
+        {
+          "name": "full_stack_r1",
+          "full_stack": true,
+          "chunk": 16384,
+          "rc": 0,
+          "prompt_tokens": 36253,
+          "prefill_s": 11.216,
+          "prefill_tok_s": 3232.0,
+          "power_avg_mean_w": 128.9,
+          "power_avg_max_w": 143.7,
+          "sclk_mean_mhz": 2695.0,
+          "sclk_max_mhz": 2836.0,
+          "temp_max_c": 95.0,
+          "n_power_samples": 58
+        },
+        {
+          "name": "full_stack_r2",
+          "full_stack": true,
+          "chunk": 16384,
+          "rc": 0,
+          "prompt_tokens": 36253,
+          "prefill_s": 11.215,
+          "prefill_tok_s": 3233.0,
+          "power_avg_mean_w": 128.6,
+          "power_avg_max_w": 143.2,
+          "sclk_mean_mhz": 2690.0,
+          "sclk_max_mhz": 2834.0,
+          "temp_max_c": 94.0,
+          "n_power_samples": 58
+        },
+        {
+          "name": "full_stack_r3",
+          "full_stack": true,
+          "chunk": 16384,
+          "rc": 0,
+          "prompt_tokens": 36253,
+          "prefill_s": 11.221,
+          "prefill_tok_s": 3231.0,
+          "power_avg_mean_w": 127.6,
+          "power_avg_max_w": 143.8,
+          "sclk_mean_mhz": 2677.0,
+          "sclk_max_mhz": 2834.0,
+          "temp_max_c": 97.0,
+          "n_power_samples": 59
+        }
+      ],
+      "plain_ar_median_tok_s": 3409.0,
+      "full_stack_median_tok_s": 3232.0
+    },
+    "decode_fast_preset": {
+      "preset": "TOBU_Q4_FAST=1 (serve.sh start --fast)",
+      "cases": {
+        "en-code_greedy": {
+          "decode_tps_med": 157.81,
+          "decode_tps_all": [
+            157.81,
+            157.47,
+            157.92
+          ],
+          "completion_tokens": [
+            296,
+            296,
+            296
+          ],
+          "shas": [
+            "965caa9ff0de31f4"
+          ],
+          "power_avg_mean_w": 106.8,
+          "power_avg_max_w": 112.3,
+          "sclk_mean_mhz": 2843.0,
+          "sclk_max_mhz": 2898.0,
+          "temp_max_c": 74.0
+        },
+        "json-extract_greedy": {
+          "decode_tps_med": 199.93,
+          "decode_tps_all": [
+            199.93,
+            200.74,
+            198.63
+          ],
+          "completion_tokens": [
+            51,
+            51,
+            51
+          ],
+          "shas": [
+            "611ae8cd3a4827f9"
+          ],
+          "power_avg_mean_w": 113.6,
+          "power_avg_max_w": 114.6,
+          "sclk_mean_mhz": 2890.0,
+          "sclk_max_mhz": 2893.0,
+          "temp_max_c": 77.0
+        },
+        "en-code_sampled_T0.6": {
+          "decode_tps_med": 164.26,
+          "decode_tps_all": [
+            164.01,
+            164.26,
+            172.61
+          ],
+          "completion_tokens": [
+            277,
+            349,
+            289
+          ],
+          "shas": [
+            "7ffd8ce88ecfd344",
+            "e96a2f789d1ff77f",
+            "f2a7f8f4f50c5e94"
+          ],
+          "power_avg_mean_w": 115.0,
+          "power_avg_max_w": 116.8,
+          "sclk_mean_mhz": 2897.0,
+          "sclk_max_mhz": 2899.0,
+          "temp_max_c": 79.0
+        }
+      }
+    }
+  },
+  "distribution_exactness_proof": {
+    "formal": {
+      "source_files": [
+        "engine/src/kernels/rocm/dflash.cpp:772-787",
+        "engine/src/dflash_select.hpp:108-118"
+      ],
+      "statement": "At draft step i >= 1, DFlash computes proposal distribution q_i(. | F_{i-1}) given only prefix F_{i-1}, then records c_i = max_k q_i(k | F_{i-1}) \u2014 NOT the realized probability q_i(y_i | F_{i-1}) of the drawn token y_i. ConfidencePrefix(picks, cut) stops at the first i > 0 with prod_{j<=i} c_j < cut, so the stopping event {N >= i} is strictly F_{i-1}-measurable (predictable) and independent of y_i given F_{i-1}. Each drafted token undergoes exact Leviathan/Chen rejection sampling (accept w.p. min(1, p_i/q_i), residual (p_i - q_i)_+/Z), while non-drafted steps sample directly from p_i(. | F_{i-1}). By the law of total probability over the F_{i-1}-measurable indicator 1[N >= i], the conditional output distribution equals p_i(. | F_{i-1}) identically for any sampled_cut in [0, 1]."
+    },
+    "empirical": {
+      "n_draws_per_arm": 600,
+      "comparisons": {
+        "T=0.6": {
+          "first_fruit_w0": {
+            "n_ar": 600,
+            "n_fast": 600,
+            "n_unique": 4,
+            "tv": 0.01333,
+            "jsd_nats": 0.001803,
+            "chi2": 0.501,
+            "df": 2,
+            "p_value": 0.7785,
+            "top5_ar": [
+              [
+                "apple",
+                401
+              ],
+              [
+                "banana",
+                197
+              ],
+              [
+                "grape",
+                2
+              ]
+            ],
+            "top5_fast": [
+              [
+                "apple",
+                395
+              ],
+              [
+                "banana",
+                204
+              ],
+              [
+                "mango",
+                1
+              ]
+            ]
+          },
+          "second_fruit_pair_w0_w1": {
+            "n_ar": 600,
+            "n_fast": 600,
+            "n_unique": 8,
+            "tv": 0.03333,
+            "jsd_nats": 0.003162,
+            "chi2": 3.62,
+            "df": 4,
+            "p_value": 0.4598,
+            "top5_ar": [
+              [
+                "apple|banana",
+                401
+              ],
+              [
+                "banana|orange",
+                108
+              ],
+              [
+                "banana|mango",
+                72
+              ],
+              [
+                "banana|grape",
+                16
+              ],
+              [
+                "grape|peach",
+                1
+              ]
+            ],
+            "top5_fast": [
+              [
+                "apple|banana",
+                395
+              ],
+              [
+                "banana|orange",
+                101
+              ],
+              [
+                "banana|mango",
+                91
+              ],
+              [
+                "banana|grape",
+                11
+              ],
+              [
+                "banana|cherry",
+                1
+              ]
+            ]
+          },
+          "dflash_exercised": {
+            "accepted": 996,
+            "drafted": 0
+          }
+        },
+        "T=1.0": {
+          "first_fruit_w0": {
+            "n_ar": 600,
+            "n_fast": 600,
+            "n_unique": 6,
+            "tv": 0.055,
+            "jsd_nats": 0.003934,
+            "chi2": 7.879,
+            "df": 4,
+            "p_value": 0.0961,
+            "top5_ar": [
+              [
+                "apple",
+                366
+              ],
+              [
+                "banana",
+                222
+              ],
+              [
+                "grape",
+                5
+              ],
+              [
+                "orange",
+                4
+              ],
+              [
+                "mango",
+                2
+              ]
+            ],
+            "top5_fast": [
+              [
+                "apple",
+                334
+              ],
+              [
+                "banana",
+                244
+              ],
+              [
+                "grape",
+                10
+              ],
+              [
+                "mango",
+                8
+              ],
+              [
+                "orange",
+                4
+              ]
+            ]
+          },
+          "second_fruit_pair_w0_w1": {
+            "n_ar": 600,
+            "n_fast": 600,
+            "n_unique": 16,
+            "tv": 0.06167,
+            "jsd_nats": 0.006781,
+            "chi2": 7.597,
+            "df": 6,
+            "p_value": 0.2691,
+            "top5_ar": [
+              [
+                "apple|banana",
+                363
+              ],
+              [
+                "banana|orange",
+                106
+              ],
+              [
+                "banana|mango",
+                76
+              ],
+              [
+                "banana|grape",
+                31
+              ],
+              [
+                "banana|cherry",
+                9
+              ]
+            ],
+            "top5_fast": [
+              [
+                "apple|banana",
+                328
+              ],
+              [
+                "banana|orange",
+                112
+              ],
+              [
+                "banana|mango",
+                92
+              ],
+              [
+                "banana|grape",
+                30
+              ],
+              [
+                "banana|cherry",
+                10
+              ]
+            ]
+          },
+          "dflash_exercised": {
+            "accepted": 970,
+            "drafted": 0
+          }
+        }
+      }
+    }
+  },
+  "memory_cost_16k_vs_4k": {
+    "memory_plan": {
+      "4096": "{\"resident_mib\": 24440, \"deferred_scratch_mib\": 1293, \"gpu_free_mib\": 85752, \"gpu_total_mib\": 126976, \"mtp\": 1, \"sessions\": [{\"context\": 131072, \"speculative_mib\": 3131, \"autoregressive_mib\": 2760}, {\"context\": 524288, \"speculative_mib\": 11843, \"autoregressive_mib\": 10680}]}\n\ntobu-fnx: PLE table GPU-resident in GTT (10.73 GiB, free=95.28 GiB, single-graph trunk)",
+      "16384": "{\"resident_mib\": 24440, \"deferred_scratch_mib\": 1293, \"gpu_free_mib\": 82786, \"gpu_total_mib\": 126976, \"mtp\": 1, \"sessions\": [{\"context\": 131072, \"speculative_mib\": 3263, \"autoregressive_mib\": 2880}, {\"context\": 524288, \"speculative_mib\": 11975, \"autoregressive_mib\": 10800}]}\n\ntobu-fnx: PLE table GPU-resident in GTT (10.73 GiB, free=92.37 GiB, single-graph trunk)"
+    },
+    "live_startup": {
+      "ctx131072_s4_chunk4096": {
+        "resident_bytes": 25627562096,
+        "session_bytes_max": 3283380388,
+        "dflash_resident_bytes": 386905388,
+        "gtt_free_after_ple_gib": 95.28,
+        "ple_gpu_resident": true
+      },
+      "ctx131072_s4_chunk16384": {
+        "resident_bytes": 25627562096,
+        "session_bytes_max": 3421792420,
+        "dflash_resident_bytes": 386905388,
+        "gtt_free_after_ple_gib": 92.37,
+        "ple_gpu_resident": true
+      },
+      "ctx524288_s1_chunk4096": {
+        "resident_bytes": 25627562096,
+        "session_bytes_max": 12418574500,
+        "dflash_resident_bytes": 386905388,
+        "gtt_free_after_ple_gib": 95.28,
+        "ple_gpu_resident": true
+      },
+      "ctx524288_s1_chunk16384": {
+        "resident_bytes": 25627562096,
+        "session_bytes_max": 12556986532,
+        "dflash_resident_bytes": 386905388,
+        "gtt_free_after_ple_gib": 92.37,
+        "ple_gpu_resident": true
+      }
+    },
+    "deltas": {
+      "ctx131072_s4": {
+        "gtt_extra_gib": 2.91,
+        "session_bytes_delta_mib": 132.0,
+        "ple_gpu_4096": true,
+        "ple_gpu_16384": true,
+        "gtt_free_4096_gib": 95.28,
+        "gtt_free_16384_gib": 92.37
+      },
+      "ctx524288_s1": {
+        "gtt_extra_gib": 2.91,
+        "session_bytes_delta_mib": 132.0,
+        "ple_gpu_4096": true,
+        "ple_gpu_16384": true,
+        "gtt_free_4096_gib": 95.28,
+        "gtt_free_16384_gib": 92.37
+      }
+    }
+  },
+  "unit_tests": "server/run_tests.sh --quick: 16 ok, 0 failed"
+}

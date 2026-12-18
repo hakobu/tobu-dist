@@ -42,7 +42,10 @@ std::uint32_t PrefillChunkTokens() {
   static const std::uint32_t v = [] {
     const char* e = std::getenv("TOBU_FNX_PREFILL_CHUNK");
     const long n = e ? std::strtol(e, nullptr, 10) : 0;
-    return (n >= 1024 && n <= 16384 && n % 1024 == 0) ? static_cast<std::uint32_t>(n) : kPrefillChunkDefault;
+    if (n >= 1024 && n <= 16384 && n % 1024 == 0)
+      return static_cast<std::uint32_t>(n);
+    const char* fast = std::getenv("TOBU_Q4_FAST");
+    return (fast != nullptr && fast[0] == '1') ? 16384U : kPrefillChunkDefault;
   }();
   return v;
 }

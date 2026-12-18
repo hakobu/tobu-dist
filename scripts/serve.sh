@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # Start/stop the tobu server (Qwen4-35B-A3B on gfx1151, engine in a container via scripts/run-fnx.sh).
 #
-#   scripts/serve.sh start | stop | status
+#   scripts/serve.sh start [--fast] | stop | status
 #
 # Environment (defaults in brackets):
+#   TOBU_Q4_FAST   opt-in distribution-exact fast preset (0 [default, exact] | 1, or pass --fast):
+#                  sets TOBU_FNX_PREFILL_CHUNK=16384 (bit-exact greedy, +~6% long-context prefill,
+#                  ~2.9 GiB extra GTT scratch) and TOBU_FNX_DFLASH_SAMPLED_CUT=0.25 (exact
+#                  distribution-preserving speculative sampling, faster unseeded sampled decode).
 #   TOBU_GGUF      first shard of the model [$HOME/models/Qwen4-35B-A3B-UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf]
 #   TOBU_MTP       MTP draft head [$HOME/models/Qwen4-35B-A3B-UD-Q4_K_XL/mtp-Qwen4-35B-A3B-Q8_0.gguf];
 #                  missing file -> start without MTP (slower, same output)
@@ -28,11 +32,28 @@ if [ -z "${TOBU_FNX_MMPROJ+x}" ] && [ -f "$MODEL_DIR_DEFAULT/mmproj-BF16.gguf" ]
   export TOBU_FNX_MMPROJ=$MODEL_DIR_DEFAULT/mmproj-BF16.gguf
 fi
 
-# Production Qwen4-35B-A3B speculative decoding & prefix-cache defaults (all lossless / bit-exact).
+# Parse optional --fast anywhere on the command line (e.g. `serve.sh start --fast` or `serve.sh --fast start`).
+CMD=""
+for arg in "$@"; do
+  case "$arg" in
+    --fast) export TOBU_Q4_FAST=1 ;;
+    *) [ -z "$CMD" ] && CMD="$arg" || { echo "usage: $0 start [--fast]|stop|status" >&2; exit 2; } ;;
+  esac
+done
+CMD=${CMD:-status}
+export TOBU_Q4_FAST=${TOBU_Q4_FAST:-0}
+
+# Production Qwen4-35B-A3B speculative decoding & prefix-cache defaults (all lossless / distribution-exact).
 export TOBU_FNX_PLE_GPU=${TOBU_FNX_PLE_GPU:-1}
 export TOBU_FNX_SAVE_BORROWED=${TOBU_FNX_SAVE_BORROWED:-1}
 export TOBU_FNX_XSTORE_TOKENS=${TOBU_FNX_XSTORE_TOKENS:-0}
-export TOBU_FNX_PREFILL_CHUNK=${TOBU_FNX_PREFILL_CHUNK:-4096}
+if [ "$TOBU_Q4_FAST" = "1" ]; then
+  export TOBU_FNX_PREFILL_CHUNK=${TOBU_FNX_PREFILL_CHUNK:-16384}
+  export TOBU_FNX_DFLASH_SAMPLED_CUT=${TOBU_FNX_DFLASH_SAMPLED_CUT:-0.25}
+else
+  export TOBU_FNX_PREFILL_CHUNK=${TOBU_FNX_PREFILL_CHUNK:-4096}
+  export TOBU_FNX_DFLASH_SAMPLED_CUT=${TOBU_FNX_DFLASH_SAMPLED_CUT:-0.65}
+fi
 export TOBU_FNX_POSTDECODE_CP=${TOBU_FNX_POSTDECODE_CP:-1}
 export TOBU_FNX_AUTO_TOOLS_CP=${TOBU_FNX_AUTO_TOOLS_CP:-1}
 export TOBU_FNX_MSG_CP=${TOBU_FNX_MSG_CP:-1}
@@ -43,7 +64,6 @@ export TOBU_FNX_ASYNC_MTP_KV=${TOBU_FNX_ASYNC_MTP_KV:-1}
 export TOBU_FNX_DFLASH_MODE=${TOBU_FNX_DFLASH_MODE:-auto}
 export TOBU_FNX_DFLASH_CUT=${TOBU_FNX_DFLASH_CUT:-0.40}
 export TOBU_FNX_DFLASH_SAMPLED=${TOBU_FNX_DFLASH_SAMPLED:-1}
-export TOBU_FNX_DFLASH_SAMPLED_CUT=${TOBU_FNX_DFLASH_SAMPLED_CUT:-0.65}
 export TOBU_FNX_DFLASH_MIN_TOKENS=${TOBU_FNX_DFLASH_MIN_TOKENS:-3.0}
 export TOBU_FNX_MTP_SAMPLED_GATE=${TOBU_FNX_MTP_SAMPLED_GATE:-0.95}
 export TOBU_FNX_MTP_SAMPLED_WEAK_DROP=${TOBU_FNX_MTP_SAMPLED_WEAK_DROP:-0.55}
@@ -78,7 +98,7 @@ except Exception:
 
 engine_containers() { "$DOCKER" ps -q --filter "label=$TOBU_DOCKER_LABEL" 2>/dev/null; }
 
-case "${1:-status}" in
+case "$CMD" in
   start)
     if running; then echo "already running (PID $(cat "$PID"), http://$URL_HOST:$PORT)"; exit 0; fi
     [ -f "$TOBU_GGUF" ] || { echo "model not found: $TOBU_GGUF (set TOBU_GGUF)" >&2; exit 1; }
@@ -135,5 +155,5 @@ case "${1:-status}" in
       echo "not running"; exit 3
     fi ;;
   *)
-    echo "usage: $0 start|stop|status" >&2; exit 2 ;;
+    echo "usage: $0 start [--fast]|stop|status" >&2; exit 2 ;;
 esac
