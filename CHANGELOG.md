@@ -9,6 +9,7 @@
 - **Verification & receipts:**
   - Added `results/2026-12-qwen4-35b-a3b/q4-fast-preset-receipt.json` with 85 W greedy & unseeded sampled benchmarks, 120 W side-by-side comparison, formal F_{i-1}-measurable proof + empirical N=600/arm chi-square verification (`p = 0.10–0.78`), and `--memory 131072,524288` GTT deltas.
   - `server/run_tests.sh --quick`: 16/16 passed.
+  - Binary rebuilt in the published `tobu-build:gfx1151` image (ICU 74).
 
 ## v0.9.0 — Qwen4-35B-A3B edition (2026-12-16)
 

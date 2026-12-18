@@ -56,7 +56,7 @@ DFLASH_ENTRY="MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf 641fb7844ce537112ac48b6a73d24dc
 MMPROJ_ENTRY="mmproj-BF16.gguf db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"
 QWEN_LICENSE=https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/3260a77d6f04ad2a5b227b1915b6a1d148140fad/LICENSE
 # Release binary checksum (reproducible engine/build.sh output; pin to final release tag binary before publishing).
-BIN_SHA256=${TOBU_BIN_SHA256:-f8179fb4e5a5660590b6851c1e9d2815034541ad047ccd5ec69ee75465175bbf}
+BIN_SHA256=${TOBU_BIN_SHA256:-5e0c0e6f3160cd084a68add1d63e1e795f78b08584ab15c9cdec9027d572ac41}
 
 START=1; BUILD=0; WITH_DFLASH=1; WITH_VISION=1
 for a in "$@"; do
