@@ -1,0 +1,67 @@
+{
+  "schema": "tobu-engine/1",
+  "edition": "qwen4-35b-a3b-gfx1151",
+  "model_id": "qwen4-35b-a3b",
+  "aliases": ["qwen4", "q4-35b", "tobu-q4-35b"],
+  "display_name": "Qwen4-35B-A3B (UD-Q4_K_XL, DFlash2 auto + MTP + SuffixDecoding)",
+  "status": "available",
+  "license": {
+    "engine": "Apache-2.0",
+    "weights": "Apache-2.0",
+    "weights_url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/3260a77d6f04ad2a5b227b1915b6a1d148140fad/LICENSE"
+  },
+  "hardware": {
+    "gpu_arch": "gfx1151",
+    "boxes": 1,
+    "link": "none",
+    "min_memory_gib": 64,
+    "recommended_memory_gib": 128,
+    "disk_gib": 42
+  },
+  "engine": {
+    "runtime": "tobu-server",
+    "binary": "tobu-q4-35b",
+    "build": "engine/build.sh",
+    "release": {
+      "repo": "hakobu/tobu-dist",
+      "tag": "v0.9.0",
+      "asset": "tobu-q4-35b",
+      "sha256": "531375caf2cc4e09c96fcf02cbe510fec782f3a188e127f55ba6f3d0574291f6"
+    }
+  },
+  "weights": {
+    "hf_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+    "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+    "model_dir": "Qwen4-35B-A3B-UD-Q4_K_XL",
+    "files": [
+      {"path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", "sha256": "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6", "role": "model"},
+      {"path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4", "role": "shard"},
+      {"path": "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf", "sha256": "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6", "role": "mtp"},
+      {"path": "MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf", "sha256": "641fb7844ce537112ac48b6a73d24dc5069eddb206e8a4f9e2fe21511640546c", "role": "dflash", "optional": "dflash"},
+      {"path": "mmproj-BF16.gguf", "sha256": "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e", "role": "mmproj", "optional": "vision"}
+    ]
+  },
+  "serve": {
+    "server_engine": "q4-35b",
+    "args": ["--arm", "C"],
+    "port": 8080,
+    "internal_port": 18081,
+    "docker_label": "tobu=q4-35b",
+    "max_len": 131072,
+    "slots": 4,
+    "default_preset": "default",
+    "presets": {
+      "default": "presets/default.env",
+      "low-mem": "presets/low-mem.env"
+    }
+  },
+  "api": {
+    "openai": true,
+    "anthropic": true,
+    "tools": true,
+    "vision": "optional",
+    "reasoning_effort": ["off", "low", "medium", "high", "xhigh", "max"],
+    "prefix_cache": "ram+ssd",
+    "max_context": 524288
+  }
+}

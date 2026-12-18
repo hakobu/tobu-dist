@@ -1,0 +1,61 @@
+{
+  "schema": "tobu-engine/1",
+  "edition": "qwen38-flash-next-gfx1151",
+  "model_id": "qwen38-flash-next",
+  "aliases": ["qwen38", "flashnext", "tobu-fnx"],
+  "display_name": "Qwen3.8-Flash-Next (UD-IQ4_XS, MTP)",
+  "status": "source-only",
+  "status_note": "Same engine source as qwen4-35b-a3b (target tobu-fnx). No v0.9.0 release binary is pinned yet, so install.sh builds it from source; the v0.8.0 binary belongs to the v0.8.0 server and is not reused.",
+  "license": {
+    "engine": "Apache-2.0",
+    "weights": "Qwen license (see weights_url)",
+    "weights_url": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/812d96e10a0dd82b69d749e68693698cf6c36daa/LICENSE"
+  },
+  "hardware": {
+    "gpu_arch": "gfx1151",
+    "boxes": 1,
+    "link": "none",
+    "min_memory_gib": 100,
+    "recommended_memory_gib": 128,
+    "disk_gib": 95
+  },
+  "engine": {
+    "runtime": "tobu-server",
+    "binary": "tobu-fnx",
+    "build": "engine/build.sh",
+    "release": null
+  },
+  "weights": {
+    "hf_repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
+    "revision": "766911a6b7369840a91dbcd95f9f997acaab6cd6",
+    "model_dir": "Qwen3.8-Flash-Next-UD-IQ4_XS",
+    "files": [
+      {"path": "UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf", "sha256": "5ce89370720f8bf90890f439361282104c1aa1482d4013bb9a50923e758e71a4", "role": "model"},
+      {"path": "UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00002-of-00003.gguf", "sha256": "577a38a2392b40ca2193cea502e1d92f60b8cd370675d308e0ec21885d9daaa7", "role": "shard"},
+      {"path": "UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00003-of-00003.gguf", "sha256": "d4634e6d84f0ebb0940be15c90d3790bf6464e3dea3a1cddc567dc0e83ad8833", "role": "shard"},
+      {"path": "MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf", "sha256": "5ff54097406a905cf3a724c709124ceb0e3e10235ee862298969e91c96fa96e6", "role": "mtp"}
+    ]
+  },
+  "serve": {
+    "server_engine": "flashnext",
+    "args": ["--arm", "C"],
+    "port": 8080,
+    "internal_port": 18082,
+    "docker_label": "tobu=fnx",
+    "max_len": 65536,
+    "slots": 4,
+    "default_preset": "default",
+    "presets": {
+      "default": "presets/default.env"
+    }
+  },
+  "api": {
+    "openai": true,
+    "anthropic": true,
+    "tools": true,
+    "vision": false,
+    "reasoning_effort": ["low", "medium"],
+    "prefix_cache": "ram+ssd",
+    "max_context": 262144
+  }
+}

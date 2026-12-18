@@ -1,0 +1,11 @@
+{
+  "schema": "tobu-registry/1",
+  "comment": "Editions shipped by tobu-dist. install.sh, scripts/serve.sh and the router read this file; details live in engines/<edition>/manifest.json. The first available edition named in default is installed when install.sh gets no --engine (backwards compatible with v0.9.0).",
+  "default": "qwen4-35b-a3b",
+  "editions": [
+    {"model_id": "qwen4-35b-a3b", "edition": "qwen4-35b-a3b-gfx1151", "status": "available"},
+    {"model_id": "qwen38-flash-next", "edition": "qwen38-flash-next-gfx1151", "status": "source-only"},
+    {"model_id": "deepseek-v4.1-flash-1214", "edition": "deepseek-v41-flash-1214-gfx1151-tp2", "status": "coming-soon"},
+    {"model_id": "mistral5-nano", "edition": "mistral5-nano-gfx1151", "status": "coming-soon"}
+  ]
+}

@@ -1,0 +1,61 @@
+{
+  "schema": "tobu-engine/1",
+  "edition": "mistral5-nano-gfx1151",
+  "model_id": "mistral5-nano",
+  "aliases": [
+    "nemochonk-nano",
+    "tobu-nemochonk"
+  ],
+  "display_name": "Mistral 5 Nano (NemoChonk-Nano-95B-A7B, MXFP4, MTP)",
+  "status": "coming-soon",
+  "status_note": "Engine and OpenAI server still in development; publication waits for the open-source status of the MTP head. Nothing is downloadable from here yet.",
+  "license": {
+    "engine": "Apache-2.0",
+    "weights": "TBD (license of the published checkpoint)",
+    "weights_url": null
+  },
+  "hardware": {
+    "gpu_arch": "gfx1151",
+    "boxes": 1,
+    "link": "none",
+    "min_memory_gib": null,
+    "recommended_memory_gib": 128,
+    "disk_gib": null
+  },
+  "engine": {
+    "runtime": "tobu-server",
+    "binary": "tobu-nemochonk",
+    "build": null,
+    "release": null
+  },
+  "weights": {
+    "format": "gguf-mxfp4",
+    "hf_repo": null,
+    "revision": null,
+    "model_dir": "NemoChonk-Nano-95B-A7B-MXFP4",
+    "files": []
+  },
+  "serve": {
+    "server_engine": "nemochonk",
+    "args": [],
+    "port": 8080,
+    "internal_port": 18083,
+    "docker_label": "tobu=nemochonk",
+    "max_len": 131072,
+    "slots": 4,
+    "default_preset": "default",
+    "presets": {
+      "default": null,
+      "fast": null
+    }
+  },
+  "api": {
+    "openai": true,
+    "anthropic": true,
+    "tools": true,
+    "vision": false,
+    "reasoning_effort": null,
+    "prefix_cache": "ram",
+    "max_context": null
+  }
+}

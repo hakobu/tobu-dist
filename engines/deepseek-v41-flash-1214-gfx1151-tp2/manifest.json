@@ -1,0 +1,79 @@
+{
+  "schema": "tobu-engine/1",
+  "edition": "deepseek-v41-flash-1214-gfx1151-tp2",
+  "model_id": "deepseek-v4.1-flash-1214",
+  "aliases": [
+    "ds41",
+    "deepseek-v41-flash",
+    "tobu-ds41"
+  ],
+  "display_name": "DeepSeek-V4.1-Flash-1214 (EXL3 2.92 bpw, tensor parallel over two boxes)",
+  "status": "coming-soon",
+  "status_note": "Engine not published yet. No binary, no weights pins, no serve scripts in this repo. Values below are the planned shape, not a promise.",
+  "license": {
+    "engine": "Apache-2.0",
+    "weights": "TBD (DeepSeek model license of the published checkpoint)",
+    "weights_url": null
+  },
+  "hardware": {
+    "gpu_arch": "gfx1151",
+    "boxes": 2,
+    "link": "usb4",
+    "link_note": "1 or 2 USB4 cables between the two boxes (thunderbolt-net); rank 0 serves HTTP, rank 1 is a worker.",
+    "min_memory_gib": 128,
+    "recommended_memory_gib": 128,
+    "disk_gib": null
+  },
+  "engine": {
+    "runtime": "native-openai",
+    "binary": "tobu-ds41",
+    "build": null,
+    "release": null
+  },
+  "weights": {
+    "format": "exl3",
+    "bpw": 2.92,
+    "hf_repo": null,
+    "revision": null,
+    "model_dir": "DeepSeek-V4.1-Flash-1214-EXL3-2.92bpw",
+    "files": []
+  },
+  "serve": {
+    "server_engine": null,
+    "args": [],
+    "port": 8080,
+    "internal_port": 18089,
+    "docker_label": "tobu=ds41",
+    "max_len": 262144,
+    "slots": 1,
+    "default_preset": "turbo-ram",
+    "presets": {
+      "turbo-ram": null,
+      "parity": null,
+      "ultra-ram": null
+    },
+    "ranks": [
+      {
+        "rank": 0,
+        "role": "head",
+        "unit": "tobu-engine@deepseek-v4.1-flash-1214.service"
+      },
+      {
+        "rank": 1,
+        "role": "worker",
+        "unit": "tobu-rank@deepseek-v4.1-flash-1214.service",
+        "host": "<peer-box>"
+      }
+    ]
+  },
+  "api": {
+    "openai": true,
+    "anthropic": false,
+    "anthropic_via_router": true,
+    "tools": true,
+    "vision": "optional",
+    "reasoning_effort": null,
+    "prefix_cache": "ram+ssd",
+    "max_context": null
+  }
+}
