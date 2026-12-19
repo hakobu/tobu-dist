@@ -149,6 +149,11 @@ void LaunchLinearBf16PairHipblas(hipblasHandle_t blas,
                                  float* out_a, float* out_b,
                                  int Ma, int Mb, int N, int K, hipStream_t stream);
 
+// Fused multi-column BF16 pair GEMV (e.g. ssm_alpha + ssm_beta in 1 launch, N=1..8, streaming aux=6)
+void LaunchLinearBf16PairMc(const uint16_t* Wa, int Ma, float* out_a,
+                            const uint16_t* Wb, int Mb, float* out_b,
+                            const float* X_f32, int N, int K, hipStream_t stream);
+
 // Embedding lookup (BF16 / Q8_0 / F32) -> F32 [n_tokens, n_embd]
 void LaunchEmbedLookup(const void* embd, GgmlType type, const int32_t* token_ids,
                        float* out, int n_tokens, int n_embd, hipStream_t stream);

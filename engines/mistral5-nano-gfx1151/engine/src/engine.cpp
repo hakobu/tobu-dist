@@ -1000,6 +1000,11 @@ void NemoEngine::RunGdpBlock(const DevLayer& l, const float* x, const BlockQ8_1*
                                    static_cast<int>(l.ssm_alpha.rows),
                                    static_cast<int>(l.ssm_beta.rows),
                                    n_tokens, cfg_.n_embd, stream_);
+    } else if (n_tokens >= 1 && n_tokens <= kTreeMaxRows &&
+               l.ssm_alpha.type == GgmlType::BF16 && l.ssm_beta.type == GgmlType::BF16) {
+      LaunchLinearBf16PairMc(static_cast<const uint16_t*>(l.ssm_alpha.ptr), static_cast<int>(l.ssm_alpha.rows), d_alpha_,
+                             static_cast<const uint16_t*>(l.ssm_beta.ptr), static_cast<int>(l.ssm_beta.rows), d_beta_,
+                             x, n_tokens, cfg_.n_embd, stream_);
     } else {
       RunLinear(l.ssm_alpha, x, xq, d_alpha_, n_tokens, false, xpq);
       RunLinear(l.ssm_beta,  x, xq, d_beta_,  n_tokens, false, xpq);
@@ -1692,6 +1697,43 @@ void NemoEngine::ForwardMtpBatch(const int32_t* next_ids_host, const float* h_pr
     return;
   }
 
+  // Overlap blk.40 Routed-MoE on moe_stream_ concurrently with MQA+DSA+SharedExpert (exact FP32 order!)
+  const bool mtp_overlap = (opts_.overlap_moe && l.has_moe && l.ffn_pre_exp_norm.ptr != nullptr &&
+                            moe_stream_ != nullptr && n_tokens <= kTreeMaxRows &&
+                            (compute_draft_tok || h_next_dev != nullptr));
+  if (mtp_overlap) {
+    LaunchRmsNorm(d_x_, static_cast<const float*>(l.ffn_pre_exp_norm.ptr), d_shortcut_, n_tokens, cfg_.n_embd, cfg_.rms_eps, stream_);
+    const PlanarActQ8* rpq = nullptr;
+    if (l.ffn_latent_down.pq8.w != nullptr || l.ffn_latent_down.piq4.w != nullptr) {
+      LaunchQuantizePlanarQ8(d_shortcut_, d_shortcut_pq8_, n_tokens, cfg_.n_embd, stream_);
+      rpq = &d_shortcut_pq8_;
+    }
+    (void)hipEventRecord(ev_moe_start_, stream_);
+    (void)hipStreamWaitEvent(moe_stream_, ev_moe_start_, 0);
+    RunRoutedMoe(l, d_shortcut_, nullptr, rpq, d_moe_out_, n_tokens, moe_stream_, false);
+    (void)hipEventRecord(ev_moe_done_, moe_stream_);
+
+    RunMqaDsaBlock(l, d_cur_, nullptr, nullptr, d_buf_a_, n_tokens, pos_start, fork);
+    LaunchAddInplace(d_x_, d_buf_a_, n_tokens * cfg_.n_embd, stream_);
+    LaunchRmsNorm(d_x_, static_cast<const float*>(l.ffn_norm.ptr), d_cur_, n_tokens, cfg_.n_embd, cfg_.rms_eps, stream_);
+    RunSharedExpert(l, d_cur_, nullptr, nullptr, d_buf_b_, n_tokens);
+    (void)hipStreamWaitEvent(stream_, ev_moe_done_, 0);
+    LaunchAddInplace(d_moe_out_, d_buf_b_, n_tokens * cfg_.n_embd, stream_);
+    LaunchAddInplace(d_x_, d_moe_out_, n_tokens * cfg_.n_embd, stream_);
+    if (h_next_dev != nullptr) {
+      LaunchRmsNorm(d_x_, static_cast<const float*>(l.nextn_shared_head_norm.ptr),
+                    h_next_dev, n_tokens, cfg_.n_embd, cfg_.rms_eps, stream_);
+    }
+    if (compute_draft_tok && out_draft_tok_host != nullptr && h_next_dev != nullptr) {
+      const DevTensor& draft_head = (output_draft_q4_.ptr != nullptr) ? output_draft_q4_ : output_;
+      RunLinear(draft_head, h_next_dev + static_cast<size_t>(n_tokens - 1) * cfg_.n_embd, nullptr, d_logits_, 1);
+      LaunchArgmax(d_logits_, d_argmax_vals_, d_argmax_ids_, d_argmax_, cfg_.n_vocab, stream_);
+      (void)hipMemcpyAsync(out_draft_tok_host, d_argmax_, sizeof(int32_t), hipMemcpyDeviceToHost, stream_);
+      (void)hipStreamSynchronize(stream_);
+    }
+    return;
+  }
+
   // Attention residual (populates blk.40 KV + DSA indexer cache at pos_start .. pos_start + n_tokens - 1!)
   RunMqaDsaBlock(l, d_cur_, nullptr, nullptr, d_buf_a_, n_tokens, pos_start, fork);
   (void)hipMemcpyAsync(d_shortcut_, d_x_, static_cast<size_t>(n_tokens) * cfg_.n_embd * sizeof(float),
@@ -1732,20 +1774,43 @@ void NemoEngine::ForwardMtpStepDev(const int32_t* d_tok_in, const float* h_prev_
   RunLinear(l.nextn_eh_proj, d_concat_, nullptr, d_x_, 1);
 
   LaunchRmsNorm(d_x_, static_cast<const float*>(l.attn_norm.ptr), d_cur_, 1, cfg_.n_embd, cfg_.rms_eps, stream_);
-  RunMqaDsaBlock(l, d_cur_, nullptr, nullptr, d_buf_a_, 1, pos);
-  (void)hipMemcpyAsync(d_shortcut_, d_x_, cfg_.n_embd * sizeof(float), hipMemcpyDeviceToDevice, stream_);
-  LaunchAddInplace(d_shortcut_, d_buf_a_, cfg_.n_embd, stream_);
+  if (opts_.overlap_moe && l.has_moe && l.ffn_pre_exp_norm.ptr != nullptr && moe_stream_ != nullptr) {
+    LaunchRmsNorm(d_x_, static_cast<const float*>(l.ffn_pre_exp_norm.ptr), d_shortcut_, 1, cfg_.n_embd, cfg_.rms_eps, stream_);
+    const PlanarActQ8* rpq = nullptr;
+    if (l.ffn_latent_down.pq8.w != nullptr || l.ffn_latent_down.piq4.w != nullptr) {
+      LaunchQuantizePlanarQ8(d_shortcut_, d_shortcut_pq8_, 1, cfg_.n_embd, stream_);
+      rpq = &d_shortcut_pq8_;
+    }
+    (void)hipEventRecord(ev_moe_start_, stream_);
+    (void)hipStreamWaitEvent(moe_stream_, ev_moe_start_, 0);
+    RunRoutedMoe(l, d_shortcut_, nullptr, rpq, d_moe_out_, 1, moe_stream_, false);
+    (void)hipEventRecord(ev_moe_done_, moe_stream_);
 
-  LaunchRmsNorm(d_shortcut_, static_cast<const float*>(l.ffn_norm.ptr), d_cur_, 1, cfg_.n_embd, cfg_.rms_eps, stream_);
-  const float* routed_ptr = d_cur_;
-  if (l.ffn_pre_exp_norm.ptr != nullptr) {
-    LaunchRmsNorm(d_x_, static_cast<const float*>(l.ffn_pre_exp_norm.ptr), d_x_, 1, cfg_.n_embd, cfg_.rms_eps, stream_);
-    routed_ptr = d_x_;
+    RunMqaDsaBlock(l, d_cur_, nullptr, nullptr, d_buf_a_, 1, pos);
+    LaunchAddInplace(d_x_, d_buf_a_, cfg_.n_embd, stream_);
+    LaunchRmsNorm(d_x_, static_cast<const float*>(l.ffn_norm.ptr), d_cur_, 1, cfg_.n_embd, cfg_.rms_eps, stream_);
+    RunSharedExpert(l, d_cur_, nullptr, nullptr, d_buf_b_, 1);
+    (void)hipStreamWaitEvent(stream_, ev_moe_done_, 0);
+    LaunchAddInplace(d_moe_out_, d_buf_b_, cfg_.n_embd, stream_);
+    LaunchAddInplace(d_x_, d_moe_out_, cfg_.n_embd, stream_);
+    LaunchRmsNorm(d_x_, static_cast<const float*>(l.nextn_shared_head_norm.ptr),
+                  h_next_dev, 1, cfg_.n_embd, cfg_.rms_eps, stream_);
+  } else {
+    RunMqaDsaBlock(l, d_cur_, nullptr, nullptr, d_buf_a_, 1, pos);
+    (void)hipMemcpyAsync(d_shortcut_, d_x_, cfg_.n_embd * sizeof(float), hipMemcpyDeviceToDevice, stream_);
+    LaunchAddInplace(d_shortcut_, d_buf_a_, cfg_.n_embd, stream_);
+
+    LaunchRmsNorm(d_shortcut_, static_cast<const float*>(l.ffn_norm.ptr), d_cur_, 1, cfg_.n_embd, cfg_.rms_eps, stream_);
+    const float* routed_ptr = d_cur_;
+    if (l.ffn_pre_exp_norm.ptr != nullptr) {
+      LaunchRmsNorm(d_x_, static_cast<const float*>(l.ffn_pre_exp_norm.ptr), d_x_, 1, cfg_.n_embd, cfg_.rms_eps, stream_);
+      routed_ptr = d_x_;
+    }
+    RunMoeBlock(l, d_cur_, nullptr, nullptr, routed_ptr, nullptr, nullptr, d_moe_out_, 1);
+    LaunchAddInplace(d_shortcut_, d_moe_out_, cfg_.n_embd, stream_);
+    LaunchRmsNorm(d_shortcut_, static_cast<const float*>(l.nextn_shared_head_norm.ptr),
+                  h_next_dev, 1, cfg_.n_embd, cfg_.rms_eps, stream_);
   }
-  RunMoeBlock(l, d_cur_, nullptr, nullptr, routed_ptr, nullptr, nullptr, d_moe_out_, 1);
-  LaunchAddInplace(d_shortcut_, d_moe_out_, cfg_.n_embd, stream_);
-  LaunchRmsNorm(d_shortcut_, static_cast<const float*>(l.nextn_shared_head_norm.ptr),
-                h_next_dev, 1, cfg_.n_embd, cfg_.rms_eps, stream_);
 
   static const int draft_prefix = []() {
     const char* v = std::getenv("TOBU_NEMO_DRAFT_PREFIX");
