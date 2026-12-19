@@ -100,6 +100,25 @@ verified against plain AR over `N=600` unseeded draws/arm at `T=0.6` and `T=1.0`
 | Unseeded sampled decode `en-code` (`T=0.6` / `T=0.7 pp=1.5` / `T=1.0`) | 160.6 / 167.8 / 150.9 tok/s | up to **163.5 / 167.8 / 158.1 tok/s** | exact distribution (`p = 0.10–0.78`) |
 | Memory footprint (`--memory 131072,524288`, GTT) | baseline (`PLE` GPU-resident) | **+2.90 GiB** shared scratch + **+132 MiB/slot** (`PLE` stays GPU-resident) | verified at 131K×4 and 524K×1 |
 
+### `v0.9.2` prefill kernel speedup (120 W / ~132–140 W sustained prefill, bit-exact)
+
+`v0.9.2` adds three bit-exact `gfx1151` prefill optimizations (`HcMix` `kRowGroup=32` for `hidden=2048`, wide `MtpBody`
+prefill for `n >= 96`, and `128×128` row-first `W8A8` tiles for `HcDown` / narrow W8A8 projections). Side-by-side CLI
+comparison vs `v0.9.1` on the same Strix Halo box at the **120 W profile** (measured sustained `power1_average`: 73–78 W
+on `cold-4k`, 102–104 W on `ctx-8k`, 132–137 W on `ctx-32k`, 139–140 W on `ctx-100k`;
+[`q4-v092-prefill-receipt.json`](results/2026-12-qwen4-35b-a3b/q4-v092-prefill-receipt.json)):
+
+| prompt / mode (120 W profile, CLI, bit-exact greedy) | `v0.9.1` | **`v0.9.2`** | gain | exactness |
+|---|---:|---:|---:|---|
+| `cold-4k` (4,096 tok, `exact` `chunk=4096` + MTP) | 3,266 tok/s | **3,426 tok/s** | +4.9 % (−58 ms) | bit-identical SHA-256 |
+| `ctx-8k` (8,715 tok, `exact` `chunk=4096` + MTP) | 3,147 tok/s | **3,344 tok/s** | +6.3 % (−164 ms) | bit-identical SHA-256 |
+| `ctx-32k` (36,264 tok, `exact` `chunk=4096` + MTP) | 3,052 tok/s | **3,235 tok/s** | +6.0 % (−671 ms) | bit-identical SHA-256 |
+| `ctx-100k` (108,686 tok, `exact` `chunk=4096` + MTP) | 2,859 tok/s | **3,014 tok/s** | +5.4 % (−1,950 ms) | bit-identical SHA-256 |
+| `ctx-8k` (8,715 tok, `--fast` `chunk=16384` + MTP) | 3,261 tok/s | **3,483 tok/s** | +6.8 % (−170 ms) | bit-identical SHA-256 |
+| `ctx-32k` (36,264 tok, `--fast` `chunk=16384` + MTP) | 3,185 tok/s | **3,396 tok/s** | +6.6 % (−707 ms) | bit-identical SHA-256 |
+| `ctx-100k` (108,686 tok, `--fast` `chunk=16384` + MTP) | 2,982 tok/s | **3,150 tok/s** | +5.6 % (−1,932 ms) | bit-identical SHA-256 |
+| `ctx-32k` (36,264 tok, AR-only `chunk=4096`) | 3,181 tok/s | **3,345 tok/s** | +5.2 % (−558 ms) | bit-identical SHA-256 |
+
 For raw JSON logs, settings, and earlier Qwen3.8-Flash-Next reference measurements, see [`results/README.md`](results/README.md).
 
 ### Honest limits

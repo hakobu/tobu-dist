@@ -147,6 +147,14 @@ bool WidePrefill(std::uint32_t rows) {
   return prefill_phase && rows > kVecBatch;
 }
 
+bool FastMtpWidePrefill() noexcept {
+  static const bool on = [] {
+    const char* e = std::getenv("TOBU_FNX_MTP_WIDE");
+    return e == nullptr || e[0] != '0';
+  }();
+  return on;
+}
+
 /// Whether mmq's Q8_1 rows of width k carry no padding, so a producer's
 /// contiguous element order is the layout.
 bool UnpaddedQ8(std::uint32_t k) {
@@ -7208,13 +7216,29 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
               stream_);
   if (trace && !copy_trace(s_.mtp_h + final_row, trace->normalized_hidden))
     return false;
+  const bool fast_mtp = FastMtpWidePrefill() && n >= 96 &&
+                        n <= options_.max_batch && !token && !candidates &&
+                        trace == nullptr && teach_sink == nullptr;
+  PrefillPhase mtp_phase(fast_mtp || prefill_phase);
   // These projections determine persistent draft KV. Use the same row-wise
   // activation quantization and reduction for prompt chunks and decode;
   // changing between F16 GEMM and Q8 GEMV changes sampled replay after reuse.
-  if (!DenseBatch(l.nextn_fc_embedding, s_.mtp_embd, s_.mtp_eproj, n,
-                  error_msg) ||
-      !DenseBatch(l.nextn_fc_hidden, s_.mtp_h, s_.mtp_res, n * c.hc_count,
-                  error_msg)) {
+  if (fast_mtp) {
+    if (!Dense(l.nextn_fc_embedding, s_.mtp_embd, s_.mtp_eproj, n, error_msg))
+      return false;
+    for (std::uint32_t s = 0; s < c.hc_count; ++s) {
+      const auto in_off =
+          static_cast<std::size_t>(s) * n * l.nextn_fc_hidden.cols;
+      const auto out_off =
+          static_cast<std::size_t>(s) * n * l.nextn_fc_hidden.rows;
+      if (!Dense(l.nextn_fc_hidden, s_.mtp_h + in_off, s_.mtp_res + out_off, n,
+                 error_msg))
+        return false;
+    }
+  } else if (!DenseBatch(l.nextn_fc_embedding, s_.mtp_embd, s_.mtp_eproj, n,
+                         error_msg) ||
+             !DenseBatch(l.nextn_fc_hidden, s_.mtp_h, s_.mtp_res,
+                         n * c.hc_count, error_msg)) {
     return false;
   }
   MtpAddEmbedding(s_.mtp_eproj, s_.mtp_res, n, c.hidden_size, c.hc_count,
@@ -7245,8 +7269,11 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
           ? n - 2
           : (last_only && n >= 224 ? (n - 96) / 128 * 128 : 0U);
   const bool cache_only = kv_only && !l.attn_qkv.empty();
-  if (!HcMixBatch(l.hc_attn, s_.mtp_res, false, s_.mixed,
-                  cache_only ? nullptr : s_.inject, n, error_msg)) {
+  if (!(fast_mtp ? HcMix(l.hc_attn, s_.mtp_res, false, s_.mixed,
+                         cache_only ? nullptr : s_.inject, n, error_msg)
+                 : HcMixBatch(l.hc_attn, s_.mtp_res, false, s_.mixed,
+                              cache_only ? nullptr : s_.inject, n,
+                              error_msg))) {
     return false;
   }
   if (cache_only) {
@@ -7258,7 +7285,8 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
     kv.data = static_cast<std::uint8_t*>(kv.data) +
               std::size_t{2} * c.AttentionQDim() * layout.RowBytes();
     kv.rows = 2 * c.AttentionKvDim();
-    if (!DenseBatch(kv, s_.mixed, s_.qg, n, error_msg) ||
+    if (!(fast_mtp ? Dense(kv, s_.mixed, s_.qg, n, error_msg)
+                   : DenseBatch(kv, s_.mixed, s_.qg, n, error_msg)) ||
         !PrepareAttention(s_.qg, kv.rows, nullptr, l.attn_k_norm.f32(), nullptr,
                           nullptr, attn.k_cache, attn.v_cache, n, 0,
                           c.num_kv_heads, c.head_dim, c.rotary_dim,
@@ -7269,7 +7297,8 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
     }
     const auto capacity =
         IndexerCapacity(c, options_.max_batch, session.max_context_);
-    if (!DenseBatch(l.indexer_k, s_.mixed, s_.ik, n, error_msg))
+    if (!(fast_mtp ? Dense(l.indexer_k, s_.mixed, s_.ik, n, error_msg)
+                   : DenseBatch(l.indexer_k, s_.mixed, s_.ik, n, error_msg)))
       return false;
     StoreRows(s_.ik, attn.index_k, n, c.indexer_head_dim,
               &session.control_->mtp_position, capacity, stream_);
@@ -7282,19 +7311,22 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
     }
     return true;
   }
-  if (!l.attn_qkv.empty()) {
-    if (!DenseBatch(l.attn_qkv, s_.mixed, s_.qg, n, error_msg))
+  const bool mtp_fused_attn = fast_mtp && !l.attn_qkv.empty();
+  if (!mtp_fused_attn) {
+    if (!l.attn_qkv.empty()) {
+      if (!DenseBatch(l.attn_qkv, s_.mixed, s_.qg, n, error_msg))
+        return false;
+    } else if (!DenseBatch(l.attn_q, s_.mixed, s_.qg, n, error_msg) ||
+               !DenseBatch(l.attn_k, s_.mixed, s_.k, n, error_msg) ||
+               !DenseBatch(l.attn_v, s_.mixed, s_.v, n, error_msg)) {
       return false;
-  } else if (!DenseBatch(l.attn_q, s_.mixed, s_.qg, n, error_msg) ||
-             !DenseBatch(l.attn_k, s_.mixed, s_.k, n, error_msg) ||
-             !DenseBatch(l.attn_v, s_.mixed, s_.v, n, error_msg)) {
-    return false;
+    }
   }
   if (!Attention(l, attn, s_.mixed, s_.block_out, n,
                  &session.control_->mtp_position, &session.control_->mtp_blocks,
                  pos, pool_grid, session.max_context_,
-                 pos + n > c.indexer_top_k, error_msg, last_only, true,
-                 skipped == 0)) {
+                 pos + n > c.indexer_top_k, error_msg, last_only,
+                 !mtp_fused_attn, skipped == 0)) {
     return false;
   }
   struct RestoreScratch {

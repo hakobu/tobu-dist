@@ -1,0 +1,31 @@
+{
+  "date": "2026-12-19",
+  "release": "v0.9.2",
+  "hardware": "AMD Ryzen AI Max+ 395, Radeon 8060S (gfx1151), 128 GB unified memory, ROCm 10.1 (tobu-build:gfx1151, ICU 74)",
+  "power_profile": "120 W / high-power profile (measured prefill power1_average: 73–78 W on cold-4k, 102–104 W on ctx-8k, 132–137 W on ctx-32k, 139–140 W on ctx-100k)",
+  "model": {
+    "main": "Qwen4-35B-A3B-UD-Q4_K_XL",
+    "mtp": "mtp-Qwen4-35B-A3B-unsloth-dec7-Q8_0.gguf",
+    "dflash": "Qwen4-35B-A3B-DFlash2-Q8_0.gguf"
+  },
+  "optimizations": [
+    "HcMixF16Gemm: full 32-row-tile grouping (kRowGroup=32) for hidden=2048 so each 128-token slab's 2 MiB contiguous xn stays resident in L2/Infinity Cache across all 32 row tiles.",
+    "MtpBody: wide F16/W8A8 prefill path (n >= 96, opt-out via TOBU_FNX_MTP_WIDE=0) matching trunk wide GEMMs during prompt prefill while preserving exact verified greedy output.",
+    "HcDownF16Gemm & narrow W8A8Gemm (m <= 512, m % 128 == 0, tiled >= 1024): W8A8BlockedWmmaGEMMKernel<128, 128, 2, 4, 2, kHcDown, true> (row-first 128x128 tiles halve activation reloads and share each 128-token slab back-to-back in L2).",
+    "HcCombineVec4Kernel / HcCombineMoeF16Kernel: __launch_bounds__(256), __restrict__ pointer qualifiers, and coalesced 64-bit uint2 F16 stores."
+  ],
+  "exactness": "11/11 A/B pairs bit-identical greedy token SHA-256 vs v0.9.1 across cold-4k, ctx-8k, ctx-32k, ctx-100k (chunk=4096, --fast chunk=16384, AR, MTP, and DFlash2+MTP).",
+  "ab_vs_v091": [
+    {"cfg": "exact_4k_mtp", "prompt": "cold-4k",  "tokens": 4096,   "v091_pf_ms": 1254.0,  "v091_pf_tps": 3266, "v091_tg_tps": 115.92, "v091_w": 78.2,  "v092_pf_ms": 1196.0,  "v092_pf_tps": 3426, "v092_tg_tps": 116.17, "v092_w": 72.7,  "delta_ms": -58.0,   "gain_pct": 4.90, "sha256_exact": true, "sha256": "5f22088b27f9f26b"},
+    {"cfg": "exact_4k_mtp", "prompt": "ctx-8k",   "tokens": 8715,   "v091_pf_ms": 2770.0,  "v091_pf_tps": 3147, "v091_tg_tps": 124.08, "v091_w": 103.0, "v092_pf_ms": 2606.0,  "v092_pf_tps": 3344, "v092_tg_tps": 124.23, "v092_w": 102.1, "delta_ms": -164.0,  "gain_pct": 6.26, "sha256_exact": true, "sha256": "a7b709c464bc754e"},
+    {"cfg": "exact_4k_mtp", "prompt": "ctx-32k",  "tokens": 36264,  "v091_pf_ms": 11881.0, "v091_pf_tps": 3052, "v091_tg_tps": 191.78, "v091_w": 131.6, "v092_pf_ms": 11210.0, "v092_pf_tps": 3235, "v092_tg_tps": 192.03, "v092_w": 135.4, "delta_ms": -671.0,  "gain_pct": 6.00, "sha256_exact": true, "sha256": "b5164ec450d8415e"},
+    {"cfg": "exact_4k_mtp", "prompt": "ctx-100k", "tokens": 108686, "v091_pf_ms": 38016.0, "v091_pf_tps": 2859, "v091_tg_tps": 194.56, "v091_w": 138.6, "v092_pf_ms": 36066.0, "v092_pf_tps": 3014, "v092_tg_tps": 194.76, "v092_w": 140.0, "delta_ms": -1950.0, "gain_pct": 5.42, "sha256_exact": true, "sha256": "7cf7af6438312685"},
+    {"cfg": "fast_16k_mtp", "prompt": "cold-4k",  "tokens": 4096,   "v091_pf_ms": 1261.0,  "v091_pf_tps": 3249, "v091_tg_tps": 116.12, "v091_w": 75.1,  "v092_pf_ms": 1179.0,  "v092_pf_tps": 3475, "v092_tg_tps": 115.04, "v092_w": 75.9,  "delta_ms": -82.0,   "gain_pct": 6.96, "sha256_exact": true, "sha256": "5f22088b27f9f26b"},
+    {"cfg": "fast_16k_mtp", "prompt": "ctx-8k",   "tokens": 8715,   "v091_pf_ms": 2672.0,  "v091_pf_tps": 3261, "v091_tg_tps": 123.92, "v091_w": 102.0, "v092_pf_ms": 2502.0,  "v092_pf_tps": 3483, "v092_tg_tps": 123.76, "v092_w": 102.7, "delta_ms": -170.0,  "gain_pct": 6.81, "sha256_exact": true, "sha256": "a7b709c464bc754e"},
+    {"cfg": "fast_16k_mtp", "prompt": "ctx-32k",  "tokens": 36264,  "v091_pf_ms": 11386.0, "v091_pf_tps": 3185, "v091_tg_tps": 192.04, "v091_w": 133.1, "v092_pf_ms": 10679.0, "v092_pf_tps": 3396, "v092_tg_tps": 192.46, "v092_w": 135.5, "delta_ms": -707.0,  "gain_pct": 6.62, "sha256_exact": true, "sha256": "b5164ec450d8415e"},
+    {"cfg": "fast_16k_mtp", "prompt": "ctx-100k", "tokens": 108686, "v091_pf_ms": 36441.0, "v091_pf_tps": 2982, "v091_tg_tps": 198.96, "v091_w": 138.5, "v092_pf_ms": 34509.0, "v092_pf_tps": 3150, "v092_tg_tps": 198.56, "v092_w": 138.8, "delta_ms": -1932.0, "gain_pct": 5.63, "sha256_exact": true, "sha256": "7cf7af6438312685"},
+    {"cfg": "exact_4k_ar",  "prompt": "ctx-8k",   "tokens": 8715,   "v091_pf_ms": 2666.0,  "v091_pf_tps": 3268, "v091_tg_tps": 54.85,  "v091_w": 102.1, "v092_pf_ms": 2527.0,  "v092_pf_tps": 3449, "v092_tg_tps": 54.62,  "v092_w": 102.4, "delta_ms": -139.0,  "gain_pct": 5.54, "sha256_exact": true, "sha256": "a7b709c464bc754e"},
+    {"cfg": "exact_4k_ar",  "prompt": "ctx-32k",  "tokens": 36264,  "v091_pf_ms": 11399.0, "v091_pf_tps": 3181, "v091_tg_tps": 54.53,  "v091_w": 132.9, "v092_pf_ms": 10841.0, "v092_pf_tps": 3345, "v092_tg_tps": 54.39,  "v092_w": 137.0, "delta_ms": -558.0,  "gain_pct": 5.16, "sha256_exact": true, "sha256": "b5164ec450d8415e"},
+    {"cfg": "dflash2_mtp",  "prompt": "ctx-8k",   "tokens": 8715,   "v091_pf_ms": 2792.0,  "v091_pf_tps": 3121, "v091_tg_tps": 160.73, "v091_w": 104.4, "v092_pf_ms": 2633.0,  "v092_pf_tps": 3310, "v092_tg_tps": 160.29, "v092_w": 104.1, "delta_ms": -159.0,  "gain_pct": 6.06, "sha256_exact": true, "sha256": "cafd0031fab0697c"}
+  ]
+}

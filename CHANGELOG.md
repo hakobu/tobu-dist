@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.9.2 — Bit-exact Qwen4 prefill kernels (+4.9–7.0 %) (2026-12-19)
+
+- **Bit-exact `gfx1151` prefill optimizations (+4.9–7.0 % across 4k–100k contexts, zero decode regression):**
+  - **`HcMixF16Gemm` full row-tile grouping (`kRowGroup=32` for `hidden=2048`):** keeps each 128-token slab's 2 MiB contiguous `xn` resident in L2/Infinity Cache across all 32 row tiles.
+  - **`MtpBody` wide prefill path (`n >= 96`, opt-out via `TOBU_FNX_MTP_WIDE=0`):** routes MTP prefill projections, `HcMix`, and fused attention through the wide prefill kernels during prompt ingestion while preserving 100 % bit-identical verified greedy output.
+  - **`HcDownF16Gemm` & narrow `W8A8Gemm` (`128×128` row-first tiles):** switches `rank % 128 == 0` / `m <= 512, m % 128 == 0, tiled >= 1024` to `W8A8BlockedWmmaGEMMKernel<128, 128, 2, 4, 2, kHcDown, true>`, halving activation reloads and sharing each 128-token slab back-to-back in L2.
+  - **`HcCombineVec4Kernel` / `HcCombineMoeF16Kernel`:** added `__launch_bounds__(256)`, `__restrict__` qualifiers, and coalesced 64-bit `uint2` F16 stores.
+- **Verification & receipts:**
+  - Added [`results/2026-12-qwen4-35b-a3b/q4-v092-prefill-receipt.json`](results/2026-12-qwen4-35b-a3b/q4-v092-prefill-receipt.json) with side-by-side `v0.9.1` vs `v0.9.2` measurements at 120 W (~132–140 W sustained prefill) across `cold-4k`, `ctx-8k`, `ctx-32k`, and `ctx-100k` (`chunk=4096` exact, `--fast chunk=16384`, AR, MTP, and DFlash2+MTP): **11/11 pairs bit-identical SHA-256**, `ctx-32k` `3,052 → 3,235 tok/s` exact (`3,185 → 3,396 tok/s` `--fast`), `ctx-100k` `2,859 → 3,014 tok/s` exact (`2,982 → 3,150 tok/s` `--fast`).
+  - Reproducible binary built in `tobu-build:gfx1151` (ICU 74, verified bit-for-bit across two clean builds).
+
 ## v0.9.1 — Qwen4 `--fast` preset (2026-12-18)
 
 - **Opt-in `--fast` preset (`./tobu serve start --fast` / `TOBU_Q4_FAST=1`):**

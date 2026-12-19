@@ -899,11 +899,13 @@ __device__ __forceinline__ void HcInjectPart(
 /// four-code store. Rows of four streams up to 2,560 wide.
 template<typename XnT, bool kDefer = false, bool kInject = false,
          std::uint32_t kMaxChunks = 10>
-__global__ void HcCombineVec4Kernel(
-    float* res, const float* block_out, const float* inject,
-    std::uint32_t inject_parts, const float* gamma, XnT* xn, void* xn_q8,
-    std::uint32_t hidden, float eps, float* defer_w,
-    const float* inject_w = nullptr, float* inject_out = nullptr) {
+__launch_bounds__(kThreads) __global__ void HcCombineVec4Kernel(
+    float* __restrict__ res, const float* __restrict__ block_out,
+    const float* __restrict__ inject, std::uint32_t inject_parts,
+    const float* __restrict__ gamma, XnT* __restrict__ xn,
+    void* __restrict__ xn_q8, std::uint32_t hidden, float eps,
+    float* __restrict__ defer_w, const float* __restrict__ inject_w = nullptr,
+    float* __restrict__ inject_out = nullptr) {
   constexpr std::uint32_t kStreams = 4;
   __shared__ float shared[kStreams][kThreads / 32];
   // The F16 norm row, regathered for the next mixer's inject partials.
@@ -1002,8 +1004,10 @@ __global__ void HcCombineVec4Kernel(
       } else {
         const __half2 lo = __floats2half2_rn(n.x, n.y);
         const __half2 hi = __floats2half2_rn(n.z, n.w);
-        *reinterpret_cast<__half2*>(out) = lo;
-        *reinterpret_cast<__half2*>(out + 2) = hi;
+        uint2 packed;
+        __builtin_memcpy(&packed.x, &lo, 4);
+        __builtin_memcpy(&packed.y, &hi, 4);
+        *reinterpret_cast<uint2*>(out) = packed;
         if constexpr (kInject) {
           s_xn[e / 2] = lo;
           s_xn[e / 2 + 1] = hi;
@@ -1074,13 +1078,16 @@ __global__ void HcCombineVec4Kernel(
 /// three float4 each) across the four streams.
 template<bool kNormalize, bool kPrior = false, bool kInject = false,
          std::uint32_t kMaxChunks = 3>
-__global__ void HcCombineMoeF16Kernel(
-    float* res, const __half* expert_out, const float* weights,
-    const float* shared_out, const float* gate, std::uint32_t gate_stride,
-    std::uint32_t used, const float* inject, std::uint32_t inject_parts,
-    const float* gamma, __half* xn, void* xn_q8, std::uint32_t hidden,
-    float eps, const float* prior_out, const float* prior_w,
-    const float* inject_w, float* inject_out) {
+__launch_bounds__(kThreads) __global__ void HcCombineMoeF16Kernel(
+    float* __restrict__ res, const __half* __restrict__ expert_out,
+    const float* __restrict__ weights, const float* __restrict__ shared_out,
+    const float* __restrict__ gate, std::uint32_t gate_stride,
+    std::uint32_t used, const float* __restrict__ inject,
+    std::uint32_t inject_parts, const float* __restrict__ gamma,
+    __half* __restrict__ xn, void* __restrict__ xn_q8, std::uint32_t hidden,
+    float eps, const float* __restrict__ prior_out,
+    const float* __restrict__ prior_w, const float* __restrict__ inject_w,
+    float* __restrict__ inject_out) {
   constexpr std::uint32_t kStreams = 4;
   __shared__ float shared[kStreams][kThreads / 32];
   const std::uint32_t t = blockIdx.x;
@@ -1225,8 +1232,10 @@ __global__ void HcCombineMoeF16Kernel(
         __half* out = xn + (static_cast<std::size_t>(t) * hc_dim) + e;
         const __half2 lo = __floats2half2_rn(n.x, n.y);
         const __half2 hi = __floats2half2_rn(n.z, n.w);
-        *reinterpret_cast<__half2*>(out) = lo;
-        *reinterpret_cast<__half2*>(out + 2) = hi;
+        uint2 packed;
+        __builtin_memcpy(&packed.x, &lo, 4);
+        __builtin_memcpy(&packed.y, &hi, 4);
+        *reinterpret_cast<uint2*>(out) = packed;
         if constexpr (kInject) {
           part[s] = float4{__low2float(lo), __high2float(lo), __low2float(hi),
                            __high2float(hi)};
@@ -8911,6 +8920,13 @@ bool HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
         (W8A8BlockedWmmaGEMMKernel<32, 128, 8, 1, 8, true, true>),
         dim3(rank / 32, (tiled + 127) / 128), dim3(kThreads), 0, stream, w,
         x_tiled, out, tiled, rank, hc_dim);
+  } else if (rank % 128 == 0) {
+    // 128x128 row-first tiles halve activation reloads (2 row tiles per 128-token
+    // slab instead of 4) and run both row tiles back-to-back in L2 (-81 ms on 32k).
+    hipLaunchKernelGGL(
+        (W8A8BlockedWmmaGEMMKernel<128, 128, 2, 4, 2, true, true>),
+        dim3(rank / 128, (tiled + 127) / 128), dim3(kThreads), 0, stream, w,
+        x_tiled, out, tiled, rank, hc_dim);
   } else {
     hipLaunchKernelGGL((W8A8BlockedWmmaGEMMKernel<64, 128, 4, 2, 4, true>),
                        dim3((tiled + 127) / 128, rank / 64), dim3(kThreads), 0,
@@ -8938,14 +8954,23 @@ bool W8A8Gemm(const void* w, const void* x_tiled, float* out, std::size_t batch,
   // it still fills the device.
   constexpr int kBM = 128;
   if (m <= 512 && batch >= 96) {
-    constexpr int kBN = 128;
-    constexpr int kNarrowBM = 64;
     const std::size_t tiled = W8A8TailSplit(batch, k);
-    const dim3 grid(static_cast<unsigned int>((tiled + kBN - 1) / kBN),
-                    static_cast<unsigned int>((m + kNarrowBM - 1) / kNarrowBM));
-    hipLaunchKernelGGL((W8A8BlockedWmmaGEMMKernel<kNarrowBM, kBN, 4, 2, 4>),
-                       grid, dim3(kThreads), 0, stream, w, x_tiled, out, tiled,
-                       m, k);
+    if (m % 128 == 0 && tiled >= 1024) {
+      hipLaunchKernelGGL(
+          (W8A8BlockedWmmaGEMMKernel<128, 128, 2, 4, 2, false, true>),
+          dim3(static_cast<unsigned int>(m / 128),
+               static_cast<unsigned int>((tiled + 127) / 128)),
+          dim3(kThreads), 0, stream, w, x_tiled, out, tiled, m, k);
+    } else {
+      constexpr int kBN = 128;
+      constexpr int kNarrowBM = 64;
+      const dim3 grid(
+          static_cast<unsigned int>((tiled + kBN - 1) / kBN),
+          static_cast<unsigned int>((m + kNarrowBM - 1) / kNarrowBM));
+      hipLaunchKernelGGL((W8A8BlockedWmmaGEMMKernel<kNarrowBM, kBN, 4, 2, 4>),
+                         grid, dim3(kThreads), 0, stream, w, x_tiled, out,
+                         tiled, m, k);
+    }
     LaunchW8A8Tail<false>(w, x_tiled, out, tiled, batch, m, k, stream);
   } else if (batch >= 96) {
     constexpr int kBN = 128;
@@ -10072,9 +10097,17 @@ bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
     return false;
   }
   const dim3 grid((n_tokens + 127) / 128, 4 * hidden / 256);
-  hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 4, 2, 8, true>), grid,
-                     dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
-                     4 * hidden, rank, xn, mixed_half, mixed_q8);
+  if (hidden == 2048) {
+    // Full 32 row-tile group keeps each token tile's 2 MB contiguous xn slab
+    // resident in L2/Infinity Cache across all 32 tiles (-506 ms on 32k prefill).
+    hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 4, 2, 32, true>), grid,
+                       dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
+                       4 * hidden, rank, xn, mixed_half, mixed_q8);
+  } else {
+    hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 4, 2, 8, true>), grid,
+                       dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
+                       4 * hidden, rank, xn, mixed_half, mixed_q8);
+  }
   if (inject_w != nullptr) {
     const dim3 inject_grid(HcInjectPartsVec4(hidden), n_tokens);
     hipLaunchKernelGGL((HcMixEpilogueF16Kernel<false>), inject_grid,

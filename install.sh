@@ -38,7 +38,7 @@ USER_PY=${TOBU_PY:-}
 . "$H/scripts/tobu-env.sh" && tobu_load_env "$H" TOBU_MODELS TOBU_IMAGE TOBU_PY
 M=${TOBU_MODELS:-$HOME/models/Qwen4-35B-A3B-UD-Q4_K_XL}
 REPO=${TOBU_REPO:-hakobu/tobu-dist}
-TAG=${TOBU_RELEASE:-v0.9.1}
+TAG=${TOBU_RELEASE:-v0.9.2}
 IMAGE=${TOBU_IMAGE:-tobu-build:gfx1151}
 BIN=$H/engine/build/tobu-q4-35b
 
@@ -56,7 +56,7 @@ DFLASH_ENTRY="MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf 641fb7844ce537112ac48b6a73d24dc
 MMPROJ_ENTRY="mmproj-BF16.gguf db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"
 QWEN_LICENSE=https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/3260a77d6f04ad2a5b227b1915b6a1d148140fad/LICENSE
 # Release binary checksum (reproducible engine/build.sh output; pin to final release tag binary before publishing).
-BIN_SHA256=${TOBU_BIN_SHA256:-5e0c0e6f3160cd084a68add1d63e1e795f78b08584ab15c9cdec9027d572ac41}
+BIN_SHA256=${TOBU_BIN_SHA256:-6edf2b5d2bdf41905ee220219ec31ebae9ad62153fc1318dd9d2776caa31a150}
 
 START=1; BUILD=0; WITH_DFLASH=1; WITH_VISION=1
 for a in "$@"; do
