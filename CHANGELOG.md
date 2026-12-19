@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.10.0 — Mistral 5 Nano (`tobu-mistral5-nano`) `gfx1151` Prefill & Speculative Tree Decode Engine (+79% prefill -> 2,423 tok/s, +38% exact Q8_0 decode -> 77.3 tok/s) (2026-12-19)
+
+Ported and adapted key `gfx1151` kernel and speculative-decoding optimizations from Crucible (`jaedync/crucible-strix-halo`, Apache-2.0, attributed in `NOTICE` and file headers) while keeping **exact Q8_0 non-experts** and **provably lossless speculative verification** as the default path:
+
+- **Prefill Track (+79% over pre-Crucible baseline `~1,350 tok/s` at 120 W profile; `pf-4k = 2,423 tok/s`, `pf-16k = 2,353 tok/s`, `pf-32k = 2,260 tok/s`):**
+  - **`B=4096` batch + `M<=128` MoE tiles (`963967e`)** and **native `gfx1151` BF16 WMMA Grouped MoE (`10d76da`)** (`515 ms` total MoE prefill).
+  - **Bit-exact single-kernel `FusedScan` GDP prefill (`d65a8c0`)** upgraded to **8-lane/row Compact-BF16 `FusedScan` (`0cbcc69`, `TOBU_NEMO_GDP_8LANE=0`)**: `values=2` key reuse, 3-step `v_add_f32_dpp` via `d_row_peer`, `d_local_sync()`, direct BF16-panel `l.wo` output (`gdp_step 227.7 → 126.3 ms`, −32% overall KL vs BF16 ref, `top1 37/40 → 39/40`).
+  - **128-key `GatherAttention` FP16-WMMA / FP32-PV MQA prefill (`5b31271`, `TOBU_NEMO_MQA_GATHER=0`)**: branchless `raw_buffer_load_b64` PV, reverse-order causal scheduling, 19 KiB LDS, 0 scratch (`mqa_attn 185.8 → 71.9 ms`, 2.59× faster, lower KL `0.00364` vs `0.00394`).
+  - **Zero-extra-VRAM Expand-to-BF16 + Native BF16 WMMA `TileProduct<128|256>` dense GEMM (`3a25c49`, `TOBU_NEMO_BF16_DENSE=0`)** + fused `W1 → relu_tanh_sqr → BF16-panel → W2` for Dense FFN & Shared Expert (`0` scratch/spills, `16–24 KiB` LDS; `pf-4k 1,810 → 2,189 tok/s`, −5.1% overall KL / −28.4% on `pf_4k`).
+  - **BF16 `d_streams_` + fused MoE `update_extra` add + skip redundant prefill `PlanarActQ8` (`0e8d8b5`, `TOBU_NEMO_HC_BF16=0`)**: `pf-4k 2,415.9 tok/s`, `pf-16k 2,351.8 tok/s`, `pf-32k 2,257.2 tok/s` (greedy match vs `llama.cpp` Vulkan ref: `short_en 0/64 → 46/64`, `long_4k 29/64 → 64/64`; vs BF16 ref: `pf_4k 43/160 → 94/160`).
+- **Decode Track (Exact Q8_0 non-experts + Provably Lossless Speculation; `short-64` `55.9 → 77.3 tok/s`, `pf-4k` `51.5 → 68.5 tok/s`, `pf-32k` `52.0 → 63.2 tok/s`):**
+  - **Provably lossless Cauchy-Schwarz Q4 `lm_head` screen (`5c2a7ef`)** with exact `PlanarQ8` rescore.
+  - **32K prefix + 7K band-selected IQ4 draft LM head (`2016e84`, `TOBU_NEMO_DRAFT_PREFIX=0`)**: streaming `aux=6` loads, reuses `output_draft_q4_` + prior scores (`69 MB` vs `453 MB`/draft, 5/5 bit-exact SHA-256).
+  - **Streaming `aux=6` + `COLS=2` `NT=1..8` multi-column GEMVs (`66840a0`)**: PlanarQ8, PlanarIQ4, BF16, fused quad GDP (`wq+wk+wv+wg`), fused triple MQA (`wq+wk+wv`), and grouped-verify MoE expert dedup with fused `PlanarActQ8` output (`5/5` bit-exact SHA-256).
+  - **Single-kernel fused GDP decode `n=1..8` + Zero-Copy `GdpBankMap` (`b9baa83`)**: collapses `gdp_conv` + `gdp_step` + `gdp_gate_norm` + `PlanarActQ8` into 1 kernel/layer (`3.1 KiB` LDS) and replaces the 31.6 MB `hipMemcpy` rollback with 0-byte host-side slot commit (`5/5` bit-exact SHA-256).
+  - **Confidence-gated 2-branch speculative tree `PlanTree2` (`86eba74`, `bb0cade`, `TOBU_NEMO_TREE=0`)**: wired into both `DecodeGreedy` and `DecodeCycle` (server streaming path, greedy + penalties + exact tree sampling), batched `m=2` sibling `blk.40` drafting with `TreeFork::Siblings()`, GPU `-6.0` margin top-2 ranker (`16–32 B` D2H), `TreeFork` ancestor masking across GDP/MQA/DSA, multi-token `k_lightning_indexer_w32_slice_mc<1..8>`, off-spine KV/hidden compaction, Q8_0-tuned reach thresholds, and server default `--draft 3` (`0..5` supported; `18/18` bit-exact SHA-256 across `d=0/2/3/5` and `DecodeCycle`).
+  - **Zero-LDS zero-barrier 128-bit vectorized MQA decode (`k_mqa_attn_vec8`, `TOBU_NEMO_MQA_VEC8=0`), `blk.40` Routed-MoE overlap on `moe_stream_`, fused `ssm_alpha+ssm_beta` BF16 pair GEMV, and register-cached parallel-scan DSA Top-K (`114f22f`)**: 5-stream `check_nano_kl_ab.py` gate strictly improved vs BF16 ref & `llama.cpp` (`top1 36/40 → 37/40`, `pf_4k 8/8 top1` & `max_kl 0.0132 → 0.0116`, `code_py 13/64 → 64/64` vs `llama.cpp`, `long_4k 64/64` vs `llama.cpp`).
+- **Verification & receipts:**
+  - Verified on both `halo1` (120 W profile: `short-64 d=3 77.3 tok/s`, `pf-4k pf 2,423 / tg 68.5 tok/s`, `pf-16k pf 2,353 / tg 63.3 tok/s`, `pf-32k pf 2,260 / tg 63.2 tok/s`; realistic prompts: `code_py 65.6`, `short_en 65.0`, `long_4k 62.2`, `short_de 55.3 tok/s`, all 100% bit-exact vs `d=0`) and `halo2` (~85 W profile: D2 `ALL_EXACT=True (16/16)`, decode matching `halo1` 1:1).
+  - Live HTTP cold 32,566-token `/v1/chat/completions` verified at `100%` IPC parity (`nemo_server.py` single-slot chunking, no multi-slot batch cap).
+
 ## v0.9.3 — Bit-exact Qwen4 prefill MALL & kernel optimizations (+5.6–6.4 % vs v0.9.2, +11.6–13.3 % vs v0.9.1) (2026-12-19)
 
 - **Seven bit-exact `gfx1151` prefill optimizations in `engine/src/kernels/rocm/kernels.hip.cpp` (zero VGPR spills, zero decode regression):**
