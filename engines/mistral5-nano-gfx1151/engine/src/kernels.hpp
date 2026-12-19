@@ -182,6 +182,15 @@ void LaunchGdpStepR3(const float* mixed, const float* alpha_raw, const float* be
 void LaunchGdpGateRmsNorm(const float* gdp_out, const float* gate, const float* ssm_norm,
                           float* out, int n_tokens, int h, int v, float eps, hipStream_t stream);
 
+// Bit-exact single-kernel Fused GDP Prefill (conv1d+SiLU + L2-norm + r=3 recurrence + gate+RMSNorm + optional PlanarActQ8)
+void LaunchGdpFusedPrefill(const float* q_in, const float* k_in, const float* v_in,
+                           const float* gate, const float* alpha_raw, const float* beta_raw,
+                           const float* conv_w, const float* ssm_a, const float* ssm_dt_b,
+                           const float* ssm_norm, float decay_min, float eps,
+                           float* conv_state, float* state,
+                           float* out_f32, const PlanarActQ8* out_pq8,
+                           int n_tokens, int h, hipStream_t stream);
+
 // MQA + DSA KV/Indexer cache append (FP16 storage)
 void LaunchKvAppend(const float* k_in, const float* v_in, const float* idx_k_in,
                     uint16_t* k_cache, uint16_t* v_cache, uint16_t* idx_k_cache,

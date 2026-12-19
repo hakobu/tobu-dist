@@ -890,6 +890,30 @@ void NemoEngine::RunGdpBlock(const DevLayer& l, const float* x, const BlockQ8_1*
     rb_state_ptr = rb_gdp_all_ + static_cast<size_t>(l.gdp_idx) * gdp_layer_elems_;
   }
 
+  const bool can_fused_gdp = (n_tokens > 4 && !save_rb_slots &&
+                              cfg_.ssm_state_size == 128 && cfg_.ssm_v_head_dim == 64 && cfg_.ssm_householder == 3);
+  if (can_fused_gdp) {
+    const bool wo_uses_pq8 = (l.wo.pq8.w != nullptr || l.wo.piq4.w != nullptr);
+    {
+      ProfScope ps(this, ProfPhase::GDP_STEP);
+      LaunchGdpFusedPrefill(d_q_, d_k_, d_v_, d_gate_, d_alpha_, d_beta_,
+                            static_cast<const float*>(l.ssm_conv1d.ptr),
+                            static_cast<const float*>(l.ssm_a.ptr),
+                            static_cast<const float*>(l.ssm_dt_b.ptr),
+                            static_cast<const float*>(l.ssm_norm.ptr),
+                            cfg_.ssm_decay_min, cfg_.rms_eps,
+                            gdp_conv_[l.gdp_idx], gdp_state_[l.gdp_idx],
+                            wo_uses_pq8 ? nullptr : d_buf_a_,
+                            wo_uses_pq8 ? &d_x_pq8_ : nullptr,
+                            n_tokens, cfg_.ssm_n_group, stream_);
+    }
+    {
+      ProfScope ps(this, ProfPhase::GDP_PROJ);
+      RunLinear(l.wo, d_buf_a_, nullptr, out, n_tokens, false, wo_uses_pq8 ? &d_x_pq8_ : nullptr);
+    }
+    return;
+  }
+
   {
     ProfScope ps(this, ProfPhase::GDP_CONV);
     LaunchGdpConv1dSilu(d_q_, d_k_, d_v_,
