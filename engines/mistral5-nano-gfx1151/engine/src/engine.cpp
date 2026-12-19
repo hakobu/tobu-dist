@@ -97,6 +97,8 @@ void NemoEngine::Unload() {
   has_logits_ = false;
   has_prev_h_ = false;
   has_cached_sampled_ = false;
+  draft_prior_dev_ = nullptr;
+  last_lm_head_used_screen_ = false;
 }
 
 static QuantMode ParseQuantEnv(const char* name, QuantMode def_val) {
@@ -698,6 +700,8 @@ void NemoEngine::Reset() {
   has_logits_ = false;
   has_prev_h_ = false;
   has_cached_sampled_ = false;
+  draft_prior_dev_ = nullptr;
+  last_lm_head_used_screen_ = false;
 }
 
 void NemoEngine::RunLinearOn(hipStream_t s, hipblasHandle_t blas,
@@ -757,8 +761,10 @@ void NemoEngine::RunLmHead(const float* h_f32, const BlockQ8_1* h_q8, const Plan
     LaunchLmHeadCauchyScreen(output_.pq8, output_draft_q4_.piq4, pq, head_sc_,
                              out_logits, static_cast<int>(cfg_.n_vocab), n_tokens,
                              static_cast<int>(cfg_.n_embd), screen_margin, stream_);
+    last_lm_head_used_screen_ = true;
     return;
   }
+  last_lm_head_used_screen_ = false;
   RunLinear(output_, h_f32, h_q8, out_logits, n_tokens, false, h_pq8);
   if (opts_.head_rescore_k > 0 && output_bf16_.ptr != nullptr && d_head_topk_ != nullptr) {
     LaunchTopKSelect(out_logits, d_head_topk_, n_tokens, cfg_.n_vocab, opts_.head_rescore_k, stream_);
@@ -1515,8 +1521,19 @@ void NemoEngine::ForwardMtpStepDev(const int32_t* d_tok_in, const float* h_prev_
   LaunchRmsNorm(d_shortcut_, static_cast<const float*>(l.nextn_shared_head_norm.ptr),
                 h_next_dev, 1, cfg_.n_embd, cfg_.rms_eps, stream_);
 
-  const DevTensor& draft_head = (output_draft_q4_.ptr != nullptr) ? output_draft_q4_ : output_;
-  RunLinear(draft_head, h_next_dev, nullptr, d_logits_, 1);
+  static const int draft_prefix = []() {
+    const char* v = std::getenv("TOBU_NEMO_DRAFT_PREFIX");
+    return (v && v[0]) ? std::atoi(v) : 32768;
+  }();
+  if (output_draft_q4_.piq4.w != nullptr && draft_prior_dev_ != nullptr && draft_prefix > 0) {
+    LaunchQuantizePlanarQ8(h_next_dev, d_x_pq8_, 1, static_cast<int>(cfg_.n_embd), stream_);
+    LaunchDraftHeadPrefixBands(output_draft_q4_.piq4, d_x_pq8_, draft_prior_dev_, d_logits_,
+                               static_cast<int>(cfg_.n_vocab), static_cast<int>(cfg_.n_embd),
+                               draft_prefix, stream_);
+  } else {
+    const DevTensor& draft_head = (output_draft_q4_.ptr != nullptr) ? output_draft_q4_ : output_;
+    RunLinear(draft_head, h_next_dev, nullptr, d_logits_, 1);
+  }
   LaunchArgmax(d_logits_, d_argmax_vals_, d_argmax_ids_, d_tok_out, cfg_.n_vocab, stream_);
 }
 
@@ -1598,6 +1615,12 @@ bool NemoEngine::SyncPrompt(const std::vector<int32_t>& ids, double* out_us) {
     has_prev_h_ = true;
     start += chunk;
   }
+  if (last_lm_head_used_screen_ && head_sc_.rough != nullptr) {
+    draft_prior_dev_ = head_sc_.rough;
+  } else {
+    (void)hipMemcpyAsync(d_logits_batch_, d_logits_, cfg_.n_vocab * sizeof(float), hipMemcpyDeviceToDevice, stream_);
+    draft_prior_dev_ = d_logits_batch_;
+  }
   (void)hipStreamSynchronize(stream_);
   int eval_toks = static_cast<int>(ids.size() - common);
   tokens_ = ids;
@@ -1624,6 +1647,7 @@ bool NemoEngine::EvalToken(int32_t tok) {
   ++pos_;
   has_logits_ = true;
   has_cached_sampled_ = false;
+  draft_prior_dev_ = nullptr;
   return true;
 }
 
@@ -1766,6 +1790,8 @@ StepStats NemoEngine::DecodeGreedy(int max_tokens, int draft_depth_override) {
       (void)hipMemcpyAsync(d_logits_, d_logits_batch_ + static_cast<size_t>(win) * cfg_.n_vocab,
                            cfg_.n_vocab * sizeof(float), hipMemcpyDeviceToDevice, stream_);
     }
+    draft_prior_dev_ = ((last_lm_head_used_screen_ && head_sc_.rough != nullptr) ? head_sc_.rough : d_logits_batch_) +
+                       static_cast<size_t>(win) * cfg_.n_vocab;
 
     if (committed < nv) {
       // ZERO-REPLAY rollback: simply copy post-token-`win` GDP+conv state from rollback ring (0.13 ms)!
@@ -2165,6 +2191,8 @@ StepStats NemoEngine::DecodeCycle(int max_tokens_left, int draft_depth_override,
                        cfg_.n_embd * sizeof(float), hipMemcpyDeviceToDevice, stream_);
   (void)hipMemcpyAsync(d_logits_, d_logits_batch_ + static_cast<size_t>(win) * cfg_.n_vocab,
                        cfg_.n_vocab * sizeof(float), hipMemcpyDeviceToDevice, stream_);
+  draft_prior_dev_ = ((last_lm_head_used_screen_ && head_sc_.rough != nullptr) ? head_sc_.rough : d_logits_batch_) +
+                     static_cast<size_t>(win) * cfg_.n_vocab;
 
   if (committed < nv) {
     RestoreGdpSlot(win);
@@ -2230,6 +2258,8 @@ bool NemoEngine::LoadSnapshot(int slot_id) {
   has_logits_ = snap.has_logits;
   has_prev_h_ = (pos_ > 0);
   has_cached_sampled_ = false;
+  draft_prior_dev_ = nullptr;
+  last_lm_head_used_screen_ = false;
   if (!snap.gdp_bytes.empty()) {
     (void)hipMemcpy(gdp_state_[0], snap.gdp_bytes.data(), snap.gdp_bytes.size(), hipMemcpyHostToDevice);
   }

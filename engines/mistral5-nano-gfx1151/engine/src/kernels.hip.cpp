@@ -6082,6 +6082,99 @@ void LaunchHeadScreenBuildRadius(const PlanarQ8& exact_q8, const PlanarIq4Nl& co
                      out_radius, M, K);
 }
 
+// ---------- 32K Prefix + 32-token Band-Selected Draft LM Head (PlanarIq4Nl, streaming aux=6) ----------
+// Portions adapted from Crucible (jaedync/crucible-strix-halo), Apache-2.0.
+__device__ __forceinline__ float d_score_planar_iq4_row_stream(
+    const uint8_t* __restrict__ W,
+    const uint16_t* __restrict__ Wsc,
+    int stride,
+    const int8_t* __restrict__ X,
+    const float* __restrict__ Xsc,
+    int row, int M, int K) {
+  int lane = threadIdx.x & 31;
+  int nb   = K >> 5;
+  const uint16_t* wsc_g = Wsc + static_cast<size_t>(row >> 5) * nb * 32 + d_slot_of(row & 31);
+  float acc = 0.0f;
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+  const auto wr = d_buf_rsrc(W, static_cast<uint32_t>(static_cast<size_t>(M) * stride));
+  const uint32_t row_off = static_cast<uint32_t>(static_cast<size_t>(row) * stride);
+#else
+  const uint8_t* w_row = W + static_cast<size_t>(row) * stride;
+#endif
+  for (int b = lane; b < nb; b += 32) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+    auto raw = __builtin_amdgcn_raw_buffer_load_b128(wr, row_off + static_cast<uint32_t>(b << 4), 0, 6);
+    uint4 wq = __builtin_bit_cast(uint4, raw);
+#else
+    uint4 wq = *reinterpret_cast<const uint4*>(w_row + (b << 4));
+#endif
+    int wlo0 = d_iq4nl_i8(wq.x & 0x0F0F0F0Fu);
+    int wlo1 = d_iq4nl_i8(wq.y & 0x0F0F0F0Fu);
+    int wlo2 = d_iq4nl_i8(wq.z & 0x0F0F0F0Fu);
+    int wlo3 = d_iq4nl_i8(wq.w & 0x0F0F0F0Fu);
+    int whi0 = d_iq4nl_i8((wq.x >> 4) & 0x0F0F0F0Fu);
+    int whi1 = d_iq4nl_i8((wq.y >> 4) & 0x0F0F0F0Fu);
+    int whi2 = d_iq4nl_i8((wq.z >> 4) & 0x0F0F0F0Fu);
+    int whi3 = d_iq4nl_i8((wq.w >> 4) & 0x0F0F0F0Fu);
+    float wd = d_bf16_to_f32(wsc_g[static_cast<size_t>(b) * 32]);
+    const uint4* xp = reinterpret_cast<const uint4*>(X + (b << 5));
+    uint4 x0 = xp[0];
+    uint4 x1 = xp[1];
+    int isum = 0;
+    isum = d_sdot4(wlo0, static_cast<int>(x0.x), isum);
+    isum = d_sdot4(wlo1, static_cast<int>(x0.y), isum);
+    isum = d_sdot4(wlo2, static_cast<int>(x0.z), isum);
+    isum = d_sdot4(wlo3, static_cast<int>(x0.w), isum);
+    isum = d_sdot4(whi0, static_cast<int>(x1.x), isum);
+    isum = d_sdot4(whi1, static_cast<int>(x1.y), isum);
+    isum = d_sdot4(whi2, static_cast<int>(x1.z), isum);
+    isum = d_sdot4(whi3, static_cast<int>(x1.w), isum);
+    acc = fmaf(static_cast<float>(isum), wd * Xsc[b], acc);
+  }
+  return warp_reduce_sum32(acc);
+}
+
+__global__ void __launch_bounds__(128)
+k_draft_head_prefix_iq4(const uint8_t* __restrict__ W,
+                        const uint16_t* __restrict__ Wsc,
+                        int stride,
+                        const int8_t* __restrict__ X,
+                        const float* __restrict__ Xsc,
+                        float* __restrict__ out,
+                        int prefix, int M, int K) {
+  int wave = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+  int row  = static_cast<int>(blockIdx.x) * 4 + wave;
+  if (row >= prefix) return;
+  float score = d_score_planar_iq4_row_stream(W, Wsc, stride, X, Xsc, row, M, K);
+  if (lane == 0) out[row] = score;
+}
+
+__global__ void __launch_bounds__(128)
+k_draft_head_bands_iq4(const uint8_t* __restrict__ W,
+                       const uint16_t* __restrict__ Wsc,
+                       int stride,
+                       const int8_t* __restrict__ X,
+                       const float* __restrict__ Xsc,
+                       const float* __restrict__ prior,
+                       float* __restrict__ out,
+                       int prefix, int M, int K) {
+  int wave  = threadIdx.x >> 5;
+  int lane  = threadIdx.x & 31;
+  int first = prefix + (static_cast<int>(blockIdx.x) * 4 + wave) * 32;
+  if (first >= M) return;
+  float pv = (first + lane < M) ? prior[first + lane] : -INFINITY;
+  float peak = warp_reduce_max32(pv);
+  uint64_t mask = __ballot(pv == peak);
+  int sel = mask ? (__ffsll(static_cast<long long>(mask)) - 1) : 0;
+  if (first + lane < M && lane != sel) out[first + lane] = -INFINITY;
+  int row = first + sel;
+  float score = d_score_planar_iq4_row_stream(W, Wsc, stride, X, Xsc, row, M, K);
+  if (lane == 0 && row < M) out[row] = score;
+}
+
 void LaunchLmHeadCauchyScreen(const PlanarQ8& exact_q8, const PlanarIq4Nl& coarse_q4,
                               const PlanarActQ8& X, const HeadScreenScratch& sc,
                               float* out_logits, int M, int N, int K,
@@ -6096,6 +6189,21 @@ void LaunchLmHeadCauchyScreen(const PlanarQ8& exact_q8, const PlanarIq4Nl& coars
                      exact_q8.w, exact_q8.sc, exact_q8.stride,
                      X.i8, X.sc, sc.rough, sc.radius, sc.cutoff,
                      out_logits, M, K, margin);
+}
+
+void LaunchDraftHeadPrefixBands(const PlanarIq4Nl& draft_q4, const PlanarActQ8& X,
+                                const float* prior_logits, float* out_logits,
+                                int M, int K, int prefix, hipStream_t stream) {
+  if (prior_logits == nullptr || prefix <= 0 || prefix >= M || ((M - prefix) & 127) != 0) {
+    LaunchLinearPlanarIq4(draft_q4, X, out_logits, M, 1, K, stream, false, 16.0f);
+    return;
+  }
+  hipLaunchKernelGGL(k_draft_head_prefix_iq4, dim3((prefix + 3) / 4), dim3(128), 0, stream,
+                     draft_q4.w, draft_q4.sc, draft_q4.stride,
+                     X.i8, X.sc, out_logits, prefix, M, K);
+  hipLaunchKernelGGL(k_draft_head_bands_iq4, dim3((M - prefix) / 128), dim3(128), 0, stream,
+                     draft_q4.w, draft_q4.sc, draft_q4.stride,
+                     X.i8, X.sc, prior_logits, out_logits, prefix, M, K);
 }
 
 }  // namespace tobu::nemo

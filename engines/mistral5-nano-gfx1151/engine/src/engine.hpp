@@ -315,6 +315,8 @@ class NemoEngine {
   float*    d_logits_batch_{nullptr};// [4 * vocab] for batched multi-column MTP lm_head!
   int32_t*  d_head_topk_{nullptr};  // [4 * head_rescore_k] for 4-bit head + BF16 rescore!
   HeadScreenScratch head_sc_{};     // provably lossless Cauchy-Schwarz Q4 lm_head screen scratch
+  const float* draft_prior_dev_ = nullptr;  // full-vocab prior scores for 32K+band draft LM head
+  bool last_lm_head_used_screen_ = false;
   float*    d_argmax_vals_{nullptr};// [64]
   int32_t*  d_argmax_ids_{nullptr}; // [64]
   int32_t*  d_argmax_{nullptr};     // [4]

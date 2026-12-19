@@ -79,6 +79,12 @@ void LaunchLmHeadCauchyScreen(const PlanarQ8& exact_q8, const PlanarIq4Nl& coars
                               float* out_logits, int M, int N, int K,
                               double margin, hipStream_t stream);
 
+// 32K Prefix + 32-token Band-Selected Draft LM Head (provably lossless for MTP speculation;
+// Portions adapted from Crucible jaedync/crucible-strix-halo, Apache-2.0).
+void LaunchDraftHeadPrefixBands(const PlanarIq4Nl& draft_q4, const PlanarActQ8& X,
+                                const float* prior_logits, float* out_logits,
+                                int M, int K, int prefix, hipStream_t stream);
+
 void LaunchHcReadRmsNormDualQ8(const float* streams, const float* w_read, const float* norm,
                                float* out_f32, const PlanarActQ8& out_pq8, BlockQ8_1* out_q8_opt,
                                int n_tokens, int n_embd, float eps, hipStream_t stream);
