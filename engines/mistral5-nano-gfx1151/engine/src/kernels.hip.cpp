@@ -2936,6 +2936,189 @@ k_mqa_attn_wmma_prefill(const float* __restrict__ q,
   }
 }
 
+// ---------- 128-Key GatherAttention Native FP16 WMMA MQA Prefill (256 threads, 18.6 KiB LDS, 3 local barriers/128k) ----------
+// Portions adapted from Crucible (jaedync/crucible-strix-halo), Apache-2.0.
+// Zero K/V LDS staging, 8 waves x 16 keys/wave QK^T WMMA, 256-thread half-wave DPP softmax, branchless FP32-prob register-FMA PV.
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+__device__ __forceinline__ auto d_buf_rsrc(const void* ptr, uint32_t bytes) {
+  return __builtin_amdgcn_make_buffer_rsrc(const_cast<void*>(ptr), short(0), bytes, 0x31004000);
+}
+#endif
+
+__global__ void __launch_bounds__(256)
+k_mqa_attn_gather128(const float* __restrict__ q,
+                     const uint16_t* __restrict__ k_cache,
+                     const uint16_t* __restrict__ v_cache,
+                     const int32_t* __restrict__ topk_idx,
+                     float* __restrict__ out,
+                     int pos_start, int n_kv, int top_k) {
+  constexpr int D = 256;
+  constexpr int H = 16;
+  // Reverse-order causal block scheduling: launch heaviest late tokens first to eliminate CU tail imbalance.
+  const int t_tok = (static_cast<int>(gridDim.x) - 1) - static_cast<int>(blockIdx.x);
+  const int t     = threadIdx.x;  // 0..255
+  const int w     = t >> 5;       // 0..7
+  const int l     = t & 31;       // 0..31
+  const int q_pos = pos_start + t_tok;
+
+  const int n_attend = (topk_idx != nullptr) ? top_k : (q_pos + 1);
+  const int32_t* idx_row = topk_idx ? (topk_idx + static_cast<size_t>(t_tok) * top_k) : nullptr;
+
+  __shared__ f16x16_t sh_q[16][H];
+  __shared__ float    sh_score[128][20];
+  __shared__ uint32_t sh_voff[128];
+  __shared__ float    sh_rescale[H];
+
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+  const auto v_rsrc = d_buf_rsrc(v_cache, static_cast<uint32_t>(n_kv) * static_cast<uint32_t>(D * 2));
+#endif
+
+  // Pack Q[16][256] -> FP16 into sh_q[dt][h] ONCE (each thread packs 16 contiguous floats)
+  {
+    const int h_q = t >> 4;   // 0..15
+    const int dt  = t & 15;   // 0..15
+    const float* q_src = q + (static_cast<size_t>(t_tok) * H + h_q) * D + dt * 16;
+    f16x16_t qv;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      float4 f4 = *reinterpret_cast<const float4*>(q_src + i * 4);
+      qv[i * 4 + 0] = (_Float16)f4.x;
+      qv[i * 4 + 1] = (_Float16)f4.y;
+      qv[i * 4 + 2] = (_Float16)f4.z;
+      qv[i * 4 + 3] = (_Float16)f4.w;
+    }
+    sh_q[dt][h_q] = qv;
+  }
+
+  float maximum = -INFINITY;
+  float denominator = 0.0f;
+  const int head0 = (t >> 6) * 4;   // 0, 4, 8, 12
+  const int chan0 = (t & 63) * 4;   // 0..252
+  float sums[4][4];
+#pragma unroll
+  for (int h = 0; h < 4; ++h)
+#pragma unroll
+    for (int c = 0; c < 4; ++c) sums[h][c] = 0.0f;
+
+  auto local_sync = []() {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+  };
+
+  for (int base = 0; base < n_attend; base += 128) {
+    const int tile_len = min(128, n_attend - base);
+    local_sync();
+
+    // 1) QK^T: wave w owns keys [w*16 .. w*16+15], zero K LDS staging
+    const int i = w * 16 + (l & 15);
+    int ik = -1;
+    if (i < tile_len) {
+      int cand = idx_row ? idx_row[base + i] : (base + i);
+      if (cand >= 0 && cand <= q_pos) ik = cand;
+    }
+    if (l < 16) sh_voff[i] = static_cast<uint32_t>(ik >= 0 ? ik : 0) * static_cast<uint32_t>(D * 2);
+
+    const uint16_t* k_row = k_cache + static_cast<size_t>(ik >= 0 ? ik : 0) * D;
+    f32x8_t acc = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll 4
+    for (int j = 0; j < 16; ++j) {
+      f16x16_t a = sh_q[j][l & 15];
+      f16x16_t b = *reinterpret_cast<const f16x16_t*>(k_row + j * 16);
+      acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc);
+    }
+#pragma unroll
+    for (int h = 0; h < 8; ++h) {
+      sh_score[i][2 * h + (l >> 4)] = (ik >= 0) ? (acc[h] * 0.0625f) : -INFINITY;
+    }
+    local_sync();
+
+    // 2) Parallel Online Softmax: each half-wave (16 lanes) owns 1 head over 128 keys
+    const int hw = t >> 4;
+    const int hl = t & 15;
+    float peak = maximum;
+    float s[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      s[j] = sh_score[hl + 16 * j][hw];
+      peak = fmaxf(peak, s[j]);
+    }
+    peak = fmaxf(peak, d_lane_xor<8>(peak));
+    peak = fmaxf(peak, d_lane_xor<4>(peak));
+    peak = fmaxf(peak, d_lane_xor<2>(peak));
+    peak = fmaxf(peak, d_lane_xor<1>(peak));
+
+    const float origin = (peak == -INFINITY) ? 0.0f : peak;
+    float local = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      float p = __expf(s[j] - origin);
+      local += p;
+      sh_score[hl + 16 * j][hw] = p;
+    }
+    local += d_lane_xor<8>(local);
+    local += d_lane_xor<4>(local);
+    local += d_lane_xor<2>(local);
+    local += d_lane_xor<1>(local);
+
+    const float resc = (maximum == -INFINITY) ? 0.0f : __expf(maximum - origin);
+    denominator = fmaf(denominator, resc, local);
+    maximum = peak;
+    if (hl == 0) sh_rescale[hw] = resc;
+    local_sync();
+
+    // 3) Register-FMA PV: each thread owns 4 heads x 4 value channels, zero V LDS staging
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+      float rs = sh_rescale[head0 + h];
+#pragma unroll
+      for (int c = 0; c < 4; ++c) sums[h][c] *= rs;
+    }
+#pragma unroll 8
+    for (int j = 0; j < tile_len; ++j) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+      const auto raw64 = __builtin_amdgcn_raw_buffer_load_b64(
+          v_rsrc, sh_voff[j] + static_cast<uint32_t>(chan0 * 2), 0, 0);
+      const __half2* h2 = reinterpret_cast<const __half2*>(&raw64);
+#else
+      uint2 bits = *reinterpret_cast<const uint2*>(
+          reinterpret_cast<const uint8_t*>(v_cache) + sh_voff[j] + chan0 * 2);
+      const __half2* h2 = reinterpret_cast<const __half2*>(&bits);
+#endif
+      float2 v01 = __half22float2(h2[0]);
+      float2 v23 = __half22float2(h2[1]);
+      float4 p4 = *reinterpret_cast<const float4*>(&sh_score[j][head0]);
+      sums[0][0] = fmaf(v01.x, p4.x, sums[0][0]); sums[0][1] = fmaf(v01.y, p4.x, sums[0][1]);
+      sums[0][2] = fmaf(v23.x, p4.x, sums[0][2]); sums[0][3] = fmaf(v23.y, p4.x, sums[0][3]);
+      sums[1][0] = fmaf(v01.x, p4.y, sums[1][0]); sums[1][1] = fmaf(v01.y, p4.y, sums[1][1]);
+      sums[1][2] = fmaf(v23.x, p4.y, sums[1][2]); sums[1][3] = fmaf(v23.y, p4.y, sums[1][3]);
+      sums[2][0] = fmaf(v01.x, p4.z, sums[2][0]); sums[2][1] = fmaf(v01.y, p4.z, sums[2][1]);
+      sums[2][2] = fmaf(v23.x, p4.z, sums[2][2]); sums[2][3] = fmaf(v23.y, p4.z, sums[2][3]);
+      sums[3][0] = fmaf(v01.x, p4.w, sums[3][0]); sums[3][1] = fmaf(v01.y, p4.w, sums[3][1]);
+      sums[3][2] = fmaf(v23.x, p4.w, sums[3][2]); sums[3][3] = fmaf(v23.y, p4.w, sums[3][3]);
+    }
+  }
+
+  if ((t & 15) == 0) {
+    sh_rescale[t >> 4] = (denominator > 0.0f) ? (1.0f / denominator) : 0.0f;
+  }
+  local_sync();
+#pragma unroll
+  for (int h = 0; h < 4; ++h) {
+    float inv_l = sh_rescale[head0 + h];
+    *reinterpret_cast<float4*>(out + (static_cast<size_t>(t_tok) * H + head0 + h) * D + chan0) =
+        make_float4(sums[h][0] * inv_l, sums[h][1] * inv_l, sums[h][2] * inv_l, sums[h][3] * inv_l);
+  }
+}
+
 // ---------- Warp-Parallel MoE Router (512 experts, sigmoid + score bias, top-10, norm * 3.16) ----------
 __global__ void __launch_bounds__(256)
 k_moe_route_topk(const float* __restrict__ logits,
@@ -5550,8 +5733,17 @@ void LaunchMqaAttention(const float* q, const uint16_t* k_cache, const uint16_t*
                         int n_tokens, int pos_start, int n_kv, int top_k,
                         int n_heads, int head_dim, hipStream_t stream) {
   if (n_tokens > 4 && n_heads == 16 && head_dim == 256) {
-    hipLaunchKernelGGL(k_mqa_attn_wmma_prefill, dim3(n_tokens), dim3(128), 0, stream,
-                       q, k_cache, v_cache, topk_idx, out, pos_start, n_kv, top_k);
+    static const bool use_gather = []() {
+      const char* v = std::getenv("TOBU_NEMO_MQA_GATHER");
+      return !(v != nullptr && std::strcmp(v, "0") == 0);
+    }();
+    if (use_gather) {
+      hipLaunchKernelGGL(k_mqa_attn_gather128, dim3(n_tokens), dim3(256), 0, stream,
+                         q, k_cache, v_cache, topk_idx, out, pos_start, n_kv, top_k);
+    } else {
+      hipLaunchKernelGGL(k_mqa_attn_wmma_prefill, dim3(n_tokens), dim3(128), 0, stream,
+                         q, k_cache, v_cache, topk_idx, out, pos_start, n_kv, top_k);
+    }
     return;
   }
   int n_attend = (topk_idx != nullptr) ? top_k : n_kv;
