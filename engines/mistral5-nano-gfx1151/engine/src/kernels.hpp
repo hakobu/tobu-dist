@@ -58,6 +58,19 @@ void LaunchLinearPlanarQ8(const PlanarQ8& W, const PlanarActQ8& X, float* out_f3
                           int M, int N, int K, hipStream_t stream,
                           bool apply_act = false, float relu_clamp = 16.0f);
 
+// Native BF16 WMMA TileProduct<128|256> dense prefill GEMM (zero extra VRAM via existing bf16 scratch;
+// Portions adapted from Crucible jaedync/crucible-strix-halo, Apache-2.0).
+void LaunchPackF32ToBf16Panel(const float* x_f32, uint16_t* dst_panel,
+                              int n_tokens, int K, hipStream_t stream);
+void LaunchExpandPlanarQ8ToBf16Panel(const PlanarQ8& W, uint16_t* dst_panel,
+                                     int M, int K, hipStream_t stream);
+void LaunchGemmBf16TileProduct(const uint16_t* x_panel, const uint16_t* w_panel,
+                               float* out_f32, int n_tokens, int M, int K,
+                               bool apply_act, float relu_clamp, hipStream_t stream);
+void LaunchGemmBf16TileProductPanelOut(const uint16_t* x_panel, const uint16_t* w_panel,
+                                       uint16_t* out_panel, int n_tokens, int M, int K,
+                                       float relu_clamp, hipStream_t stream);
+
 void LaunchLinearPlanarIq4(const PlanarIq4Nl& W, const PlanarActQ8& X, float* out_f32,
                            int M, int N, int K, hipStream_t stream,
                            bool apply_act = false, float relu_clamp = 16.0f);

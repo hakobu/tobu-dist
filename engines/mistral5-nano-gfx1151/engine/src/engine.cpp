@@ -704,13 +704,44 @@ void NemoEngine::Reset() {
   last_lm_head_used_screen_ = false;
 }
 
+static bool UseBf16DensePrefill() {
+  static const bool enabled = []() {
+    const char* v = std::getenv("TOBU_NEMO_BF16_DENSE");
+    return !(v != nullptr && std::strcmp(v, "0") == 0);
+  }();
+  return enabled;
+}
+
 void NemoEngine::RunLinearOn(hipStream_t s, hipblasHandle_t blas,
                              BlockQ8_1* q8_scratch, const PlanarActQ8& pq8_scratch,
                              uint16_t* bf16_w, uint16_t* bf16_x,
                              const DevTensor& w, const float* x_f32, const BlockQ8_1* x_q8,
                              const PlanarActQ8* x_pq8,
-                             float* out_f32, int n_tokens, bool apply_act) {
+                             float* out_f32, int n_tokens, bool apply_act,
+                             const uint16_t* x_bf16_panel) {
   if (w.pq8.w != nullptr) {
+    const int m_pad = (n_tokens + 127) & ~127;
+    const size_t w_cap = (bf16_w == d_bf16_w_)
+                             ? (static_cast<size_t>(12288) * cfg_.n_embd)
+                             : (static_cast<size_t>(cfg_.n_embd) * cfg_.n_embd);
+    const size_t x_cap = (bf16_x == d_bf16_x_)
+                             ? (static_cast<size_t>(opts_.max_batch) * 12288)
+                             : (static_cast<size_t>(opts_.max_batch) * cfg_.n_embd);
+    if (UseBf16DensePrefill() && n_tokens >= 128 &&
+        (w.rows & 127) == 0 && (w.cols & 31) == 0 &&
+        bf16_w != nullptr && (x_bf16_panel != nullptr || bf16_x != nullptr) &&
+        static_cast<size_t>(w.rows) * w.cols <= w_cap &&
+        (x_bf16_panel != nullptr || static_cast<size_t>(m_pad) * w.cols <= x_cap)) {
+      const uint16_t* xp = x_bf16_panel;
+      if (xp == nullptr) {
+        LaunchPackF32ToBf16Panel(x_f32, bf16_x, n_tokens, w.cols, s);
+        xp = bf16_x;
+      }
+      LaunchExpandPlanarQ8ToBf16Panel(w.pq8, bf16_w, w.rows, w.cols, s);
+      LaunchGemmBf16TileProduct(xp, bf16_w, out_f32, n_tokens, w.rows, w.cols,
+                                apply_act, cfg_.relu_clamp, s);
+      return;
+    }
     PlanarActQ8 pq = pq8_scratch;
     if (x_pq8 != nullptr) {
       pq = *x_pq8;
@@ -743,9 +774,9 @@ void NemoEngine::RunLinearOn(hipStream_t s, hipblasHandle_t blas,
 
 void NemoEngine::RunLinear(const DevTensor& w, const float* x_f32, const BlockQ8_1* x_q8,
                            float* out_f32, int n_tokens, bool apply_act,
-                           const PlanarActQ8* x_pq8) {
+                           const PlanarActQ8* x_pq8, const uint16_t* x_bf16_panel) {
   RunLinearOn(stream_, blas_, d_x_q8_, d_x_pq8_, d_bf16_w_, d_bf16_x_,
-              w, x_f32, x_q8, x_pq8, out_f32, n_tokens, apply_act);
+              w, x_f32, x_q8, x_pq8, out_f32, n_tokens, apply_act, x_bf16_panel);
 }
 
 void NemoEngine::RunLmHead(const float* h_f32, const BlockQ8_1* h_q8, const PlanarActQ8* h_pq8,
@@ -884,11 +915,20 @@ void NemoEngine::RunGdpBlock(const DevLayer& l, const float* x, const BlockQ8_1*
     ProfScope ps(this, ProfPhase::GDP_PROJ);
     const BlockQ8_1* xq = x_q8;
     const PlanarActQ8* xpq = x_pq8;
-    bool any_pq = (l.wq.pq8.w || l.wk.pq8.w || l.wv.pq8.w || l.wg.pq8.w ||
-                   l.wq.piq4.w || l.wk.piq4.w || l.wv.piq4.w || l.wg.piq4.w);
-    if (any_pq && xpq == nullptr) {
-      LaunchQuantizePlanarQ8(x, d_x_pq8_, n_tokens, cfg_.n_embd, stream_);
-      xpq = &d_x_pq8_;
+    const uint16_t* xbp = nullptr;
+    const int m_pad = (n_tokens + 127) & ~127;
+    if (UseBf16DensePrefill() && n_tokens >= 128 &&
+        static_cast<size_t>(m_pad) * cfg_.n_embd <= static_cast<size_t>(opts_.max_batch) * 12288 &&
+        l.wq.pq8.w != nullptr && l.wk.pq8.w != nullptr && l.wv.pq8.w != nullptr && l.wg.pq8.w != nullptr) {
+      LaunchPackF32ToBf16Panel(x, d_bf16_x_, n_tokens, cfg_.n_embd, stream_);
+      xbp = d_bf16_x_;
+    } else {
+      bool any_pq = (l.wq.pq8.w || l.wk.pq8.w || l.wv.pq8.w || l.wg.pq8.w ||
+                     l.wq.piq4.w || l.wk.piq4.w || l.wv.piq4.w || l.wg.piq4.w);
+      if (any_pq && xpq == nullptr) {
+        LaunchQuantizePlanarQ8(x, d_x_pq8_, n_tokens, cfg_.n_embd, stream_);
+        xpq = &d_x_pq8_;
+      }
     }
     bool any_q8 = ((l.wq.type == GgmlType::IQ4_NL && !l.wq.piq4.w) ||
                    (l.wk.type == GgmlType::IQ4_NL && !l.wk.piq4.w) ||
@@ -900,10 +940,10 @@ void NemoEngine::RunGdpBlock(const DevLayer& l, const float* x, const BlockQ8_1*
       LaunchQuantizeQ8_1(x, d_x_q8_, n_tokens, cfg_.n_embd, stream_);
       xq = d_x_q8_;
     }
-    RunLinear(l.wq,        x, xq, d_q_,     n_tokens, false, xpq);
-    RunLinear(l.wk,        x, xq, d_k_,     n_tokens, false, xpq);
-    RunLinear(l.wv,        x, xq, d_v_,     n_tokens, false, xpq);
-    RunLinear(l.wg,        x, xq, d_gate_,  n_tokens, false, xpq);
+    RunLinear(l.wq,        x, xq, d_q_,     n_tokens, false, xpq, xbp);
+    RunLinear(l.wk,        x, xq, d_k_,     n_tokens, false, xpq, xbp);
+    RunLinear(l.wv,        x, xq, d_v_,     n_tokens, false, xpq, xbp);
+    RunLinear(l.wg,        x, xq, d_gate_,  n_tokens, false, xpq, xbp);
     if (n_tokens > 4 && l.ssm_alpha.type == GgmlType::BF16 && l.ssm_beta.type == GgmlType::BF16) {
       LaunchLinearBf16PairHipblas(blas_,
                                    static_cast<const uint16_t*>(l.ssm_alpha.ptr),
@@ -932,7 +972,10 @@ void NemoEngine::RunGdpBlock(const DevLayer& l, const float* x, const BlockQ8_1*
   const bool can_fused_gdp = (n_tokens > 4 && !save_rb_slots &&
                               cfg_.ssm_state_size == 128 && cfg_.ssm_v_head_dim == 64 && cfg_.ssm_householder == 3);
   if (can_fused_gdp) {
-    const bool wo_uses_pq8 = (l.wo.pq8.w != nullptr || l.wo.piq4.w != nullptr);
+    const int m_pad = (n_tokens + 127) & ~127;
+    const bool wo_uses_bf16 = (UseBf16DensePrefill() && l.wo.pq8.w != nullptr && n_tokens >= 128 &&
+                               static_cast<size_t>(m_pad) * l.wo.cols <= static_cast<size_t>(opts_.max_batch) * 12288);
+    const bool wo_uses_pq8 = !wo_uses_bf16 && (l.wo.pq8.w != nullptr || l.wo.piq4.w != nullptr);
     {
       ProfScope ps(this, ProfPhase::GDP_STEP);
       LaunchGdpFusedPrefill(d_q_, d_k_, d_v_, d_gate_, d_alpha_, d_beta_,
@@ -992,7 +1035,14 @@ void NemoEngine::RunMqaDsaBlock(const DevLayer& l, const float* x, const BlockQ8
   const PlanarActQ8* xpq = x_pq8;
   {
     ProfScope ps(this, ProfPhase::MQA_PROJ);
-    if (xpq == nullptr && (l.wq.pq8.w != nullptr || l.wq.piq4.w != nullptr)) {
+    const uint16_t* xbp = nullptr;
+    const int m_pad = (n_tokens + 127) & ~127;
+    if (UseBf16DensePrefill() && n_tokens >= 128 &&
+        static_cast<size_t>(m_pad) * cfg_.n_embd <= static_cast<size_t>(opts_.max_batch) * 12288 &&
+        l.wq.pq8.w != nullptr && l.wk.pq8.w != nullptr && l.wv.pq8.w != nullptr) {
+      LaunchPackF32ToBf16Panel(x, d_bf16_x_, n_tokens, cfg_.n_embd, stream_);
+      xbp = d_bf16_x_;
+    } else if (xpq == nullptr && (l.wq.pq8.w != nullptr || l.wq.piq4.w != nullptr)) {
       LaunchQuantizePlanarQ8(x, d_x_pq8_, n_tokens, cfg_.n_embd, stream_);
       xpq = &d_x_pq8_;
     }
@@ -1001,9 +1051,9 @@ void NemoEngine::RunMqaDsaBlock(const DevLayer& l, const float* x, const BlockQ8
       LaunchQuantizeQ8_1(x, d_x_q8_, n_tokens, cfg_.n_embd, stream_);
       xq = d_x_q8_;
     }
-    RunLinear(l.wq, x, xq, d_q_, n_tokens, false, xpq);
-    RunLinear(l.wk, x, xq, d_k_, n_tokens, false, xpq);
-    RunLinear(l.wv, x, xq, d_v_, n_tokens, false, xpq);
+    RunLinear(l.wq, x, xq, d_q_, n_tokens, false, xpq, xbp);
+    RunLinear(l.wk, x, xq, d_k_, n_tokens, false, xpq, xbp);
+    RunLinear(l.wv, x, xq, d_v_, n_tokens, false, xpq, xbp);
   }
 
   {
@@ -1154,6 +1204,22 @@ void NemoEngine::RunSharedExpert(const DevLayer& l, const float* x_ffn, const Bl
                                  const PlanarActQ8* x_ffn_pq8,
                                  float* out_shexp, int n_tokens) {
   ProfScope ps(this, ProfPhase::MOE_SHEXP);
+  const int m_pad = (n_tokens + 127) & ~127;
+  if (UseBf16DensePrefill() && n_tokens >= 128 &&
+      l.ffn_up_shexp.pq8.w != nullptr && l.ffn_down_shexp.pq8.w != nullptr &&
+      (l.ffn_up_shexp.rows & 127) == 0 && (l.ffn_up_shexp.cols & 31) == 0 &&
+      (l.ffn_down_shexp.rows & 127) == 0 && l.ffn_down_shexp.cols == l.ffn_up_shexp.rows &&
+      static_cast<size_t>(m_pad) * l.ffn_up_shexp.rows <= static_cast<size_t>(opts_.max_batch) * 12288) {
+    uint16_t* x_pan = reinterpret_cast<uint16_t*>(d_buf_a_);
+    LaunchPackF32ToBf16Panel(x_ffn, x_pan, n_tokens, l.ffn_up_shexp.cols, stream_);
+    LaunchExpandPlanarQ8ToBf16Panel(l.ffn_up_shexp.pq8, d_bf16_w_, l.ffn_up_shexp.rows, l.ffn_up_shexp.cols, stream_);
+    LaunchGemmBf16TileProductPanelOut(x_pan, d_bf16_w_, d_bf16_x_, n_tokens,
+                                      l.ffn_up_shexp.rows, l.ffn_up_shexp.cols, cfg_.relu_clamp, stream_);
+    LaunchExpandPlanarQ8ToBf16Panel(l.ffn_down_shexp.pq8, d_bf16_w_, l.ffn_down_shexp.rows, l.ffn_down_shexp.cols, stream_);
+    LaunchGemmBf16TileProduct(d_bf16_x_, d_bf16_w_, out_shexp, n_tokens,
+                              l.ffn_down_shexp.rows, l.ffn_down_shexp.cols, false, cfg_.relu_clamp, stream_);
+    return;
+  }
   RunLinear(l.ffn_up_shexp, x_ffn, x_ffn_q8, d_buf_a_, n_tokens, /*apply_act=*/true, x_ffn_pq8);
   RunLinear(l.ffn_down_shexp, d_buf_a_, nullptr, out_shexp, n_tokens);
 }
@@ -1395,8 +1461,24 @@ void NemoEngine::ForwardTrunkChunkDev(const int32_t* d_ids, int n_tokens, int po
         }
       } else {
         ProfScope ps(this, ProfPhase::DENSE_FFN);
-        RunLinear(l.ffn_up, d_x_, q8_opt, d_buf_a_, n_tokens, /*apply_act=*/true, &d_x_pq8_);
-        RunLinear(l.ffn_down, d_buf_a_, nullptr, d_moe_out_, n_tokens);
+        const int m_pad = (n_tokens + 127) & ~127;
+        if (UseBf16DensePrefill() && n_tokens >= 128 &&
+            l.ffn_up.pq8.w != nullptr && l.ffn_down.pq8.w != nullptr &&
+            (l.ffn_up.rows & 127) == 0 && (l.ffn_up.cols & 31) == 0 &&
+            (l.ffn_down.rows & 127) == 0 && l.ffn_down.cols == l.ffn_up.rows &&
+            static_cast<size_t>(m_pad) * l.ffn_up.rows <= static_cast<size_t>(opts_.max_batch) * 12288) {
+          uint16_t* x_pan = reinterpret_cast<uint16_t*>(d_buf_a_);
+          LaunchPackF32ToBf16Panel(d_x_, x_pan, n_tokens, l.ffn_up.cols, stream_);
+          LaunchExpandPlanarQ8ToBf16Panel(l.ffn_up.pq8, d_bf16_w_, l.ffn_up.rows, l.ffn_up.cols, stream_);
+          LaunchGemmBf16TileProductPanelOut(x_pan, d_bf16_w_, d_bf16_x_, n_tokens,
+                                            l.ffn_up.rows, l.ffn_up.cols, cfg_.relu_clamp, stream_);
+          LaunchExpandPlanarQ8ToBf16Panel(l.ffn_down.pq8, d_bf16_w_, l.ffn_down.rows, l.ffn_down.cols, stream_);
+          LaunchGemmBf16TileProduct(d_bf16_x_, d_bf16_w_, d_moe_out_, n_tokens,
+                                    l.ffn_down.rows, l.ffn_down.cols, false, cfg_.relu_clamp, stream_);
+        } else {
+          RunLinear(l.ffn_up, d_x_, q8_opt, d_buf_a_, n_tokens, /*apply_act=*/true, &d_x_pq8_);
+          RunLinear(l.ffn_down, d_buf_a_, nullptr, d_moe_out_, n_tokens);
+        }
       }
       finish_layer_mix(l.hc_ffn_mix.ptr, l.hc_ffn_write.ptr, d_moe_out_);
     } else {

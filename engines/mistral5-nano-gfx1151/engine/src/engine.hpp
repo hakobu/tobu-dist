@@ -201,13 +201,15 @@ class NemoEngine {
  private:
   void RunLinear(const DevTensor& w, const float* x_f32, const BlockQ8_1* x_q8,
                  float* out_f32, int n_tokens, bool apply_act = false,
-                 const PlanarActQ8* x_pq8 = nullptr);
+                 const PlanarActQ8* x_pq8 = nullptr,
+                 const uint16_t* x_bf16_panel = nullptr);
   void RunLinearOn(hipStream_t s, hipblasHandle_t blas,
                    BlockQ8_1* q8_scratch, const PlanarActQ8& pq8_scratch,
                    uint16_t* bf16_w, uint16_t* bf16_x,
                    const DevTensor& w, const float* x_f32, const BlockQ8_1* x_q8,
                    const PlanarActQ8* x_pq8,
-                   float* out_f32, int n_tokens, bool apply_act = false);
+                   float* out_f32, int n_tokens, bool apply_act = false,
+                   const uint16_t* x_bf16_panel = nullptr);
   void RunLmHead(const float* h_f32, const BlockQ8_1* h_q8, const PlanarActQ8* h_pq8,
                  int n_tokens, float* out_logits, bool use_screen = false, double screen_margin = 0.0);
   void RunRoutedMoe(const DevLayer& l, const float* routed, const BlockQ8_1* routed_q8,
