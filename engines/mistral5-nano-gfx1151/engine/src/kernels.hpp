@@ -245,12 +245,30 @@ struct MoeGroupedScratch {
   int32_t*    tile_off{nullptr};       // [max_tiles]
   int32_t*    tile_cnt{nullptr};       // [max_tiles]
   int32_t*    total_tiles{nullptr};    // [1]
-  int32_t*    unsort_pos{nullptr};     // [B * k_used]
-  BlockQ8_1*  sorted_lat_q8{nullptr};  // [B * k_used * (lat_dim / 32)] (legacy fallback)
-  PlanarActQ8 sorted_lat_pq8{};        // [B * k_used, lat_dim] planar int8 + fp32 scales
-  PlanarActQ8 sorted_h_pq8{};          // [B * k_used, 4096] fused up-proj ACT+requant output!
-  float*      sorted_lat_out{nullptr}; // [B * k_used * lat_dim]
+  int32_t*    unsort_pos{nullptr};      // [B * k_used]
+  int32_t*    sorted_tok{nullptr};      // [B * k_used] token index per sorted route slot
+  BlockQ8_1*  sorted_lat_q8{nullptr};   // [B * k_used * (lat_dim / 32)] (legacy fallback)
+  PlanarActQ8 sorted_lat_pq8{};         // [B * k_used, lat_dim] planar int8 + fp32 scales
+  PlanarActQ8 sorted_h_pq8{};           // [B * k_used, 4096] fused up-proj ACT+requant output!
+  uint16_t*   sorted_lat_bf16{nullptr}; // [96, B * k_used, 8] striped BF16 input for native BF16 WMMA W1
+  uint16_t*   sorted_h_bf16{nullptr};   // [64, B * k_used, 64] striped BF16 intermediate for native BF16 WMMA W2
+  float*      sorted_lat_out{nullptr};  // [B * k_used * lat_dim]
 };
+
+void LaunchMoeGroupedPrepareBf16(const int32_t* ids, const float* lat_f32,
+                                 const MoeGroupedScratch& sc,
+                                 int n_tokens, int k_used, int n_experts, int lat_dim,
+                                 hipStream_t stream);
+
+void LaunchMoeGroupedBf16W1(const uint16_t* sorted_lat_bf16, const PlanarMxfp4& w_up_exps,
+                            const MoeGroupedScratch& sc, uint16_t* sorted_h_bf16,
+                            int n_tokens, int k_used, int n_experts, float relu_clamp,
+                            hipStream_t stream);
+
+void LaunchMoeGroupedBf16W2(const uint16_t* sorted_h_bf16, const PlanarMxfp4& w_down_exps,
+                            const MoeGroupedScratch& sc, float* out_sorted,
+                            int n_tokens, int k_used, int n_experts,
+                            hipStream_t stream);
 
 void LaunchMoePlanarUpAct(const PlanarActQ8& lat, const PlanarMxfp4& w_up_exps,
                           const int32_t* ids, float* out_h,

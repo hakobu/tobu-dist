@@ -4276,6 +4276,361 @@ k_moe_grouped_planar_mxfp4_wmma(const int8_t* __restrict__ x_i8,
   }
 }
 
+// ---------- Native gfx1151 BF16 WMMA Grouped MoE (v_perm_b32 E2M1->BF16, 16-24 KB LDS, 2-4 WG/CU) ----------
+// Portions adapted from Crucible (jaedync/crucible-strix-halo), Apache-2.0.
+using Bf16x16 = short __attribute__((ext_vector_type(16)));
+using F32x8   = float __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ void d_local_sync() {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+  __builtin_amdgcn_s_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+  __syncthreads();
+#endif
+}
+
+// Exact OCP MXFP4 (E2M1 x UE8M0) -> BF16 hardware v_perm_b32 decoder for GGUF split-half layout.
+// Uses only 8 v_perm_b32 ops per 8 elements (no final interleave needed for split-half GGUF qs[0..15]).
+struct BfTableE2M1 {
+  uint32_t lo0, lo1, hi0, hi1;
+  __device__ __forceinline__ explicit BfTableE2M1(unsigned e) {
+    lo0 = (e & 1u) ? 0xc0800000u : 0x40008000u;
+    lo1 = (e & 1u) ? 0xc0804000u : 0x4000c080u;
+    if (e < 2u) lo0 = e ? 0xc0804000u : 0x60402000u;
+    hi0 = (e >> 1) * 0x01010000u + ((e ? e - 1u : 0u) >> 1) * 256u;
+    hi1 = ((e + 1u) >> 1) * 0x0101u + ((e + 2u) >> 1) * 0x01010000u;
+  }
+  __device__ __forceinline__ static uint32_t Perm(uint32_t a, uint32_t b, uint32_t sel) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+    return __builtin_amdgcn_perm(b, a, sel);
+#else
+    uint64_t data = static_cast<uint64_t>(a) | (static_cast<uint64_t>(b) << 32);
+    uint32_t res = 0;
+    for (int j = 0; j < 4; ++j) {
+      unsigned idx = (sel >> (j * 8)) & 7u;
+      res |= static_cast<uint32_t>((data >> (idx * 8)) & 0xFFu) << (j * 8);
+    }
+    return res;
+#endif
+  }
+  __device__ __forceinline__ void UnpackWord(uint32_t word,
+                                             uint32_t& lo01, uint32_t& lo23,
+                                             uint32_t& hi01, uint32_t& hi23) const {
+    uint32_t even = word & 0x07070707u;
+    uint32_t odd  = (word >> 4) & 0x07070707u;
+    uint32_t l = Perm(lo0, lo1, even);
+    uint32_t r = Perm(lo0, lo1, odd);
+    uint32_t h = Perm(hi0, hi1, even) | ((word << 4) & 0x80808080u);
+    uint32_t s = Perm(hi0, hi1, odd)  | (word & 0x80808080u);
+    lo01 = Perm(l, h, 0x05010400u);
+    lo23 = Perm(l, h, 0x07030602u);
+    hi01 = Perm(r, s, 0x05010400u);
+    hi23 = Perm(r, s, 0x07030602u);
+  }
+  __device__ __forceinline__ void UnpackSplit(uint4 raw, uint4 (&out)[4]) const {
+    uint32_t a0, a1, b0, b1, a2, a3, b2, b3;
+    UnpackWord(raw.x, a0, a1, b0, b1);
+    UnpackWord(raw.y, a2, a3, b2, b3);
+    out[0] = make_uint4(a0, a1, a2, a3);  // elements 0..7
+    out[2] = make_uint4(b0, b1, b2, b3);  // elements 16..23
+    UnpackWord(raw.z, a0, a1, b0, b1);
+    UnpackWord(raw.w, a2, a3, b2, b3);
+    out[1] = make_uint4(a0, a1, a2, a3);  // elements 8..15
+    out[3] = make_uint4(b0, b1, b2, b3);  // elements 24..31
+  }
+};
+
+__device__ __forceinline__ Bf16x16 d_join_bf16(uint4 lo, uint4 hi) {
+  uint4 pair[2] = {lo, hi};
+  return __builtin_bit_cast(Bf16x16, pair);
+}
+
+__global__ void __launch_bounds__(256)
+k_moe_scatter_route(const int32_t* __restrict__ ids,
+                    int32_t* __restrict__ exp_cur,
+                    int32_t* __restrict__ unsort_pos,
+                    int32_t* __restrict__ sorted_tok,
+                    int n_pairs, int k_used) {
+  int p = blockIdx.x * 256 + threadIdx.x;
+  if (p >= n_pairs) return;
+  int pos = atomicAdd(&exp_cur[ids[p]], 1);
+  unsort_pos[p] = pos;
+  sorted_tok[pos] = p / k_used;
+}
+
+// Gather FP32 latent activations into striped BF16 [96][slots][8] for coalesced W1 reads
+__global__ void __launch_bounds__(256)
+k_moe_group_input_bf16(const float* __restrict__ lat_f32,
+                       const int32_t* __restrict__ sorted_tok,
+                       uint16_t* __restrict__ sorted_lat_bf16,
+                       int slots) {
+  constexpr int kVecs = 768 / 8;
+  int i = blockIdx.x * 256 + threadIdx.x;
+  int r = i / kVecs;
+  int col = i % kVecs;
+  if (r >= slots) return;
+  int tok = sorted_tok[r];
+  const float* src = lat_f32 + static_cast<size_t>(tok) * 768 + col * 8;
+  float4 v0 = *reinterpret_cast<const float4*>(src);
+  float4 v1 = *reinterpret_cast<const float4*>(src + 4);
+  uint32_t p0 = static_cast<uint32_t>(d_f32_to_bf16(v0.x)) | (static_cast<uint32_t>(d_f32_to_bf16(v0.y)) << 16);
+  uint32_t p1 = static_cast<uint32_t>(d_f32_to_bf16(v0.z)) | (static_cast<uint32_t>(d_f32_to_bf16(v0.w)) << 16);
+  uint32_t p2 = static_cast<uint32_t>(d_f32_to_bf16(v1.x)) | (static_cast<uint32_t>(d_f32_to_bf16(v1.y)) << 16);
+  uint32_t p3 = static_cast<uint32_t>(d_f32_to_bf16(v1.z)) | (static_cast<uint32_t>(d_f32_to_bf16(v1.w)) << 16);
+  reinterpret_cast<uint4*>(sorted_lat_bf16)[static_cast<size_t>(col) * slots + r] = make_uint4(p0, p1, p2, p3);
+}
+
+struct Bf16W1Stage {
+  uint4 a[4][128];
+  uint4 b[4][128];
+};
+
+template <int M>
+__device__ __forceinline__ void d_moe_bf16_w1_body(
+    Bf16W1Stage& stage,
+    const uint4* __restrict__ sorted_lat_u4,
+    const uint8_t* __restrict__ w_up_w,
+    const uint8_t* __restrict__ w_up_sc,
+    int w_stride,
+    uint16_t* __restrict__ sorted_h_bf16,
+    int exp_id, int base, int span, int slots, float relu_clamp) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+  constexpr int groups = M / 16;
+  constexpr int loads  = (M + 31) / 32;
+  const int t     = threadIdx.x;
+  const int wave  = t >> 5;
+  const int lane  = t & 31;
+  const int first = blockIdx.x * 128;
+  const int col   = first + t;
+  const int c0    = wave * 32 + (lane & 15);
+
+  const uint8_t* w_row = w_up_w + (static_cast<size_t>(exp_id) * 4096 + col) * w_stride;
+  const size_t sc_base = (static_cast<size_t>(exp_id) * (4096 >> 5) + (col >> 5)) * 24;
+  const int sc_slot    = d_slot_of(col & 31);
+
+  F32x8 acc[groups][2];
+#pragma unroll
+  for (int m = 0; m < groups; ++m) {
+    acc[m][0] = F32x8{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    acc[m][1] = F32x8{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  }
+
+#pragma unroll 1
+  for (int j = 0; j < 768; j += 32) {
+    uint4 inputs[loads];
+#pragma unroll
+    for (int i = 0; i < loads; ++i) {
+      int r = i * 32 + lane;
+      inputs[i] = sorted_lat_u4[static_cast<size_t>((j >> 3) + wave) * slots + base + min(r, span - 1)];
+    }
+    uint4 raw = *reinterpret_cast<const uint4*>(w_row + (j >> 1));
+    uint8_t e = w_up_sc[(sc_base + (j >> 5)) * 32 + sc_slot];
+    uint4 b_dec[4];
+    BfTableE2M1(e).UnpackSplit(raw, b_dec);
+
+    if (j) d_local_sync();
+#pragma unroll
+    for (int i = 0; i < loads; ++i) {
+      int r = i * 32 + lane;
+      if (r < M) stage.a[wave][r] = inputs[i];
+    }
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      stage.b[p][t] = b_dec[p];
+    }
+    d_local_sync();
+
+#pragma unroll
+    for (int p = 0; p < 4; p += 2) {
+      Bf16x16 b0 = d_join_bf16(stage.b[p][c0], stage.b[p + 1][c0]);
+      Bf16x16 b1 = d_join_bf16(stage.b[p][c0 + 16], stage.b[p + 1][c0 + 16]);
+#pragma unroll
+      for (int m = 0; m < groups; ++m) {
+        int a_row = m * 16 + (lane & 15);
+        Bf16x16 a = d_join_bf16(stage.a[p][a_row], stage.a[p + 1][a_row]);
+        acc[m][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b0, acc[m][0]);
+        acc[m][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b1, acc[m][1]);
+      }
+    }
+  }
+
+  const int out_col = first + c0;
+  const size_t strip_off = static_cast<size_t>(out_col >> 6) * slots;
+  const int in_strip = out_col & 63;
+#pragma unroll
+  for (int m = 0; m < groups; ++m) {
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      int r = m * 16 + 2 * k + (lane >> 4);
+      if (r >= span) continue;
+      size_t off = (strip_off + (base + r)) * 64 + in_strip;
+      sorted_h_bf16[off]      = d_f32_to_bf16(d_relu_tanh_sqr(acc[m][0][k], relu_clamp));
+      sorted_h_bf16[off + 16] = d_f32_to_bf16(d_relu_tanh_sqr(acc[m][1][k], relu_clamp));
+    }
+  }
+#endif
+}
+
+__global__ void __launch_bounds__(128)
+k_moe_bf16_w1(const uint16_t* __restrict__ sorted_lat_bf16,
+              const uint8_t* __restrict__ w_up_w,
+              const uint8_t* __restrict__ w_up_sc,
+              int w_stride,
+              const int32_t* __restrict__ tile_exp,
+              const int32_t* __restrict__ tile_off,
+              const int32_t* __restrict__ tile_cnt,
+              const int32_t* __restrict__ total_tiles,
+              uint16_t* __restrict__ sorted_h_bf16,
+              int slots, float relu_clamp) {
+  int tile_id = blockIdx.y;
+  if (tile_id >= total_tiles[0]) return;
+  int span = tile_cnt[tile_id];
+  if (span <= 0) return;
+  int exp_id = tile_exp[tile_id];
+  int base   = tile_off[tile_id];
+  __shared__ Bf16W1Stage stage;
+  const uint4* lat_u4 = reinterpret_cast<const uint4*>(sorted_lat_bf16);
+  if (span <= 16)      d_moe_bf16_w1_body<16>(stage, lat_u4, w_up_w, w_up_sc, w_stride, sorted_h_bf16, exp_id, base, span, slots, relu_clamp);
+  else if (span <= 32) d_moe_bf16_w1_body<32>(stage, lat_u4, w_up_w, w_up_sc, w_stride, sorted_h_bf16, exp_id, base, span, slots, relu_clamp);
+  else if (span <= 64) d_moe_bf16_w1_body<64>(stage, lat_u4, w_up_w, w_up_sc, w_stride, sorted_h_bf16, exp_id, base, span, slots, relu_clamp);
+  else if (span <= 96) d_moe_bf16_w1_body<96>(stage, lat_u4, w_up_w, w_up_sc, w_stride, sorted_h_bf16, exp_id, base, span, slots, relu_clamp);
+  else                 d_moe_bf16_w1_body<128>(stage, lat_u4, w_up_w, w_up_sc, w_stride, sorted_h_bf16, exp_id, base, span, slots, relu_clamp);
+}
+
+struct Bf16W2Stage {
+  uint4 a[8][128];
+  uint4 b[8][64];
+};
+
+template <int M>
+__device__ __forceinline__ void d_moe_bf16_w2_body(
+    Bf16W2Stage& stage,
+    const uint4* __restrict__ sorted_h_u4,
+    const uint8_t* __restrict__ w_down_w,
+    const uint8_t* __restrict__ w_down_sc,
+    int w_stride,
+    float* __restrict__ out_sorted,
+    int exp_id, int base, int span, int slots) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+  constexpr int aLoads  = M / 16;
+  constexpr int groups  = (M <= 64) ? (M / 16) : (M / 32);
+  constexpr int outputs = (M <= 64) ? 1 : 2;
+  const int t         = threadIdx.x;
+  const int lane      = t & 31;
+  const int wave      = t >> 5;
+  const int first     = blockIdx.x * 64;
+  const int r0        = (M <= 64) ? 0 : (t >> 6) * groups * 16;
+  const int c0        = (M <= 64) ? (wave * 16 + (lane & 15)) : ((wave & 1) * 32 + (lane & 15));
+  const int row_local = t >> 1;
+  const int k_half    = t & 1;
+  const int w_col     = first + row_local;
+
+  const uint8_t* w_row = w_down_w + (static_cast<size_t>(exp_id) * 768 + w_col) * w_stride;
+  const size_t sc_base = (static_cast<size_t>(exp_id) * (768 >> 5) + (w_col >> 5)) * 128;
+  const int sc_slot    = d_slot_of(w_col & 31);
+
+  F32x8 acc[groups][outputs];
+#pragma unroll
+  for (int m = 0; m < groups; ++m)
+#pragma unroll
+    for (int h = 0; h < outputs; ++h)
+      acc[m][h] = F32x8{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+  uint4 raw = *reinterpret_cast<const uint4*>(w_row + ((k_half * 32) >> 1));
+  uint8_t e_code = w_down_sc[(sc_base + k_half) * 32 + sc_slot];
+
+#pragma unroll 1
+  for (int j = 0; j < 4096; j += 64) {
+    uint4 b_dec[4];
+    BfTableE2M1(e_code).UnpackSplit(raw, b_dec);
+    if (j) d_local_sync();
+#pragma unroll
+    for (int l = 0; l < aLoads; ++l) {
+      int r = 16 * l + (t >> 3);
+      int grouped = base + min(r, span - 1);
+      size_t at = (static_cast<size_t>(j >> 6) * slots + grouped) * 8 + (t & 7);
+      stage.a[t & 7][r ^ (t & 7)] = sorted_h_u4[at];
+    }
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      stage.b[k_half * 4 + p][row_local ^ (k_half * 4)] = b_dec[p];
+    }
+    int j_next = j + 64;
+    if (j_next < 4096) {
+      raw = *reinterpret_cast<const uint4*>(w_row + ((j_next + k_half * 32) >> 1));
+      e_code = w_down_sc[(sc_base + ((j_next >> 5) + k_half)) * 32 + sc_slot];
+    }
+    d_local_sync();
+
+#pragma unroll
+    for (int p = 0; p < 8; p += 2) {
+      Bf16x16 rhs[outputs];
+#pragma unroll
+      for (int h = 0; h < outputs; ++h) {
+        int col = (c0 + 16 * h) ^ (p & 4);
+        rhs[h] = d_join_bf16(stage.b[p][col], stage.b[p + 1][col]);
+      }
+#pragma unroll
+      for (int m = 0; m < groups; ++m) {
+        int row = r0 + m * 16 + (lane & 15);
+        Bf16x16 lhs = d_join_bf16(stage.a[p][row ^ p], stage.a[p + 1][row ^ (p + 1)]);
+#pragma unroll
+        for (int h = 0; h < outputs; ++h) {
+          acc[m][h] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(lhs, rhs[h], acc[m][h]);
+        }
+      }
+    }
+  }
+
+#pragma unroll
+  for (int m = 0; m < groups; ++m) {
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      int row = r0 + m * 16 + 2 * k + (lane >> 4);
+      if (row >= span) continue;
+      float* dst = out_sorted + static_cast<size_t>(base + row) * 768 + first + c0;
+#pragma unroll
+      for (int h = 0; h < outputs; ++h) {
+        dst[16 * h] = acc[m][h][k];
+      }
+    }
+  }
+#endif
+}
+
+__global__ void __launch_bounds__(128)
+k_moe_bf16_w2(const uint16_t* __restrict__ sorted_h_bf16,
+              const uint8_t* __restrict__ w_down_w,
+              const uint8_t* __restrict__ w_down_sc,
+              int w_stride,
+              const int32_t* __restrict__ tile_exp,
+              const int32_t* __restrict__ tile_off,
+              const int32_t* __restrict__ tile_cnt,
+              const int32_t* __restrict__ total_tiles,
+              float* __restrict__ out_sorted,
+              int slots) {
+  int tile_id = blockIdx.y;
+  if (tile_id >= total_tiles[0]) return;
+  int span = tile_cnt[tile_id];
+  if (span <= 0) return;
+  int exp_id = tile_exp[tile_id];
+  int base   = tile_off[tile_id];
+  __shared__ Bf16W2Stage stage;
+  const uint4* h_u4 = reinterpret_cast<const uint4*>(sorted_h_bf16);
+  if (span <= 16)      d_moe_bf16_w2_body<16>(stage, h_u4, w_down_w, w_down_sc, w_stride, out_sorted, exp_id, base, span, slots);
+  else if (span <= 32) d_moe_bf16_w2_body<32>(stage, h_u4, w_down_w, w_down_sc, w_stride, out_sorted, exp_id, base, span, slots);
+  else if (span <= 48) d_moe_bf16_w2_body<48>(stage, h_u4, w_down_w, w_down_sc, w_stride, out_sorted, exp_id, base, span, slots);
+  else if (span <= 64) d_moe_bf16_w2_body<64>(stage, h_u4, w_down_w, w_down_sc, w_stride, out_sorted, exp_id, base, span, slots);
+  else if (span <= 96) d_moe_bf16_w2_body<96>(stage, h_u4, w_down_w, w_down_sc, w_stride, out_sorted, exp_id, base, span, slots);
+  else                 d_moe_bf16_w2_body<128>(stage, h_u4, w_down_w, w_down_sc, w_stride, out_sorted, exp_id, base, span, slots);
+}
+
 }  // namespace
 
 // ==================== Host Launch Wrappers ====================
@@ -4958,6 +5313,51 @@ void LaunchMoeGroupedPlanarMxfp4Wmma(const PlanarActQ8& x_sorted, const PlanarMx
                        sc.tile_exp, sc.tile_off, sc.tile_cnt, sc.total_tiles,
                        out_sorted, nullptr, nullptr, M, K, relu_clamp);
   }
+}
+
+void LaunchMoeGroupedPrepareBf16(const int32_t* ids, const float* lat_f32,
+                                 const MoeGroupedScratch& sc,
+                                 int n_tokens, int k_used, int n_experts, int lat_dim,
+                                 hipStream_t stream) {
+  (void)lat_dim;
+  int n_pairs = n_tokens * k_used;
+  (void)hipMemsetAsync(sc.exp_cnt, 0, static_cast<size_t>(n_experts) * sizeof(int32_t), stream);
+  hipLaunchKernelGGL(k_moe_count, dim3((n_pairs + 255) / 256), dim3(256), 0, stream,
+                     ids, sc.exp_cnt, n_pairs);
+  hipLaunchKernelGGL((k_moe_prefix_tiles<128>), dim3(1), dim3(512), 0, stream,
+                     sc.exp_cnt, sc.exp_off, sc.exp_cur,
+                     sc.tile_exp, sc.tile_off, sc.tile_cnt, sc.total_tiles, n_experts);
+  hipLaunchKernelGGL(k_moe_scatter_route, dim3((n_pairs + 255) / 256), dim3(256), 0, stream,
+                     ids, sc.exp_cur, sc.unsort_pos, sc.sorted_tok, n_pairs, k_used);
+  int n_vecs = n_pairs * (768 / 8);
+  hipLaunchKernelGGL(k_moe_group_input_bf16, dim3((n_vecs + 255) / 256), dim3(256), 0, stream,
+                     lat_f32, sc.sorted_tok, sc.sorted_lat_bf16, n_pairs);
+}
+
+void LaunchMoeGroupedBf16W1(const uint16_t* sorted_lat_bf16, const PlanarMxfp4& w_up_exps,
+                            const MoeGroupedScratch& sc, uint16_t* sorted_h_bf16,
+                            int n_tokens, int k_used, int n_experts, float relu_clamp,
+                            hipStream_t stream) {
+  int n_pairs = n_tokens * k_used;
+  int max_tiles = (n_pairs + 127) / 128 + n_experts;
+  dim3 grid(4096 / 128, max_tiles);
+  hipLaunchKernelGGL(k_moe_bf16_w1, grid, dim3(128), 0, stream,
+                     sorted_lat_bf16, w_up_exps.w, w_up_exps.sc, w_up_exps.stride,
+                     sc.tile_exp, sc.tile_off, sc.tile_cnt, sc.total_tiles,
+                     sorted_h_bf16, n_pairs, relu_clamp);
+}
+
+void LaunchMoeGroupedBf16W2(const uint16_t* sorted_h_bf16, const PlanarMxfp4& w_down_exps,
+                            const MoeGroupedScratch& sc, float* out_sorted,
+                            int n_tokens, int k_used, int n_experts,
+                            hipStream_t stream) {
+  int n_pairs = n_tokens * k_used;
+  int max_tiles = (n_pairs + 127) / 128 + n_experts;
+  dim3 grid(768 / 64, max_tiles);
+  hipLaunchKernelGGL(k_moe_bf16_w2, grid, dim3(128), 0, stream,
+                     sorted_h_bf16, w_down_exps.w, w_down_exps.sc, w_down_exps.stride,
+                     sc.tile_exp, sc.tile_off, sc.tile_cnt, sc.total_tiles,
+                     out_sorted, n_pairs);
 }
 
 }  // namespace tobu::nemo

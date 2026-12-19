@@ -122,6 +122,7 @@ struct EngineOptions {
   int       head_rescore_k{0};   // >0 (e.g. 1024): exact BF16 rescore of top-K lm_head candidates!
   bool      draft_q4_head{true}; // keep PlanarIq4Nl lm_head copy for fast MTP draft prediction (0 KL impact)
   bool      overlap_moe{true};   // run routed-MoE on 2nd HIP stream concurrently with GDP/MQA mixer (n<=4)
+  bool      moe_bf16{true};      // native gfx1151 BF16 WMMA MoE (v_perm_b32 E2M1->BF16, 16-24 KB LDS)
   int       device_id{0};
   std::string mmproj_path;       // optional path to mmproj-NemoChonk-Nano-*-BF16.gguf for Pixtral vision
 };

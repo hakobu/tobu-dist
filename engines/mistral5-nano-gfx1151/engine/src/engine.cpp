@@ -159,6 +159,9 @@ bool NemoEngine::Load(const std::string& gguf_path, const EngineOptions& opts, s
   if (const char* env_ov = std::getenv("TOBU_NEMO_OVERLAP_MOE")) {
     opts_.overlap_moe = (std::strcmp(env_ov, "0") != 0 && env_ov[0] != '\0');
   }
+  if (const char* env_mbf = std::getenv("TOBU_NEMO_MOE_BF16")) {
+    opts_.moe_bf16 = (std::strcmp(env_mbf, "0") != 0 && env_mbf[0] != '\0');
+  }
 
   // Unlock native gfx1151 BF16->F32 WMMA kernels in hipBLASLt (unless caller explicitly overrides)
   setenv("ROCBLAS_USE_HIPBLASLT", "1", 0);
@@ -624,11 +627,17 @@ bool NemoEngine::Load(const std::string& gguf_path, const EngineOptions& opts, s
   moe_sc_.tile_cnt       = static_cast<int32_t*>(AllocTracked(owned_allocs_, T_max * sizeof(int32_t)));
   moe_sc_.total_tiles    = static_cast<int32_t*>(AllocTracked(owned_allocs_, sizeof(int32_t)));
   moe_sc_.unsort_pos     = static_cast<int32_t*>(AllocTracked(owned_allocs_, P_max * sizeof(int32_t)));
+  moe_sc_.sorted_tok     = static_cast<int32_t*>(AllocTracked(owned_allocs_, P_max * sizeof(int32_t)));
   moe_sc_.sorted_lat_q8  = static_cast<BlockQ8_1*>(AllocTracked(owned_allocs_, P_max * (cfg_.moe_latent_size / 32) * sizeof(BlockQ8_1)));
-  moe_sc_.sorted_lat_pq8.i8 = static_cast<int8_t*>(AllocTracked(owned_allocs_, P_max * cfg_.moe_latent_size));
-  moe_sc_.sorted_lat_pq8.sc = alloc_f(P_max * (cfg_.moe_latent_size / 32));
-  moe_sc_.sorted_h_pq8.i8   = static_cast<int8_t*>(AllocTracked(owned_allocs_, P_max * 4096));
-  moe_sc_.sorted_h_pq8.sc   = alloc_f(P_max * (4096 / 32));
+  if (opts_.moe_bf16) {
+    moe_sc_.sorted_lat_bf16 = static_cast<uint16_t*>(AllocTracked(owned_allocs_, P_max * cfg_.moe_latent_size * sizeof(uint16_t)));
+    moe_sc_.sorted_h_bf16   = static_cast<uint16_t*>(AllocTracked(owned_allocs_, P_max * 4096 * sizeof(uint16_t)));
+  } else {
+    moe_sc_.sorted_lat_pq8.i8 = static_cast<int8_t*>(AllocTracked(owned_allocs_, P_max * cfg_.moe_latent_size));
+    moe_sc_.sorted_lat_pq8.sc = alloc_f(P_max * (cfg_.moe_latent_size / 32));
+    moe_sc_.sorted_h_pq8.i8   = static_cast<int8_t*>(AllocTracked(owned_allocs_, P_max * 4096));
+    moe_sc_.sorted_h_pq8.sc   = alloc_f(P_max * (4096 / 32));
+  }
   moe_sc_.sorted_lat_out = alloc_f(P_max * cfg_.moe_latent_size);
 
   if (!d_logits_ || !d_bf16_w_ || !d_x_q8_ || !dsa_sc_.scores || !dsa_sc_.keep_ids[1] || !d_mqa_splitk_ || !moe_sc_.sorted_lat_out) {
@@ -1022,6 +1031,25 @@ void NemoEngine::RunRoutedMoe(const DevLayer& l, const float* routed, const Bloc
       LaunchMoePlanarDownReduce(pq8_sc, l.ffn_down_exps.pmx,
                                 d_exp_ids_, d_exp_w_, d_lat_,
                                 n_tokens, cfg_.n_expert_used, cfg_.moe_latent_size, 4096, s);
+      if (profile_phases) ProfEnd(pidx);
+    }
+  } else if (opts_.moe_bf16 && cfg_.moe_latent_size == 768 && moe_sc_.sorted_h_bf16 != nullptr) {
+    {
+      int pidx = profile_phases ? ProfBegin(ProfPhase::MOE_EXPERTS_UP) : -1;
+      LaunchMoeGroupedPrepareBf16(d_exp_ids_, d_lat_, moe_sc_,
+                                  n_tokens, cfg_.n_expert_used, cfg_.n_expert, cfg_.moe_latent_size, s);
+      LaunchMoeGroupedBf16W1(moe_sc_.sorted_lat_bf16, l.ffn_up_exps.pmx,
+                             moe_sc_, moe_sc_.sorted_h_bf16,
+                             n_tokens, cfg_.n_expert_used, cfg_.n_expert, cfg_.relu_clamp, s);
+      if (profile_phases) ProfEnd(pidx);
+    }
+    {
+      int pidx = profile_phases ? ProfBegin(ProfPhase::MOE_EXPERTS_DOWN) : -1;
+      LaunchMoeGroupedBf16W2(moe_sc_.sorted_h_bf16, l.ffn_down_exps.pmx,
+                             moe_sc_, moe_sc_.sorted_lat_out,
+                             n_tokens, cfg_.n_expert_used, cfg_.n_expert, s);
+      LaunchMoeGroupedReduce(moe_sc_.sorted_lat_out, moe_sc_.unsort_pos, d_exp_w_, d_lat_,
+                             n_tokens, cfg_.n_expert_used, cfg_.moe_latent_size, s);
       if (profile_phases) ProfEnd(pidx);
     }
   } else {
