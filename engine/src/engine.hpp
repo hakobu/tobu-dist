@@ -218,7 +218,8 @@ public:
       std::vector<std::unique_ptr<SessionSnapshot>>* checkpoints,
       std::string* error_msg = nullptr, double* capture_ms = nullptr);
   [[nodiscard]] bool Evaluate(std::int32_t token,
-                              std::string* error_msg = nullptr);
+                              std::string* error_msg = nullptr,
+                              bool screen_logits = false);
   struct DecodeResult {
     std::vector<std::int32_t> tokens;
     bool stop{false};
@@ -392,7 +393,7 @@ private:
       bool prefill = false, std::span<const std::uint32_t> boundaries = {},
       std::vector<std::unique_ptr<SessionSnapshot>>* checkpoints = nullptr,
       double* capture_ms = nullptr, std::span<const std::int32_t> after = {},
-      const PrefillCapture& capture = {});
+      const PrefillCapture& capture = {}, bool screen_logits = false);
   bool SyncImpl(std::span<const std::int32_t> prompt, std::string* error_msg,
                 std::span<const std::uint32_t> boundaries,
                 std::vector<std::unique_ptr<SessionSnapshot>>* checkpoints,

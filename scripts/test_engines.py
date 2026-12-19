@@ -37,7 +37,7 @@ V090_FILES = [
     "mmproj-BF16.gguf db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e",
 ]
 V090_HF = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad"
-V0100_Q4_BIN = "235246e4c94977ef7f2a47787c272abc1826739cf78e3735f225df7a1474f6be"
+V0101_Q4_BIN = "30fcf77afee87aec0d6e4a79ed9e3d05d2a8d26b9259b9b036a5084b971c43b5"
 V0100_NANO_BIN = "fc4869be7f6e96a38d27ad5f3c5d31d959d4c261c38b450153d3af0432cb3451"
 V0100_NANO_HF = "https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF/resolve/5b23cecc099385045e5a93341377e3996b42a536"
 V0100_NANO_FILES = [
@@ -71,8 +71,8 @@ def main() -> int:
     files = bash_eval(["qwen4-35b-a3b"], 'printf "%s\\n" "${ED_FILES[@]}"').splitlines()
     check("qwen4 files without --with == v0.9.0 --no-dflash --no-vision", files == V090_FILES[:3], str(files))
     got = bash_eval(["qwen4-35b-a3b"], 'echo "$ED_HF_BASE|$ED_BIN_SHA256|$ED_TAG|$ED_BIN|$ED_SERVER_ENGINE|${ED_ARGS[*]}"')
-    check("qwen4 HF base, binary pin, tag, server args == v0.10.0 (v0.9.3 binary)",
-          got == f"{V090_HF}|{V0100_Q4_BIN}|v0.10.0|tobu-q4-35b|q4-35b|--arm C", got)
+    check("qwen4 HF base, binary pin, tag, server args == v0.10.1",
+          got == f"{V090_HF}|{V0101_Q4_BIN}|v0.10.1|tobu-q4-35b|q4-35b|--arm C", got)
     got = bash_eval(["qwen4-35b-a3b"], 'echo "$ED_PORT $ED_MAX_LEN $ED_SLOTS $ED_LABEL $ED_MODEL_DIR"')
     check("qwen4 serve defaults == v0.9.0 serve.sh", got == "8080 131072 4 tobu=q4-35b Qwen4-35B-A3B-UD-Q4_K_XL", got)
     preset = dict(E.preset_lines(E.ENGINES / "qwen4-35b-a3b-gfx1151/presets/default.env"))
@@ -87,9 +87,9 @@ def main() -> int:
     ngot = bash_eval(["mistral5-nano"], 'echo "$ED_HF_BASE|$ED_BIN_SHA256|$ED_TAG|$ED_BIN|$ED_RUNTIME|$ED_SERVER_SCRIPT"')
     check("mistral5-nano HF base, binary pin, tag, runtime",
           ngot == f"{V0100_NANO_HF}|{V0100_NANO_BIN}|v0.10.0|tobu-mistral5-nano|edition-server|engines/mistral5-nano-gfx1151/server/nemo_server.py", ngot)
-    q4url = bash_eval(["qwen4-35b-a3b"], 'echo "$ED_BIN_PENDING|$ED_BIN_URL"')
-    check("qwen4 binary is final (no placeholder), URL from repo/tag/asset",
-          q4url == "0|https://github.com/hakobu/tobu-dist/releases/download/v0.10.0/tobu-q4-35b", q4url)
+    q4url = bash_eval(["qwen4-35b-a3b"], 'echo "$ED_BIN_PENDING|$ED_BIN_URL|$ED_BIN_SIZE"')
+    check("qwen4 binary is final (no placeholder), v0.10.1 URL + size",
+          q4url == "0|https://github.com/hakobu/tobu-dist/releases/download/v0.10.1/tobu-q4-35b|104436848", q4url)
     nano_rel = E.resolve("mistral5-nano")[1]["engine"]["release"]
     pending = bash_eval(["mistral5-nano"], 'echo "$ED_BIN_PENDING"')
     if any(E.is_placeholder(nano_rel.get(k)) for k in ("sha256", "size_bytes", "url")):

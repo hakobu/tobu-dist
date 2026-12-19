@@ -378,7 +378,8 @@ public:
       std::uint32_t n_logits, float* logits, ForwardMode mode,
       std::string* error_msg,
       std::span<PrefillCheckpoint* const> checkpoints = {},
-      std::span<const std::int32_t> next = {}) const;
+      std::span<const std::int32_t> next = {},
+      bool screen_logits = false) const;
 
   struct BatchItem {
     Session* session;
@@ -785,7 +786,8 @@ private:
                    std::uint32_t first_layer, std::uint32_t end_layer,
                    std::string* error_msg,
                    std::span<PrefillCheckpoint* const> checkpoints = {},
-                   bool embeddings_ready = false) const;
+                   bool embeddings_ready = false,
+                   bool screen_logits = false) const;
   bool MtpBody(Session& session, std::uint32_t n, std::uint32_t pos, bool token,
                bool candidates, std::string* error_msg, std::uint32_t pool_grid,
                const float* hidden_source, MtpTrace* trace, bool kv_only,
@@ -841,6 +843,7 @@ private:
     void* ctx_q8_1;  ///< by the attention output gate (attn_out's input)
     void* x_q8t;     ///< tiled Q8 activations of a wide batch (W8A8 route)
     float* res;
+    std::uint16_t* res_bf16;  ///< BF16 wide-prefill residual stream [T][hc_dim]
     float* xn;
     __half* xn_half;  ///< xn as F16 on the F16 mixer input route
     void* xn_q8t;     ///< xn as tiled Q8 for the W8A8 mixer down projection
@@ -906,6 +909,7 @@ private:
     __half* shexp_half;
     // head and hidden rows kept for the draft block
     float* logits;
+    fniq_mmq::Q6kHeadScreenScratch head_screen;
     // mtp
     float* mtp_h;
     float* mtp_embd;
@@ -1215,6 +1219,8 @@ private:
   };
   mutable PendingCombine pending_combine_;
   mutable bool moe_vec_pending_{false};
+  mutable bool res_bf16_active_{false};
+  mutable std::uint32_t res_bf16_rows_{0};
   void* hc_fused_state_{nullptr};      ///< HcMixQ8Fused's counters (zeroed)
   void* gdn_fused_state_{nullptr};     ///< GdnDecodeFused's counters (zeroed)
   void* router_fused_state_{nullptr};  ///< RouterFused's counters (zeroed)

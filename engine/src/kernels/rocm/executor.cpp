@@ -1,6 +1,7 @@
 // Parts from gufo / flash-next-iq-gufo-extension (storm1er 9ce08ce, MIT); see THIRD_PARTY.md. Changes: tobu.
 #include "kernels/rocm/executor.hpp"
 #include "kernels/rocm/dflash_kernels.hpp"
+#include "kernels/rocm/qsa_union.hpp"
 #include "kernels/rocm/loop_kernels.hpp"
 #include "kernels/rocm/loop_hc_kernels.hpp"
 #include "loop_hc.hpp"
@@ -1272,6 +1273,16 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   s.x_q8t =
       Alloc<std::uint8_t>(a, Q8TiledBytes(T, model.max_q8_cols()), error_msg);
   s.res = f32(T * hc_dim);
+  const bool alloc_res_bf16 = [] {
+    if (const char* e = std::getenv("TOBU_FNX_RES_BF16")) {
+      return e[0] != '0';
+    }
+    const char* fast = std::getenv("TOBU_Q4_FAST");
+    return fast != nullptr && fast[0] == '1';
+  }();
+  s.res_bf16 = alloc_res_bf16
+                   ? Alloc<std::uint16_t>(a, T * hc_dim, error_msg)
+                   : nullptr;
   s.xn = f32(T * hc_dim);
   s.xn_half = Alloc<__half>(a, T * hc_dim, error_msg);
   s.xn_q8t = Alloc<std::uint8_t>(a, Q8TiledBytes(T, hc_dim), error_msg);
@@ -1520,6 +1531,15 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   s.shexp_half = Alloc<__half>(a, T * c.shared_expert_ff, error_msg);
   s.logits =
       f32(static_cast<std::size_t>(e->options_.max_logit_rows) * c.vocab_size);
+  if (model.has_head_screen()) {
+    s.head_screen.max_tokens = kVecBatch;
+    s.head_screen.rough =
+        f32(static_cast<std::size_t>(kVecBatch) * c.vocab_size);
+    s.head_screen.peaks =
+        f32(static_cast<std::size_t>(kVecBatch) *
+            fniq_mmq::Q6kHeadScreenScratch::kSeeds);
+    s.head_screen.cutoff = Alloc<float2>(a, kVecBatch, error_msg);
+  }
   {
     void* control = nullptr;
     void* tokens = nullptr;
@@ -3825,22 +3845,33 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
   res_deferred_ = false;
   const bool moe_vec = moe_vec_pending_;
   moe_vec_pending_ = false;
+  const auto sync_res_f32 = [&] {
+    if (res_bf16_active_ && res == s_.res && s_.res_bf16 != nullptr) {
+      CastBf16ToF32(s_.res_bf16, s_.res,
+                    std::size_t{res_bf16_rows_} * c.HcDim(), stream_);
+      res_bf16_active_ = false;
+    }
+  };
   if (moe_pending_) {
     // The MoE epilogue was deferred to this combine (see Moe), and with it
     // the previous combine's residual update when that was deferred too.
     moe_pending_ = false;
     const auto* down = reinterpret_cast<const __half*>(s_.down_e);
     const float* fused_w = deferred ? fused_inject : nullptr;
+    const bool use_bf16 =
+        res_bf16_active_ && res == s_.res && s_.res_bf16 != nullptr;
     if (wide_mixer_ && next_w8_ok && MatrixRows(n_tokens) &&
         HcCombineMoeF16(
             res, down, s_.weights, s_.shexp_out, s_.router + c.num_experts,
             c.num_experts + 1, c.num_experts_used, s_.inject, inject_parts_,
             gamma, s_.xn_half, s_.xn_q8t, n_tokens, c.hidden_size, c.hc_count,
             c.rms_eps, stream_, deferred ? s_.block_out : nullptr,
-            deferred ? s_.hc_defer_w : nullptr, s_.inject, fused_w)) {
+            deferred ? s_.hc_defer_w : nullptr, s_.inject, fused_w,
+            use_bf16 ? s_.res_bf16 : nullptr)) {
       inject_fused_ = fused_w;
       return;
     }
+    sync_res_f32();
     if (deferred) {
       HcApplyDeferred(res, s_.block_out, s_.hc_defer_w, n_tokens, c.hidden_size,
                       stream_);
@@ -3853,6 +3884,7 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
   if (deferred) {
     // Only a fused MoE combine follows a deferring one; settle the update
     // before anything else reads the residual.
+    sync_res_f32();
     HcApplyDeferred(res, s_.block_out, s_.hc_defer_w, n_tokens, c.hidden_size,
                     stream_);
   }
@@ -3861,15 +3893,23 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
     // 4,096 tokens) instead of this combine writing the residual and the
     // next reading it back (168 MB each).
     const bool defer_now = defer && c.hc_count == 4;
+    const bool use_bf16 = res_bf16_active_ && res == s_.res &&
+                          s_.res_bf16 != nullptr && defer_now &&
+                          fused_inject != nullptr && gamma != nullptr &&
+                          c.hidden_size <= 2048;
+    if (!use_bf16)
+      sync_res_f32();
     res_deferred_ =
         HcCombineF16(res, s_.block_out, s_.inject, inject_parts_, gamma,
                      s_.xn_half, s_.xn_q8t, n_tokens, c.hidden_size, c.hc_count,
                      c.rms_eps, stream_, defer_now ? s_.hc_defer_w : nullptr,
-                     s_.inject, defer_now ? fused_inject : nullptr);
+                     s_.inject, defer_now ? fused_inject : nullptr,
+                     use_bf16 ? s_.res_bf16 : nullptr);
     if (res_deferred_)
       inject_fused_ = fused_inject;
     return;
   }
+  sync_res_f32();
   // A decode batch's next mixer quantizes xn for its down projection: the
   // combine writes those rows as well, or joins that mixer's single launch.
   if (next != nullptr && gamma != nullptr && FusedMixer(*next, n_tokens)) {
@@ -4640,15 +4680,38 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
     const auto at = [&](std::uint32_t row) {
       return std::size_t{first + row} * c.AttentionQDim();
     };
-    return (dense_rows == rows ||
-            WmmaCausalAttention(
-                s_.q + at(dense_rows), s_.attn_gate + at(dense_rows), s.k_cache,
-                s.v_cache,
-                mask ? mask + std::size_t{first + dense_rows} * mask_words_
-                     : nullptr,
-                mask_words_, s_.ctx + at(dense_rows), rows - dense_rows,
-                pos + dense_rows, c.num_heads, c.num_kv_heads, c.head_dim,
-                c.compress_ratio, stream_, last)) &&
+    static const bool qsa_union_env = [] {
+      if (const char* e = std::getenv("TOBU_FNX_QSA_UNION")) {
+        return e[0] != '0';
+      }
+      const char* fast = std::getenv("TOBU_Q4_FAST");
+      return fast != nullptr && fast[0] == '1';
+    }();
+    const std::size_t qg_bytes =
+        static_cast<std::size_t>(options_.max_batch) *
+        (2 * c.AttentionQDim() + 2 * c.AttentionKvDim()) * sizeof(float);
+    const auto run_sparse = [&] {
+      const std::uint32_t sp_rows = rows - dense_rows;
+      const std::uint32_t sp_pos = pos + dense_rows;
+      const std::uint32_t* sp_mask =
+          mask ? mask + std::size_t{first + dense_rows} * mask_words_ : nullptr;
+      if (qsa_union_env && sp_mask != nullptr && !last && IsWave32Device() &&
+          sp_rows > 4 && LaunchQsaUnion8Attention(
+                             s_.q + at(dense_rows),
+                             s_.attn_gate + at(dense_rows), s.k_cache,
+                             s.v_cache, sp_mask, mask_words_,
+                             s_.ctx + at(dense_rows), s_.qg, qg_bytes, sp_rows,
+                             sp_pos, c.num_heads, c.num_kv_heads, c.head_dim,
+                             c.compress_ratio, stream_)) {
+        return true;
+      }
+      return WmmaCausalAttention(
+          s_.q + at(dense_rows), s_.attn_gate + at(dense_rows), s.k_cache,
+          s.v_cache, sp_mask, mask_words_, s_.ctx + at(dense_rows), sp_rows,
+          sp_pos, c.num_heads, c.num_kv_heads, c.head_dim, c.compress_ratio,
+          stream_, last);
+    };
+    return (dense_rows == rows || run_sparse()) &&
            (dense_rows == 0 || (last && dense_rows != rows) ||
             WmmaCausalAttention(s_.q + at(0), s_.attn_gate + at(0), s.k_cache,
                                 s.v_cache, nullptr, mask_words_, s_.ctx + at(0),
@@ -5150,14 +5213,7 @@ bool Executor::MtpHead(const DeviceMixer& head, const float* res, bool token,
           : (draft_tier == 1 && draft != nullptr
                  ? prefix + speculative_iq::kDraftVocabExtraRows
                  : model_->output().rows);
-  if (!HcMix(head, res, false, s_.mixed, nullptr, 1, error_msg) ||
-      !(draft_tier == 2
-            ? Dense(model_->draft_latin_output(), s_.mixed, s_.logits, 1,
-                    error_msg)
-            : (draft_tier == 1 && draft != nullptr
-                   ? DraftLogits(*draft, s_.mixed, s_.logits, error_msg)
-                   : Dense(model_->output(), s_.mixed, s_.logits, 1,
-                           error_msg)))) {
+  if (!HcMix(head, res, false, s_.mixed, nullptr, 1, error_msg)) {
     return false;
   }
   const auto count = std::min<std::uint32_t>(rows, kMtpCandidates);
@@ -5170,6 +5226,38 @@ bool Executor::MtpHead(const DeviceMixer& head, const float* res, bool token,
       draft_tier == 2
           ? static_cast<std::uint32_t>(model_->draft_latin_ids().size())
           : speculative_iq::kDraftVocabExtraRows;
+  static const bool draft_q3_env = [] {
+    const char* e = std::getenv("TOBU_FNX_DRAFT_Q3_HEAD");
+    return !(e != nullptr && e[0] == '0');
+  }();
+  if (draft_q3_env && model_->has_head_screen() && model_->head_screen().is_q3) {
+    const std::uint32_t hidden = config().hidden_size;
+    const void* ready = ReadyQ8(s_.mixed, 1, hidden);
+    if (ready == nullptr) {
+      void* slot = s_.x_q8[q8_slot_];
+      q8_slot_ ^= 1u;
+      if (fniq_mmq_quantize_q8_1(s_.mixed, slot, 1, static_cast<int>(hidden),
+                                 stream_) != 0) {
+        AssignError(error_msg, "draft q3 activation quantization failed");
+        return false;
+      }
+      ready = slot;
+    }
+    const int p_rows = (remap_table != nullptr) ? static_cast<int>(prefix)
+                                                : static_cast<int>(rows);
+    const int r_rows = (remap_table != nullptr) ? static_cast<int>(remap_rows) : 0;
+    fniq_mmq::fniq_head_screen_draft_q3(
+        model_->head_screen(), ready, s_.logits, 1,
+        static_cast<int>(hidden / 32), p_rows, remap_table, r_rows, stream_);
+  } else if (!(draft_tier == 2
+                   ? Dense(model_->draft_latin_output(), s_.mixed, s_.logits, 1,
+                           error_msg)
+                   : (draft_tier == 1 && draft != nullptr
+                          ? DraftLogits(*draft, s_.mixed, s_.logits, error_msg)
+                          : Dense(model_->output(), s_.mixed, s_.logits, 1,
+                                  error_msg)))) {
+    return false;
+  }
   if (candidates) {
     MtpTopCandidates(s_.logits, s_.mtp_ids, s_.mtp_scratch_ids, s_.mtp_scores,
                      rows, stream_);
@@ -5299,7 +5387,8 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
                        std::uint32_t n_logits, float* logits, ForwardMode mode,
                        std::string* error_msg,
                        std::span<PrefillCheckpoint* const> checkpoints,
-                       std::span<const std::int32_t> next) const {
+                       std::span<const std::int32_t> next,
+                       bool screen_logits) const {
   // Only this call's PLE layer may start the prefetch of `next`.
   struct NextHint {
     std::span<const std::int32_t>& hint;
@@ -5468,6 +5557,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
                             (static_cast<std::uint64_t>(sparse) << 33) |
                             (std::uint64_t{logits != nullptr} << 34) |
                             (std::uint64_t{taps_on_} << 36) |
+                            (std::uint64_t{screen_logits} << 37) |
                             (static_cast<std::uint64_t>(loop_.iterations) << 48);
   // PLE first consumes the disk rows at its injection layer. Queue the
   // preceding layers before waiting, including on captured graph replay.
@@ -5491,7 +5581,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
     return ForwardBody(session, n, n_logits, logits != nullptr, speculative,
                        sparse, start_pos, graph ? graph_pool_grid : pool_grid,
                        first_layer, c.num_layers, error_msg, checkpoints,
-                       graph && ple_gpu_table_ == nullptr);
+                       graph && ple_gpu_table_ == nullptr, screen_logits);
   };
   // The prefix is already queued. Wait once before the suffix so recording
   // its graph can reuse these pinned rows while the eager pass executes.
@@ -5580,7 +5670,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                            std::uint32_t first_layer, std::uint32_t end_layer,
                            std::string* error_msg,
                            std::span<PrefillCheckpoint* const> checkpoints,
-                           bool embeddings_ready) const {
+                           bool embeddings_ready,
+                           bool screen_logits) const {
   UseYarn(session);
   const Config& c = config();
   if (first_layer == 0) {
@@ -5611,6 +5702,15 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     return false;
   }
   const std::uint32_t steps = loop_.Steps(first_layer, end_layer);
+  res_bf16_active_ = false;
+  res_bf16_rows_ = 0;
+  static const bool res_bf16_env = [] {
+    if (const char* e = std::getenv("TOBU_FNX_RES_BF16")) {
+      return e[0] != '0';
+    }
+    const char* fast = std::getenv("TOBU_Q4_FAST");
+    return fast != nullptr && fast[0] == '1';
+  }();
   bool normed = false;  ///< xn holds the next mixer's grouped norm of res
   for (std::uint32_t step = 0; step < steps; ++step) {
     if (!session.CheckCancellation(error_msg))
@@ -5820,6 +5920,14 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
         ~RestoreScratch() { executor->UseScratch(scratch); }
       } restore{this, s_};
       const Scratch base = s_;
+      if (res_bf16_active_ && base.res_bf16 != nullptr) {
+        for (const auto& [first, end] : merged) {
+          CastBf16ToF32(base.res_bf16 + std::size_t{first} * c.HcDim(),
+                        base.res + std::size_t{first} * c.HcDim(),
+                        std::size_t{end - first} * c.HcDim(), stream_);
+        }
+        res_bf16_active_ = false;
+      }
       for (const auto& [first, end] : merged) {
         if (first == 0) {
           UseScratch(base);
@@ -5832,8 +5940,24 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
         if (!finish(end - first))
           return false;
       }
-    } else if (!finish(n)) {
-      return false;
+    } else {
+      if (res_bf16_active_ && next_norm == nullptr && s_.res_bf16 != nullptr) {
+        CastBf16ToF32(s_.res_bf16, s_.res,
+                      std::size_t{res_bf16_rows_} * c.HcDim(), stream_);
+        res_bf16_active_ = false;
+      }
+      if (!finish(n))
+        return false;
+      if (!res_bf16_active_ && res_bf16_env && s_.res_bf16 != nullptr &&
+          WidePrefill(n) && n >= 1024 && !looped && !taps_on_ &&
+          hc_cur_ == nullptr && c.hc_count == 4 && c.hidden_size == 2048 &&
+          c.num_experts_used == 8 && checkpoints.empty() &&
+          next_norm != nullptr && next_il < c.num_layers &&
+          (c.ple_layer < 0 || static_cast<int>(il) >= c.ple_layer)) {
+        CastF32ToBf16(s_.res, s_.res_bf16, std::size_t{n} * c.HcDim(), stream_);
+        res_bf16_active_ = true;
+        res_bf16_rows_ = n;
+      }
     }
     normed = next_norm != nullptr;
     if (delta_exit) {  // vor LoopCD: reiner Ausgang des letzten Durchgangs
@@ -5864,6 +5988,11 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       if (!Check(hipGetLastError(), "loop cd", error_msg))
         return false;
     }
+  }
+  if (res_bf16_active_ && s_.res_bf16 != nullptr) {
+    CastBf16ToF32(s_.res_bf16, s_.res,
+                  std::size_t{res_bf16_rows_} * c.HcDim(), stream_);
+    res_bf16_active_ = false;
   }
   if (end_layer < c.num_layers) {
     return true;
@@ -5912,8 +6041,31 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     const std::size_t skip = static_cast<std::size_t>(n - n_logits);
     const DeviceMixer& head = model_->hc_head();
     if (!HcMix(head, s_.res + skip * c.HcDim(), false, s_.mixed, nullptr,
-               n_logits, error_msg) ||
-        !Dense(model_->output(), s_.mixed, s_.logits, n_logits, error_msg)) {
+               n_logits, error_msg)) {
+      return false;
+    }
+    const bool use_screen =
+        screen_logits && model_->has_head_screen() &&
+        n_logits >= 1 && n_logits <= kVecBatch &&
+        s_.head_screen.rough != nullptr;
+    if (use_screen) {
+      const void* ready = ReadyQ8(s_.mixed, n_logits, c.hidden_size);
+      if (ready == nullptr) {
+        void* slot = s_.x_q8[q8_slot_];
+        q8_slot_ ^= 1u;
+        if (fniq_mmq_quantize_q8_1(s_.mixed, slot, static_cast<int>(n_logits),
+                                   static_cast<int>(c.hidden_size), stream_) != 0) {
+          AssignError(error_msg, "head screen activation quantization failed");
+          return false;
+        }
+        ready = slot;
+      }
+      fniq_mmq::fniq_head_screen_q6k_run(
+          model_->output().data, model_->head_screen(), s_.head_screen,
+          ready, s_.logits, static_cast<int>(n_logits),
+          static_cast<int>(c.hidden_size / 32), 0.0, stream_);
+    } else if (!Dense(model_->output(), s_.mixed, s_.logits, n_logits,
+                      error_msg)) {
       return false;
     }
     if (download_logits &&

@@ -9,7 +9,7 @@ port** for all engines:
 
 | edition | model | engine | status |
 |---|---|---|---|
-| **`qwen4-35b-a3b`** (default) | Qwen4-35B-A3B (MoE, unsloth `UD-Q4_K_XL` GGUF, Apache-2.0) | `tobu-q4-35b` (DFlash2 `auto` + Dec-7 MTP + SuffixDecoding) | available, same binary as `v0.9.3` |
+| **`qwen4-35b-a3b`** (default) | Qwen4-35B-A3B (MoE, unsloth `UD-Q4_K_XL` GGUF, Apache-2.0) | `tobu-q4-35b` (DFlash2 `auto` + Dec-7 MTP + SuffixDecoding) | available, **`v0.10.1`** binary (bit-exact decode +0.8 to +4.1 % over `v0.9.3`) |
 | **`mistral5-nano`** | Mistral 5 Nano Preview (NemoChonk-Nano-95B-A7B, MXFP4 GGUF, built-in MTP, Pixtral vision; Mistral 5 Ecosystem Open-Weight License) | `tobu-mistral5-nano` (new standalone C++/HIP engine) | **new in `v0.10.0`** |
 
 `qwen38-flash-next` is still buildable from source; `deepseek-v4.1-flash-1214` (two boxes over USB4) is coming soon.
@@ -23,11 +23,15 @@ the **120 W power profile**, batch 1. Speed only.
 | edition (120 W, Bosgame M5 / Strix Halo 128 GB) | prefill 4K | prefill 16K | prefill 32K | decode |
 |---|---:|---:|---:|---:|
 | **Mistral 5 Nano** (`tobu-mistral5-nano`, MXFP4) | **2,422 tok/s** | **2,353 tok/s** | **2,250 tok/s** | **77.1 tok/s** short prompt; **69.4** / **62.1** / **64.3** after 4K / 16K / 32K |
-| **Qwen4-35B-A3B** (`tobu-q4-35b`, `UD-Q4_K_XL`, `v0.9.3` binary) | **3,701 tok/s** (`cold-4k`) | — | **3,425 tok/s** (`ctx-32k`, 36K tokens) | up to **199.9 tok/s** (JSON extraction, greedy), **157.8 tok/s** (code, greedy) |
+| **Qwen4-35B-A3B** (`tobu-q4-35b`, `UD-Q4_K_XL`, `v0.10.1` binary) | **3,842 tok/s** (`cold-4k`); `--fast` **3,961** | — | **3,567 tok/s** (`ctx-32k`, 36K tokens); `--fast` **3,735** | up to **199.9 tok/s** (JSON extraction, greedy, `v0.9.3`), **157.8 tok/s** (code, greedy, `v0.9.3`); `v0.10.1` decode +0.8 to +4.1 % on top |
 
-Qwen4: prefill from [`q4-v093-prefill-receipt.json`](results/2026-12-qwen4-35b-a3b/q4-v093-prefill-receipt.json)
-(`exact`, `chunk=4096` + MTP; also `ctx-8k` 3,527 and `ctx-100k` 3,191 tok/s), decode from the 120 W section of
-[`q4-fast-preset-receipt.json`](results/2026-12-qwen4-35b-a3b/q4-fast-preset-receipt.json) (unchanged in `v0.9.3`).
+Qwen4: prefill from [`q4-v0101-receipt.json`](results/2026-12-qwen4-35b-a3b/q4-v0101-receipt.json) (default
+`chunk=4096`, bit-exact; also `ctx-8k` 3,651 and `ctx-100k` 3,318 tok/s). Default prefill is unchanged from `v0.9.3`:
+the same run measured `v0.9.3` at 3,844 / 3,566 tok/s, so the step up from the older
+[`q4-v093-prefill-receipt.json`](results/2026-12-qwen4-35b-a3b/q4-v093-prefill-receipt.json) (3,701 / 3,425) is the
+measurement run, not a speedup. Decode from the 120 W section of
+[`q4-fast-preset-receipt.json`](results/2026-12-qwen4-35b-a3b/q4-fast-preset-receipt.json); details in
+[`docs/RELEASE-NOTES-v0.10.1.md`](docs/RELEASE-NOTES-v0.10.1.md).
 Mistral 5 Nano: reproducible release binary (`fc4869be…`), default `--draft 3` (MTP + 2-branch draft tree), receipt
 [`nano-v0100-box1-120w-receipt.json`](results/2026-12-mistral5-nano/nano-v0100-box1-120w-receipt.json).
 

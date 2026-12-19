@@ -742,6 +742,55 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
                         false, c.count, nullptr);
     }
   }
+  // Provably lossless Cauchy-Schwarz Q3/Q2 target lm_head screen (exact Q6_K rescore).
+  // Escape hatch: TOBU_FNX_LM_SCREEN=0 disables; =2 uses Q2-g32; =3 (default) uses Q3-g32.
+  if (m->output_.type == core::GgmlType::kQ6_K && m->output_.cols % 256 == 0 &&
+      m->output_.rows >= 4096) {
+    const char* env_sc = std::getenv("TOBU_FNX_LM_SCREEN");
+    int sc_mode = 3;
+    if (env_sc != nullptr && env_sc[0] != '\0') {
+      sc_mode = std::atoi(env_sc);
+    }
+    if (sc_mode == 2 || sc_mode == 3 || sc_mode == 1) {
+      const bool is_q3 = (sc_mode != 2);
+      const std::size_t M = m->output_.rows;
+      const std::size_t K = m->output_.cols;
+      const std::size_t nb32 = K / 32;
+      const std::size_t q2_bytes = M * nb32 * sizeof(std::uint64_t);
+      const std::size_t q3_bytes = is_q3 ? M * nb32 * sizeof(std::uint32_t) : 0;
+      const std::size_t sc_bytes = M * nb32 * sizeof(std::uint16_t);
+      const std::size_t rad_bytes = M * sizeof(float);
+      void* p_q2 = nullptr;
+      void* p_q3 = nullptr;
+      void* p_sc = nullptr;
+      void* p_rad = nullptr;
+      bool alloc_ok = (hipMalloc(&p_q2, q2_bytes) == hipSuccess) &&
+                      (!is_q3 || hipMalloc(&p_q3, q3_bytes) == hipSuccess) &&
+                      (hipMalloc(&p_sc, sc_bytes) == hipSuccess) &&
+                      (hipMalloc(&p_rad, rad_bytes) == hipSuccess);
+      if (alloc_ok) {
+        m->allocations_.push_back(p_q2);
+        if (is_q3) m->allocations_.push_back(p_q3);
+        m->allocations_.push_back(p_sc);
+        m->allocations_.push_back(p_rad);
+        m->bytes_ += q2_bytes + q3_bytes + sc_bytes + rad_bytes;
+        m->head_screen_.q2_w = static_cast<std::uint64_t*>(p_q2);
+        m->head_screen_.q3_hi = static_cast<std::uint32_t*>(p_q3);
+        m->head_screen_.q_sc = static_cast<std::uint16_t*>(p_sc);
+        m->head_screen_.radius = static_cast<float*>(p_rad);
+        m->head_screen_.rows = static_cast<std::uint32_t>(M);
+        m->head_screen_.cols = static_cast<std::uint32_t>(K);
+        m->head_screen_.is_q3 = is_q3;
+        fniq_mmq::fniq_head_screen_build_q6k(m->output_.data, m->head_screen_,
+                                             nullptr);
+      } else {
+        if (p_q2) (void)hipFree(p_q2);
+        if (p_q3) (void)hipFree(p_q3);
+        if (p_sc) (void)hipFree(p_sc);
+        if (p_rad) (void)hipFree(p_rad);
+      }
+    }
+  }
   const auto status = hipDeviceSynchronize();
   if (status != hipSuccess) {
     if (error_msg != nullptr) {

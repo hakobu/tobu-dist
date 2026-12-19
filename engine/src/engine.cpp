@@ -1184,7 +1184,7 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
                    bool prefill, std::span<const std::uint32_t> boundaries,
                    std::vector<std::unique_ptr<SessionSnapshot>>* checkpoints,
                    double* capture_ms, std::span<const std::int32_t> after,
-                   const PrefillCapture& consume) {
+                   const PrefillCapture& consume, bool screen_logits) {
   const bool capturing = checkpoints != nullptr || bool(consume);
   if (checkpoints != nullptr)
     checkpoints->resize(boundaries.size());
@@ -1290,7 +1290,7 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
     const bool taps = DflashOn() && tokens.size() - (off + n) < model_->dflash_->window();
     const TapScope tap_scope(exec, taps);
     if (!exec.Forward(*session_, chunk_rows, 1, logits_.data(), mode, error_msg,
-                      views, next)) {
+                      views, next, screen_logits && !prefill)) {
       return false;
     }
     logits_deferred_ = false;
@@ -1456,7 +1456,8 @@ bool Session::SyncImpl(
   return ok;
 }
 
-bool Session::Evaluate(std::int32_t token, std::string* error_msg) {
+bool Session::Evaluate(std::int32_t token, std::string* error_msg,
+                       bool screen_logits) {
   if (continuation_hooks_)
     continuation_hooks_->BeforeExecution();
   if (!valid_) {
@@ -1470,7 +1471,8 @@ bool Session::Evaluate(std::int32_t token, std::string* error_msg) {
   }
   valid_ = false;
   dflash_carry_.Clear();
-  const bool ok = Feed(std::span<const std::int32_t>(&token, 1), error_msg);
+  const bool ok = Feed(std::span<const std::int32_t>(&token, 1), error_msg,
+                       false, {}, nullptr, nullptr, {}, {}, screen_logits);
   valid_ = ok;
   return ok;
 }
@@ -2639,7 +2641,9 @@ bool Session::DecodeStep(std::size_t max_tokens,
                  *session_, pending.chain, pending.chain.size(), logits,
                  pending.speculative ? rocm::Executor::ForwardMode::kVerify
                                      : rocm::Executor::ForwardMode::kDecode,
-                 error_msg)) {
+                 error_msg, {}, {},
+                 request.sampler->config().can_use_unmodified_argmax() &&
+                     !request.sampler->config().logprobs)) {
     return false;
   }
   if (prof != nullptr)

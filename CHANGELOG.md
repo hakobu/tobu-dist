@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.10.1 — Qwen4-35B-A3B (`tobu-q4-35b`): bit-exact decode +0.8 to +4.1 %, opt-in `--fast` prefill about +3 % (2026-12-19)
+
+Adapted key `gfx1151` decode and prefill optimizations from Crucible (`jaedync/crucible-strix-halo`, `v0.49.0`, commit `6ba3a5246520aad8269f58202a041bceb212e949`, Apache-2.0, attributed in `THIRD_PARTY.md`, `NOTICE` and file headers) for `tobu-q4-35b` (`mistral5-nano` unchanged). Headline from one clean back-to-back A/B on `box1` (120 W profile) against `v0.9.3`: default decode **+0.8 % to +4.1 %** with 9/9 bit-identical output, `--fast` prefill **about +3 %** (+1.3 % at `100k`). Default prefill is unchanged (within ±0.5 %).
+
+- **Default (100% Bit-Exact vs `v0.9.3`, 9/9 greedy SHA-256 incl. `ctx-100k`):**
+  - **Provably lossless Cauchy-Schwarz Q3-g32 target `lm_head` screen (`TOBU_FNX_LM_SCREEN=3`, default ON):** screens 248,320 vocabulary rows with exact Cauchy-Schwarz upper bounds and rescores only surviving candidates in exact `Q8_0` (`lm_head` `1.88 → 1.22 ms/step`, 0 VGPR spills).
+  - **Zero-extra-VRAM Q3-g32 draft LM head for MTP & DFlash2 (`TOBU_FNX_DRAFT_Q3_HEAD=1`, default ON):** reuses the target Q3-g32 screen table for speculative drafting (`MtpHead` draft LM head `185.5 → 92.1 ms`, `2.01×` faster, 0 extra VRAM).
+  - **Bit-exact shared-expert down `kRowGroup=4` (default ON):** improved L2 activation reuse on wide prefill (`-7.1 ms` on `4k`).
+  - **Measured default gains on `box1` (120 W profile vs `v0.9.3`):** `code_ar_256` `58.09 → 60.46 tok/s` (+4.08%), `ctx-100k_ar` `50.92 → 52.87 tok/s` (+3.83%), `ctx-32k_ar` `54.64 → 56.40 tok/s` (+3.22%), `code_mtp_256` `122.55 → 126.30 tok/s` (+3.06%), `code_df_256` `122.77 → 126.48 tok/s` (+3.02%), `ctx-8k_df` `160.56 → 162.80 tok/s` (+1.40%), `ctx-8k_ar` `54.65 → 55.79 tok/s` (+2.09%), `cold-4k_ar` `54.88 → 55.60 tok/s` (+1.31%), `ctx-32k_mtp` `191.19 → 192.69 tok/s` (+0.78%), all 9/9 bit-identical SHA-256. Default prefill moves by -0.24 % to +0.23 % (noise).
+- **Opt-In `--fast` Preset (`TOBU_Q4_FAST=1` / `presets/fast.env`, OFF by default):**
+  - **BF16 wide-prefill residual stream (`TOBU_FNX_RES_BF16=1`, 0 extra scratch when OFF):** halves residual memory traffic in wide prefill (`HcCombineMoeF16` `-21.1%`, `HcCombineVec4Streamed` `-19.1%`).
+  - **8-row mask-sorted Union QSA FlashAttention (`TOBU_FNX_QSA_UNION=1`, 0 extra VRAM, 0 dynamic LDS):** coalesces sparse attention tiles across 8 query rows (`-30.4 ms` QSA on `32k`).
+  - **Measured `--fast` gains on `box1` (120 W vs `v0.9.3 --fast` / vs `v0.9.3 default`):** `cold-4k` `3,834 → 3,961 tok/s` (+3.31%), `ctx-32k_ar` `3,622 → 3,735 tok/s` (+3.12% / +4.74% vs default, bit-exact), `ctx-32k_mtp` `3,475 → 3,581 tok/s` (+3.05% / +4.59% vs default, bit-exact), `ctx-100k_ar` `3,387 → 3,432 tok/s` (+1.33% / +3.19% vs default, bit-exact), `ctx-8k_df` `3,561 → 3,579 tok/s` (+0.51%). Bit-exact vs `v0.9.3 --fast` on `ctx-32k`, `ctx-100k` and `code_df_256`; not on `cold-4k` and `ctx-8k` (BF16 residual changes a later greedy token), and on `ctx-8k_df` that trajectory lowers DFlash2 decode `159.41 → 151.60 tok/s` (-4.90%). Full-vocab (248,320) KL vs F32 default: `3.50e-3` (`4k`), `5.87e-3` (`8k`), `7.03e-6` (`32k`), 100% top-1 match.
+- **Not closed:** the remaining prefill gap to Crucible is mainly weight format (`UD-Q4_K_XL` keeps dense layers in 8.5 bpw `Q8_0`, Crucible's `EXL3-4.08` uses about 4 bpw), not a missing kernel.
+- **Verification & receipts:**
+  - Added [`results/2026-12-qwen4-35b-a3b/q4-v0101-receipt.json`](results/2026-12-qwen4-35b-a3b/q4-v0101-receipt.json) and [`docs/RELEASE-NOTES-v0.10.1.md`](docs/RELEASE-NOTES-v0.10.1.md).
+  - Byte-reproducible binary verified across two clean builds in `tobu-build:gfx1151` (`sha256: 30fcf77afee87aec0d6e4a79ed9e3d05d2a8d26b9259b9b036a5084b971c43b5`, `104,436,848` bytes).
+
 ## v0.10.0 — Mistral 5 Nano (`tobu-mistral5-nano`) `gfx1151` Prefill & Speculative Tree Decode Engine (+79% prefill -> 2,422 tok/s, +38% exact Q8_0 decode -> 77.1 tok/s, 120 W profile) (2026-12-19)
 
 Ported and adapted key `gfx1151` kernel and speculative-decoding optimizations from Crucible (`jaedync/crucible-strix-halo`, Apache-2.0, attributed in `NOTICE` and file headers) while keeping **exact Q8_0 non-experts** and **provably lossless speculative verification** as the default path:

@@ -24,9 +24,12 @@
     "build": "engine/build.sh",
     "release": {
       "repo": "hakobu/tobu-dist",
-      "tag": "v0.10.0",
+      "tag": "v0.10.1",
+      "version": "0.10.1",
       "asset": "tobu-q4-35b",
-      "sha256": "235246e4c94977ef7f2a47787c272abc1826739cf78e3735f225df7a1474f6be"
+      "url": "https://github.com/hakobu/tobu-dist/releases/download/v0.10.1/tobu-q4-35b",
+      "sha256": "30fcf77afee87aec0d6e4a79ed9e3d05d2a8d26b9259b9b036a5084b971c43b5",
+      "size_bytes": 104436848
     }
   },
   "weights": {

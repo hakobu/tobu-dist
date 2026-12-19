@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "kernels/rocm/mmq/head_screen.hpp"
 #include "weights.hpp"
 
 namespace gufo::models::flash_next_iq::rocm {
@@ -110,6 +111,12 @@ public:
   const Config& config() const noexcept { return config_; }
   const DeviceTensor& token_embd() const noexcept { return token_embd_; }
   const DeviceTensor& output() const noexcept { return output_; }
+  [[nodiscard]] bool has_head_screen() const noexcept {
+    return head_screen_.q2_w != nullptr;
+  }
+  const fniq_mmq::Q6kHeadScreen& head_screen() const noexcept {
+    return head_screen_;
+  }
   /// The leading output() rows the MTP draft head scores in place (see
   /// draft_vocab.hpp); empty when the draft projects the full vocabulary.
   const DeviceTensor& draft_output() const noexcept { return draft_output_; }
@@ -167,6 +174,7 @@ private:
   DeviceTensor token_embd_;
   DeviceTensor output_;
   std::size_t output_bytes_{0};
+  fniq_mmq::Q6kHeadScreen head_screen_{};
   DeviceTensor draft_output_;
   DeviceTensor draft_latin_output_;
   std::int32_t* draft_latin_ids_dev_{nullptr};

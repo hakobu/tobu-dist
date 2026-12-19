@@ -46,7 +46,7 @@ target_link_libraries(fnx_qwen_hip PUBLIC hip::host roc::hipblas roc::hipblaslt)
 
 # ---- llama.cpp-MMQ/MMVQ (Decode-GEMVs): C++17, -O3 -ffast-math
 set(MMQ_SOURCES ${MMQ}/fniq_ggml_stubs.hip.cpp ${MMQ}/fniq_mmq.hip.cpp ${MMQ}/mmid.hip.cpp ${MMQ}/mmvq.hip.cpp
-  ${MMQ}/moe_wave64.hip.cpp ${MMQ}/quantize.hip.cpp)
+  ${MMQ}/moe_wave64.hip.cpp ${MMQ}/quantize.hip.cpp ${MMQ}/head_screen.hip.cpp)
 add_library(fnx_mmq STATIC ${MMQ_SOURCES})
 set_source_files_properties(${MMQ_SOURCES} PROPERTIES LANGUAGE HIP)
 set_source_files_properties(${MMQ}/moe_wave64.hip.cpp PROPERTIES LANGUAGE HIP COMPILE_OPTIONS -mwavefrontsize64)
@@ -59,7 +59,7 @@ target_link_libraries(fnx_mmq PUBLIC hip::host roc::hipblas)
 
 # ---- Flash-Next-Kernels + Wirt (Executor, Engine, Lader)
 add_library(fnx_engine STATIC
-  ${E}/kernels/rocm/kernels.hip.cpp ${E}/kernels/rocm/w8a8_wave64.hip
+  ${E}/kernels/rocm/kernels.hip.cpp ${E}/kernels/rocm/qsa_union.hip.cpp ${E}/kernels/rocm/w8a8_wave64.hip
   ${E}/engine.cpp ${E}/weights.cpp ${E}/config.cpp ${E}/ngram.cpp ${E}/rope_scaling.cpp
   ${E}/kernels/rocm/executor.cpp ${E}/kernels/rocm/batch.cpp ${E}/kernels/rocm/device_model.cpp
   ${E}/kernels/rocm/blaslt.cpp ${E}/qwen/text/tokenizer.cpp
@@ -74,7 +74,8 @@ add_library(fnx_engine STATIC
   ${G}/src/core/hip/hipblaslt_plan_database.cpp ${G}/src/core/logging/logging.cpp
   ${G}/src/core/platform/os_info.cpp ${G}/src/core/platform/publish.cpp
   ${G}/src/core/json_constraint.cpp ${G}/src/core/json_schema_lexeme.cpp ${G}/src/core/json_schema_regex.cpp)
-set_source_files_properties(${E}/kernels/rocm/kernels.hip.cpp ${E}/kernels/rocm/dflash.hip.cpp
+set_source_files_properties(${E}/kernels/rocm/kernels.hip.cpp ${E}/kernels/rocm/qsa_union.hip.cpp
+  ${E}/kernels/rocm/dflash.hip.cpp
   ${E}/kernels/rocm/loop.hip.cpp ${E}/kernels/rocm/loop_hc.hip.cpp PROPERTIES LANGUAGE HIP)
 set_source_files_properties(${E}/kernels/rocm/w8a8_wave64.hip PROPERTIES LANGUAGE HIP COMPILE_OPTIONS -mwavefrontsize64)
 set_source_files_properties(${G}/src/core/sampling.cpp PROPERTIES COMPILE_OPTIONS -fopenmp)

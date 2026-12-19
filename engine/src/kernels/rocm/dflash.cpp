@@ -594,8 +594,30 @@ bool Dflash::Body(const DflashContext& ctx, const Session* small, bool use_ctrl,
   if (!e.Dense(selector_hidden_, masks_q, gate_, error_msg))
     return false;
   prof_.Mark(P::kSelector, s);
-  if (!e.Dense(head, masks_q, logits_, error_msg))
+  static const bool draft_q3_env = [] {
+    const char* e = std::getenv("TOBU_FNX_DRAFT_Q3_HEAD");
+    return !(e != nullptr && e[0] == '0');
+  }();
+  if (draft_q3_env && model_->has_head_screen() && model_->head_screen().is_q3 &&
+      masks_q.data != nullptr && B - 1 <= 8) {
+    const int prefix = static_cast<int>(model_->draft_output().rows);
+    if (head_tier == 2) {
+      fniq_mmq::fniq_head_screen_draft_q3(
+          model_->head_screen(), masks_q.data, logits_, static_cast<int>(B - 1),
+          static_cast<int>(h / 32), prefix, model_->draft_latin_ids_dev(),
+          static_cast<int>(model_->draft_latin_ids().size()), s);
+    } else if (head_tier == 1) {
+      fniq_mmq::fniq_head_screen_draft_q3(
+          model_->head_screen(), masks_q.data, logits_, static_cast<int>(B - 1),
+          static_cast<int>(h / 32), prefix, nullptr, 0, s);
+    } else {
+      fniq_mmq::fniq_head_screen_draft_q3(
+          model_->head_screen(), masks_q.data, logits_, static_cast<int>(B - 1),
+          static_cast<int>(h / 32), static_cast<int>(head.rows), nullptr, 0, s);
+    }
+  } else if (!e.Dense(head, masks_q, logits_, error_msg)) {
     return false;
+  }
   prof_.Mark(P::kHead, s);
   dk::TopK(logits_, cand_part_, cand_, B - 1, head.rows, s);
   prof_.Mark(P::kTopK, s);

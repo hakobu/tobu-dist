@@ -206,7 +206,9 @@ bool step(fni::Model& m, fni::Session& s, gufo::sampling::SamplerState& sampler,
     return true;
   }
   sampler.Accept(static_cast<gufo::sampling::TokenId>(token));
-  return s.Evaluate(token, err);
+  return s.Evaluate(token, err,
+                    sampler.config().can_use_unmodified_argmax() &&
+                        !sampler.config().logprobs);
 }
 
 // Denk-Budget mit tobu-Bedeutung (TOB-32, server/agent/think_budget.py): nach `tokens` erzeugten Denk-Tokens wird
