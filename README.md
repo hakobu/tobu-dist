@@ -1,19 +1,71 @@
-# tobu – Qwen4-35B-A3B on AMD Strix Halo
+# tobu – fast LLM inference on AMD Strix Halo: Qwen4-35B-A3B and Mistral 5 Nano
 
-**One model, one GPU, as fast as we can make it, and the same output every time.**
+**One model per engine, one GPU, as fast as we can make it.**
 
-tobu (飛ぶ, “to fly”) is an inference engine built for one model on one GPU. This repository is the
-**`qwen4-35b-a3b-gfx1151`** edition (the engine also keeps support for `qwen38-flash-next-gfx1151`). It serves
-**Qwen4-35B-A3B** (MoE, unsloth `UD-Q4_K_XL` GGUF, Apache-2.0) on one **AMD Ryzen AI Max+ 395** (Strix Halo,
-`gfx1151`, 128 GB unified memory) through an OpenAI- and Anthropic-compatible server, with lossless speculative
-decoding (**DFlash2 `auto` + official Unsloth Dec-7 MTP + MoE-aware SuffixDecoding**), optional vision (`mmproj-BF16`),
-and a multi-slot RAM + SSD prefix cache.
+tobu (飛ぶ, “to fly”) builds one inference engine per model for one GPU: the **AMD Ryzen AI Max+ 395** (Strix Halo,
+`gfx1151`, 128 GB unified memory). Since `v0.10.0` this repository ships **two editions side by side**, installed
+from one registry, served through the same OpenAI- and Anthropic-compatible API, and reachable through **one gateway
+port** for all engines:
+
+| edition | model | engine | status |
+|---|---|---|---|
+| **`qwen4-35b-a3b`** (default) | Qwen4-35B-A3B (MoE, unsloth `UD-Q4_K_XL` GGUF, Apache-2.0) | `tobu-q4-35b` (DFlash2 `auto` + Dec-7 MTP + SuffixDecoding) | available, same binary as `v0.9.3` |
+| **`mistral5-nano`** | Mistral 5 Nano Preview (NemoChonk-Nano-95B-A7B, MXFP4 GGUF, built-in MTP, Pixtral vision; Mistral 5 Ecosystem Open-Weight License) | `tobu-mistral5-nano` (new standalone C++/HIP engine) | **new in `v0.10.0`** |
+
+`qwen38-flash-next` is still buildable from source; `deepseek-v4.1-flash-1214` (two boxes over USB4) is coming soon.
+`./tobu engines` lists them.
+
+## Headline numbers (120 W profile, one Bosgame M5 / Strix Halo 128 GB, single request)
+
+All numbers in this table: **Bosgame M5 (AMD Ryzen AI Max+ 395, Radeon 8060S `gfx1151`, 128 GB unified memory)** in
+the **120 W power profile**, batch 1. Speed only.
+
+| edition (120 W, Bosgame M5 / Strix Halo 128 GB) | prefill 4K | prefill 16K | prefill 32K | decode |
+|---|---:|---:|---:|---:|
+| **Mistral 5 Nano** (`tobu-mistral5-nano`, MXFP4) | **2,416 tok/s** (TODO-final) | **2,352 tok/s** (TODO-final) | **2,257 tok/s** (TODO-final) | TODO-final |
+| **Qwen4-35B-A3B** (`tobu-q4-35b`, `UD-Q4_K_XL`, `v0.9.3` binary) | **3,701 tok/s** (`cold-4k`) | — | **3,425 tok/s** (`ctx-32k`, 36K tokens) | up to **199.9 tok/s** (JSON extraction, greedy), **157.8 tok/s** (code, greedy) |
+
+Qwen4: prefill from [`q4-v093-prefill-receipt.json`](results/2026-12-qwen4-35b-a3b/q4-v093-prefill-receipt.json)
+(`exact`, `chunk=4096` + MTP; also `ctx-8k` 3,527 and `ctx-100k` 3,191 tok/s), decode from the 120 W section of
+[`q4-fast-preset-receipt.json`](results/2026-12-qwen4-35b-a3b/q4-fast-preset-receipt.json) (unchanged in `v0.9.3`).
+Mistral 5 Nano: provisional numbers, final receipt TODO (`results/2026-12-mistral5-nano/`).
+Comparison with llama.cpp on the same box: TODO (not measured for these two models yet).
+
+## Gateway: one port for all engines
+
+`./tobu gateway` puts every installed engine (and engines on other boxes) behind one OpenAI + Anthropic endpoint,
+routing by the request's `model` (model id or alias, `claude-*` → default model). It waits for engines that are
+restarting, streams unchanged, and records per-request statistics (never prompt text). Python standard library only.
+Details: [`docs/GATEWAY.md`](docs/GATEWAY.md), design of the multi-engine layout:
+[`docs/MULTI-ENGINE.md`](docs/MULTI-ENGINE.md).
+
+```
+client ──► :8080 tobu gateway ──► 127.0.0.1:18081  qwen4-35b-a3b
+                               ├► 127.0.0.1:18083  mistral5-nano
+                               └► http://<box2>:8095  …  (remote engines, models from their /v1/models)
+```
+
+## The Qwen4-35B-A3B edition
+
+The **`qwen4-35b-a3b-gfx1151`** edition serves **Qwen4-35B-A3B** through an OpenAI- and Anthropic-compatible server,
+with lossless speculative decoding (**DFlash2 `auto` + official Unsloth Dec-7 MTP + MoE-aware SuffixDecoding**),
+optional vision (`mmproj-BF16`), and a multi-slot RAM + SSD prefix cache.
+
+## The Mistral 5 Nano edition (new in `v0.10.0`)
+
+The **`mistral5-nano-gfx1151`** edition is a new standalone C++20/HIP engine (`tobu-mistral5-nano`) for the
+NemoChonk-Nano-95B-A7B Preview MXFP4 GGUF, with the model's built-in MTP head (draft depth 2), optional Pixtral
+vision, a RAM prefix cache, and its own OpenAI + Anthropic server (`engines/mistral5-nano-gfx1151/server/`).
+Speed work in `v0.10.0` (`gfx1151`): native BF16 WMMA MoE, single-kernel fused scan for the recurrent layers, 128-key
+gather attention for MQA prefill, BF16 dense GEMM tiles, B=4096 prefill batches, and a lossless draft LM head for MTP
+decode; portions adapted from [Crucible](https://github.com/jaedync/crucible-strix-halo) (Apache-2.0, see
+[`NOTICE`](NOTICE)).
 
 ## Built on gufo
 
 tobu exists because of **[Gufo](https://github.com/gufo-org/gufo)**, the open-source Strix Halo AI engine by
 **Francesco Bozzo, Federico Izzo and the gufo contributors** ([gufo.blog](https://gufo.blog/docs), MIT license).
-The compute core of this edition, `tobu-q4-35b` (built alongside `tobu-fnx`), is derived from Gufo and incorporates
+The compute core of the Qwen4 edition, `tobu-q4-35b` (built alongside `tobu-fnx`), is derived from Gufo and incorporates
 upstream ROCm/HIP kernel improvements from Gufo (MIT, up to commit `9594b1cc`):
 - GGUF loading, weight upload, and Qwen4-35B-A3B / Qwen3.8-Flash-Next HIP kernels for `gfx1151`;
 - fused router GEMV+TopK, fused GDN decode with deferred recurrent-state ring, fused HC mixer + MoE epilogue,
@@ -48,7 +100,7 @@ What tobu adds on top:
 [`THIRD_PARTY.md`](THIRD_PARTY.md) lists every upstream origin, credit, and license file by file. Full upstream notices
 are in [`third_party/`](third_party/).
 
-## Numbers
+## Numbers: Qwen4-35B-A3B edition
 
 All measurements below were taken on **one AMD Strix Halo (Ryzen AI Max+ 395, Radeon 8060S / `gfx1151`, 128 GB unified
 memory)** at the **85 W default power profile**, **single request (batch 1)**, **`Qwen4-35B-A3B` `UD-Q4_K_XL`**,
@@ -191,8 +243,17 @@ git clone https://github.com/hakobu/tobu-dist && cd tobu-dist
 ./tobu bench --quick    # 1 run per prompt with power/clock logging and SHA check
 ```
 
-Installer options: `--no-start`, `--build`, `--no-dflash`, `--no-vision`, `--help`. Choices are saved in `.tobu.env`
-(environment variables always take precedence).
+Installer options: `--no-start`, `--build`, `--no-dflash`, `--no-vision`, `--engine ID`, `--preset NAME`,
+`--list-engines`, `--help`. Choices are saved in `.tobu.env` and `.tobu.d/<model id>.env` (environment variables always
+take precedence). Without `--engine` the installer does exactly what it did in `v0.9.x` (Qwen4-35B-A3B).
+
+Mistral 5 Nano (about 64 GB of free disk; weights under the Mistral 5 Ecosystem Open-Weight License, pinned revision
+`5b23cecc099385045e5a93341377e3996b42a536` of `ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF`):
+
+```bash
+./install.sh --engine mistral5-nano            # or --engine qwen4,mistral5-nano for both (first one is started)
+./tobu serve start --engine mistral5-nano      # --preset fast for the opt-in fast preset
+```
 
 ## Use it
 
@@ -203,7 +264,18 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
   -d '{"messages":[{"role":"user","content":"Write merge_intervals in Python"}],"max_tokens":512}'
 ```
 
-Key server & runtime defaults shipped by `scripts/serve.sh`:
+Both editions behind one port:
+
+```bash
+TOBU_PORT=18081 ./tobu serve start --engine qwen4
+TOBU_PORT=18083 ./tobu serve start --engine mistral5-nano
+./tobu gateway                 # :8080, routes by "model"; token in ~/.config/tobu/gateway-token
+```
+
+Each engine alone needs most of the 128 GB unified memory at full context; run both at once only with shorter
+contexts (e.g. the Qwen4 `low-mem` preset).
+
+Key Qwen4 server & runtime defaults shipped by `scripts/serve.sh`:
 - **Model-card defaults (auto-applied for `--engine q4-35b`):**
   - Thinking ON (default, `reasoning_effort="high"`): `temperature=1.0`, `top_p=0.95`, `top_k=20`, `min_p=0.0`,
     `presence_penalty=0.0`.
@@ -242,10 +314,11 @@ server/run_tests.sh --quick
 
 | folder | what |
 |---|---|
+| `engines/` | edition registry (`registry.json`) and one manifest per edition (weights pins, release binary pin, presets); `engines/mistral5-nano-gfx1151/` holds the Mistral 5 Nano engine source and its server |
 | `engine/` | `tobu-q4-35b` (and `tobu-fnx`), the C++/HIP compute core for `gfx1151` (Qwen4-35B-A3B & Flash-Next MoE GEMMs, QSA/GDN, PLE, MTP, DFlash2, SuffixDecoding), derived from Gufo, `flash-next-iq-gufo-extension`, and `llama.cpp/ggml` |
-| `server/` | the standalone Python agent server: OpenAI & Anthropic APIs, slots, prefix store, tool grammar & coercion, thinking-loop brake, vision, metrics, unit tests |
+| `server/` | the gateway (`gateway.py`) and the standalone Python agent server of the Qwen editions: OpenAI & Anthropic APIs, slots, prefix store, tool grammar & coercion, thinking-loop brake, vision, metrics, unit tests |
 | `bench/` | `tobu bench` and the fixed prompt set |
-| `scripts/` | container wrapper (`run-fnx.sh`), server start/stop (`serve.sh`), `.tobu.env` helper |
+| `scripts/` | container wrapper (`run-fnx.sh`), server start/stop (`serve.sh`), registry tool (`engines.py`), `.tobu.env` helper, systemd user unit for the gateway |
 | `docker/` | build and runtime image (ROCm 10.1.0, pinned base digest) |
 | `results/` | measured JSON evidence behind every number above |
 
@@ -261,6 +334,8 @@ David Müller, hakobu GmbH, david.mueller@hakobu.de
 
 Apache License 2.0, see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE). The engine contains MIT-licensed code from Gufo,
 `flash-next-iq-gufo-extension`, and `llama.cpp/ggml`, and implements DFlash2 following `z-lab/dflash` (MIT) and
-`mikealanni/gufo` (MIT). Full details and notices are in [`THIRD_PARTY.md`](THIRD_PARTY.md) and
+`mikealanni/gufo` (MIT). The Mistral 5 Nano engine contains portions adapted from Crucible (Apache-2.0, Copyright 2026
+jaedync) and embeds `stb_image.h` (MIT / public domain). Full details and notices are in [`THIRD_PARTY.md`](THIRD_PARTY.md) and
 [`third_party/`](third_party/). Model weights are not included; they are downloaded from Hugging Face
-(`unsloth/Qwen4-35B-A3B-GGUF`, Apache License 2.0) and keep their publishers' terms.
+(`unsloth/Qwen4-35B-A3B-GGUF`, Apache License 2.0; `ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF`, Mistral 5 Ecosystem
+Open-Weight License) and keep their publishers' terms.

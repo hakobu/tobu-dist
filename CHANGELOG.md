@@ -20,6 +20,13 @@ Ported and adapted key `gfx1151` kernel and speculative-decoding optimizations f
 - **Verification & receipts:**
   - Verified on both `halo1` (120 W profile: `short-64 d=3 77.3 tok/s`, `pf-4k pf 2,423 / tg 68.5 tok/s`, `pf-16k pf 2,353 / tg 63.3 tok/s`, `pf-32k pf 2,260 / tg 63.2 tok/s`; realistic prompts: `code_py 65.6`, `short_en 65.0`, `long_4k 62.2`, `short_de 55.3 tok/s`, all 100% bit-exact vs `d=0`) and `halo2` (~85 W profile: D2 `ALL_EXACT=True (16/16)`, decode matching `halo1` 1:1).
   - Live HTTP cold 32,566-token `/v1/chat/completions` verified at `100%` IPC parity (`nemo_server.py` single-slot chunking, no multi-slot batch cap).
+- **Multi-engine registry:** `engines/registry.json` + per-edition manifests; `./install.sh --engine/--preset/--list-engines`,
+  `./tobu serve start --engine ID [--preset NAME]`, `./tobu engines`. Without `--engine` everything stays as in v0.9.3.
+- **Gateway:** `./tobu gateway` (`server/gateway.py`, standard library only): one port for all engines, routing by
+  model/alias, readiness wait, streaming passthrough, live metrics and JSONL statistics; 27 tests.
+- **Qwen4:** binary unchanged (v0.9.3, sha256 `235246e4…`); presets `default`, `fast`, `low-mem`.
+- Release pins may carry `TODO` placeholders while a release is prepared; `scripts/engines.py validate --release`
+  rejects them and `install.sh` refuses to download such a binary.
 
 ## v0.9.3 — Bit-exact Qwen4 prefill MALL & kernel optimizations (+5.6–6.4 % vs v0.9.2, +11.6–13.3 % vs v0.9.1) (2026-12-19)
 

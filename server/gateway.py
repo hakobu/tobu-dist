@@ -79,7 +79,7 @@ HOP = {"connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrad
 FWD_REQ = ("content-type", "accept", "user-agent", "anthropic-version", "anthropic-beta")
 LABEL_RE = re.compile(r"[^a-z0-9._-]+")
 WINDOWS = {"day": 1, "week": 7, "14d": 14, "month": 30}
-MAX_DECODE_TPS = 1000                  # like haus-dashboard inference-stats.mjs (HD-22): above = measuring artefact
+MAX_DECODE_TPS = 1000                  # above this a decode rate is a measuring artefact (too few tokens)
 
 
 def log(msg: str):
@@ -326,7 +326,7 @@ def _median(a):
 
 
 def aggregate(recs: list[dict]) -> dict:
-    """Same meaning as kennzahlen() in haus-dashboard lib/inference-stats.mjs, English field names."""
+    """Window aggregates: request/error counts, token sums, busy time, weighted and median decode rate, TTFT."""
     n = err = 0
     p = c = cached = 0
     busy = tps_sum = tps_w = 0.0

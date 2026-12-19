@@ -19,6 +19,7 @@ sys.path.insert(0, str(HERE))
 import engines as E  # noqa: E402
 
 FAILS = 0
+SHA_OK = E.SHA_RE.match
 
 
 def check(name: str, cond: bool, detail: str = "") -> None:
@@ -37,7 +38,7 @@ V090_FILES = [
 ]
 V090_HF = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad"
 V0100_Q4_BIN = "235246e4c94977ef7f2a47787c272abc1826739cf78e3735f225df7a1474f6be"
-V0100_NANO_BIN = "96a59e12010f38350a3e3476586521d316d483afe9def64a5039de9aed6c35e6"
+V0100_NANO_BIN = ""   # TODO-final: sha256 of the published tobu-mistral5-nano (placeholder in the manifest until then)
 V0100_NANO_HF = "https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF/resolve/5b23cecc099385045e5a93341377e3996b42a536"
 V0100_NANO_FILES = [
     "NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf 52fdf74c8b99e85edf99ba063331668c2001119cc6b1c3d505ac723499928115",
@@ -86,6 +87,17 @@ def main() -> int:
     ngot = bash_eval(["mistral5-nano"], 'echo "$ED_HF_BASE|$ED_BIN_SHA256|$ED_TAG|$ED_BIN|$ED_RUNTIME|$ED_SERVER_SCRIPT"')
     check("mistral5-nano HF base, binary pin, tag, runtime",
           ngot == f"{V0100_NANO_HF}|{V0100_NANO_BIN}|v0.10.0|tobu-mistral5-nano|edition-server|engines/mistral5-nano-gfx1151/server/nemo_server.py", ngot)
+    q4url = bash_eval(["qwen4-35b-a3b"], 'echo "$ED_BIN_PENDING|$ED_BIN_URL"')
+    check("qwen4 binary is final (no placeholder), URL from repo/tag/asset",
+          q4url == "0|https://github.com/hakobu/tobu-dist/releases/download/v0.10.0/tobu-q4-35b", q4url)
+    nano_rel = E.resolve("mistral5-nano")[1]["engine"]["release"]
+    pending = bash_eval(["mistral5-nano"], 'echo "$ED_BIN_PENDING"')
+    if any(E.is_placeholder(nano_rel.get(k)) for k in ("sha256", "size_bytes", "url")):
+        check("mistral5-nano binary pin is a placeholder -> ED_BIN_PENDING=1, empty sha", pending == "1", pending)
+        rel_errs = E.validate(release=True)
+        check("validate --release rejects TODO placeholders", any("placeholder" in e for e in rel_errs), str(rel_errs))
+    else:
+        check("mistral5-nano binary pin is final", pending == "0" and SHA_OK(nano_rel["sha256"]), str(nano_rel))
 
     for _, m in E.entries():
         if m["status"] == "coming-soon":

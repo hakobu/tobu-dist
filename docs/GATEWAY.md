@@ -76,7 +76,7 @@ engines' own `/tobu/metrics` group by client as before.
 `*` public with `public_metrics: true`. Windows are calendar days in `timezone`: `day` = today, `week` = today and the
 6 days before, `14d`, `month` = 30 days, `all`.
 
-Aggregate fields (same meaning as `kennzahlen()` in the house dashboard's `inference-stats.mjs`, English names):
+Aggregate fields:
 `requests`, `errors`, `prompt_tokens`, `cached_tokens`, `completion_tokens`, `tokens`, `busy_s` (compute time),
 `decode_tps_mean` (weighted by completion tokens, only 0 < tps ≤ 1000 and ≥ 2 tokens), `decode_tps_median`,
 `tps_weight`, `ttft_count`, `ttft_ms_mean`, `ttft_ms_median`, `tok_s_overall` (completion tokens / busy_s).
@@ -94,8 +94,8 @@ never client IPs or tokens:
 ```
 
 Fields follow the tobu inference-stats format (`ts_end`, `source`, `prompt_tokens`, `completion_tokens` required;
-`host`, `model`, `cached_tokens`, `dur_s`, `status`, `stream`, `ttft_ms`, `decode_tps` optional), so the house
-dashboard's `inference-stats.mjs` reads the files directly. `source` = `X-Tobu-Source` header, else `client_names`,
+`host`, `model`, `cached_tokens`, `dur_s`, `status`, `stream`, `ttft_ms`, `decode_tps` optional), so dashboards can read
+the files directly. `source` = `X-Tobu-Source` header, else `client_names`,
 else `X-Tobu-Harness`, else the User-Agent product (`claude-cli`, `openai`, `python-urllib`), lower case. Token counts
 come from the response `usage` (OpenAI final chunk, Anthropic `message_start`/`message_delta`); TTFT is measured by
 the gateway (first content delta), `decode_tps` from the engine's `timings` or completion tokens / decode time.

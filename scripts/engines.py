@@ -7,7 +7,12 @@ install.sh can call it with the system python3 before any venv exists.
   scripts/engines.py resolve <name>               model id for a model id, alias or edition name (exit 1 if unknown)
   scripts/engines.py shell <name> [--with a,b] [--preset P]
                                                   shell assignments (ED_*) for install.sh / serve.sh, values quoted
-  scripts/engines.py validate                     check registry and every manifest (exit 1 on errors)
+  scripts/engines.py validate [--release]         check registry and every manifest (exit 1 on errors); with
+                                                  --release also fail on TODO placeholders in release pins
+
+A release pin (engine.release.sha256 / size_bytes / url) may hold a placeholder starting with "TODO" while a release is
+being prepared: install.sh then refuses to download that binary and asks for --build. `validate --release` must pass
+before a tag is published.
 """
 
 from __future__ import annotations
@@ -24,6 +29,7 @@ STATUSES = ("available", "source-only", "coming-soon")
 ROLES = ("model", "shard", "mtp", "dflash", "mmproj", "other")
 LINKS = ("none", "usb4", "ethernet")
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+PLACEHOLDER_RE = re.compile(r"^TODO")
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9.\-]*$")
 ENV_LINE_RE = re.compile(r"^(TOBU_[A-Z0-9_]+|GUFO_[A-Z0-9_]+)=([^\s'\"`$\\]*)$")
 
@@ -63,6 +69,19 @@ def read_preset(edition: str, preset: str | None, m: dict, root: Path = ENGINES)
     return name, (root / edition / rel) if rel else None
 
 
+def is_placeholder(v) -> bool:
+    return isinstance(v, str) and bool(PLACEHOLDER_RE.match(v))
+
+
+def release_url(rel: dict) -> str:
+    url = rel.get("url") or ""
+    if url and not is_placeholder(url):
+        return url
+    if rel.get("repo") and rel.get("tag") and rel.get("asset"):
+        return f"https://github.com/{rel['repo']}/releases/download/{rel['tag']}/{rel['asset']}"
+    return ""
+
+
 def preset_lines(path: Path) -> list[tuple[str, str]]:
     out = []
     for i, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
@@ -94,7 +113,10 @@ def shell(name: str, with_opt: set[str], preset: str | None, root: Path = ENGINE
         "ED_RUNTIME": eng["runtime"], "ED_BIN": eng.get("binary") or "",
         "ED_BUILD": eng.get("build") or "",
         "ED_REPO": rel.get("repo", ""), "ED_TAG": rel.get("tag", ""), "ED_ASSET": rel.get("asset", ""),
-        "ED_BIN_SHA256": rel.get("sha256", ""),
+        "ED_BIN_SHA256": "" if is_placeholder(rel.get("sha256")) else rel.get("sha256", ""),
+        "ED_BIN_PENDING": "1" if any(is_placeholder(rel.get(k)) for k in ("sha256", "size_bytes", "url")) else "0",
+        "ED_BIN_URL": release_url(rel),
+        "ED_BIN_SIZE": "" if is_placeholder(rel.get("size_bytes")) else str(rel.get("size_bytes") or ""),
         "ED_HF_REPO": w.get("hf_repo") or "", "ED_HF_BASE": hf_base,
         "ED_LICENSE": m["license"]["weights"], "ED_LICENSE_URL": m["license"].get("weights_url") or "",
         "ED_MODEL_DIR": w["model_dir"],
@@ -114,7 +136,7 @@ def shell(name: str, with_opt: set[str], preset: str | None, root: Path = ENGINE
     return "\n".join(out)
 
 
-def validate(root: Path = ENGINES) -> list[str]:
+def validate(root: Path = ENGINES, release: bool = False) -> list[str]:
     errs: list[str] = []
     try:
         reg = load_registry(root)
@@ -182,8 +204,20 @@ def validate(root: Path = ENGINES) -> list[str]:
         else:
             errs.append(f"{p}: installable editions need engine.runtime tobu-server or edition-server")
         rel = eng.get("release")
-        if m.get("status") == "available" and not (rel and SHA_RE.match(rel.get("sha256", ""))):
-            errs.append(f"{p}: available editions need engine.release with sha256")
+        if m.get("status") == "available":
+            sha_v = (rel or {}).get("sha256", "")
+            if not rel or not (SHA_RE.match(sha_v) or is_placeholder(sha_v)):
+                errs.append(f"{p}: available editions need engine.release with sha256 (or a TODO placeholder)")
+            size_v = (rel or {}).get("size_bytes")
+            if size_v is not None and not (isinstance(size_v, int) and size_v > 0) and not is_placeholder(size_v):
+                errs.append(f"{p}: engine.release.size_bytes must be a positive integer")
+            url_v = (rel or {}).get("url")
+            if url_v and not is_placeholder(url_v) and not url_v.startswith("https://"):
+                errs.append(f"{p}: engine.release.url must be https")
+            if release:
+                for k in ("sha256", "size_bytes", "url"):
+                    if is_placeholder((rel or {}).get(k)):
+                        errs.append(f"{p}: engine.release.{k} is still a placeholder ({(rel or {}).get(k)!r})")
         if not w.get("hf_repo") or not re.match(r"^[0-9a-f]{40}$", w.get("revision") or ""):
             errs.append(f"{p}: weights need hf_repo and a pinned 40-hex revision")
         roles = [f.get("role") for f in w.get("files", [])]
@@ -250,7 +284,7 @@ def main(argv: list[str]) -> int:
             print(shell(rest[0], with_opt, preset))
             return 0
         if cmd == "validate":
-            errs = validate()
+            errs = validate(release="--release" in rest)
             for e in errs:
                 print("error:", e, file=sys.stderr)
             if not errs:

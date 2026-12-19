@@ -1,0 +1,78 @@
+Crucible
+Copyright 2026 jaedync
+
+This product includes software developed as part of the Crucible project.
+
+ExLlamaV3
+---------
+
+Crucible's EXL3 format specification and its CPU reference checks use ExLlamaV3 as a format
+reference. The verified upstream source is commit
+d3739fd393337b1ff4d6c2a342b12f0c87a9592f of https://github.com/turboderp-org/exllamav3.
+
+The ExLlamaV3 license is the MIT License:
+
+MIT License
+
+Copyright (c) 2025 Turboderp
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+XGrammar
+--------
+
+The structured output support of this product includes XGrammar v0.2.9
+(https://github.com/mlc-ai/xgrammar, commit 8f9a1279fdbed47739bd75b4099d1d059a1ce3e0),
+Copyright (c) 2024 by XGrammar Contributors, under the Apache License, Version 2.0. Its
+license and notice are in third_party/xgrammar/. The files there are the upstream files.
+The build modifies one of them (cpp/json_schema_converter.cc) with the patch file
+third_party/patches/xgrammar/0001-bounded-string-control-characters.patch (see
+third_party/README.md). XGrammar includes PicoJSON (Copyright 2009-2010 Cybozu Labs, Inc.,
+Copyright 2011-2014 Kazuho Oku, BSD-2-Clause, license in the header of
+third_party/xgrammar/3rdparty/picojson/picojson.h) and DLPack (Apache License, Version 2.0,
+third_party/xgrammar/3rdparty/dlpack/LICENSE).
+
+Model weights
+-------------
+
+This source tree does not include model weights.
+The Qwen3.8-Flash-Next EXL3 checkpoint packs use the Qwen Community License 1.0.
+That license covers the model artifacts. It does not cover this engine.
+See docs/THIRD_PARTY.md for the pack revisions and the license sources.
+
+Other dependencies
+------------------
+
+ROCm HIP, LLVM/Clang, the GNU compiler runtime, Python, NumPy, PyTorch CPU, safetensors,
+tokenizers, huggingface_hub, Jinja2, MarkupSafe and pytest are installed separately and are not
+copied into this repository. Their licenses are in their distributions.
+See docs/THIRD_PARTY.md for the list and the principal license of each one.
+
+Optional private ROCm runtime
+-----------------------------
+
+When a machine has no HIP runtime, `./crucible setup` can download one into the install folder
+(.crucible/rocm-runtime), only after you answer yes. The files are AMD software (the ROCm 10.1 runtime
+from the rocm-sdk-core package on https://stable.repo.amd.com). They are not part of Crucible, and this
+repository and the release files do not contain them. Setup checks each file against a sha256 pinned in
+tools/crucible_cli/runtime-pin.json. Setup copies the license files that the AMD package holds into
+.crucible/rocm-runtime/licenses/: ROCR-Runtime (NCSA), Comgr (Apache License 2.0 with LLVM Exceptions) and
+rocprofiler-register (MIT). The package also holds the HIP runtime (MIT), LLVM and Clang
+(Apache License 2.0 with LLVM Exceptions) and system libraries (libelf, libnuma, libdrm, zlib, bzip2, xz, zstd)
+under their own licenses. The user receives these files from AMD, not from Crucible.

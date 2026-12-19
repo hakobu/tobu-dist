@@ -248,32 +248,32 @@ DeepSeek-V4.1-Flash-1214 runs tensor-parallel (TP2) across two Strix Halo boxes 
 
 1. Engine source licensed Apache-2.0 and attribution complete (`THIRD_PARTY.md`, `third_party/`).
 2. Weights: published repo, pinned revision, sha256 per file, license URL; for drafters/MTP heads the license of the
-   head itself must be clear (mistral5-nano waits for exactly this).
+   head itself must be clear.
 3. Release binary built reproducibly (`engine.build`), sha256 pinned in the manifest.
 4. Contract tests pass against the engine (OpenAI + Anthropic, streaming, tools, thinking, count_tokens).
 5. Status `coming-soon` → `source-only` or `available` in manifest and registry; no LAN addresses, hostnames,
    tokens or customer data in any file.
 
-## Implementation status (branch `multi-engine`)
+## Implementation status (v0.10.0)
 
 Done:
-- `engines/registry.json`, four manifests (qwen4 and qwen38 complete, DS41 and mistral5-nano as coming-soon stubs),
-  qwen4 presets `default` (the v0.9.0 serve defaults, moved out of `serve.sh`) and `low-mem`, qwen38 preset `default`.
-- `scripts/engines.py` (list/resolve/shell/validate), `scripts/test_engines.py`.
+- `engines/registry.json`, four manifests: qwen4 (`available`, default), mistral5-nano (`available`, release binary
+  pin still a `TODO-final` placeholder until the v0.10.0 asset is built), qwen38 (`source-only`), DS41 (`coming-soon`);
+  qwen4 presets `default` (the v0.9.0 serve defaults, moved out of `serve.sh`), `fast` and `low-mem`; mistral5-nano
+  presets `default` and `fast`.
+- `scripts/engines.py` (list/resolve/shell/validate, `validate --release` fails on TODO placeholders),
+  `scripts/test_engines.py`.
 - `install.sh`: `--engine`, `--preset`, `--list-engines`, several engines, per-engine settings in `.tobu.d/`;
-  default unchanged.
-- `scripts/serve.sh`: `--engine`, `--preset`, manifest-driven; v0.9.0 behaviour for qwen4 unchanged.
-- `./tobu engines`, `./tobu serve … --engine`.
-
-- `server/gateway.py` (branch `gateway`): routing by model/alias across local and remote engines, `/v1/models`
-  union, readiness with wait, streaming passthrough, live metrics + JSONL stats with windows, `server/test_gateway.py`,
-  `docs/GATEWAY.md`, user unit template `scripts/systemd/tobu-gateway.service`.
+  default unchanged; refuses to download a binary whose pin is still a placeholder (asks for `--build`).
+- `scripts/serve.sh`: `--engine`, `--preset`, manifest-driven; v0.9.x behaviour for qwen4 unchanged.
+- `./tobu engines`, `./tobu serve … --engine`, `./tobu gateway`.
+- `server/gateway.py`: routing by model/alias across local and remote engines, `/v1/models` union, readiness with
+  wait, streaming passthrough, live metrics + JSONL stats with windows, `server/test_gateway.py`, `docs/GATEWAY.md`,
+  user unit template `scripts/systemd/tobu-gateway.service`.
 
 Open:
 - Gateway: Anthropic shim for native-openai engines, on-demand start/stop with memory budget.
 - `serve.sh run` (foreground) + `./tobu units install` for the systemd units.
 - Contract test suite runnable against any live engine URL (OpenAI + Anthropic).
 - DS41: multi-box install (`--peer`), rank units, link checks; engine publication.
-- mistral5-nano: OpenAI/Anthropic server integration, MTP license decision, publication.
 - A pinned v0.9.x release asset for `tobu-fnx` so qwen38 can become `available`.
-- README section for engine selection (kept unchanged on this branch until the router lands).

@@ -172,6 +172,9 @@ for id in "${ENGINES[@]}"; do
   BIN=$H/engine/build/$ED_BIN
   BIN_SHA256=${TOBU_BIN_SHA256:-$ED_BIN_SHA256}
   [ ${#ENGINES[@]} -eq 1 ] || BIN_SHA256=$ED_BIN_SHA256   # one override cannot fit several binaries
+  if [ "$ED_BIN_PENDING" = 1 ] && [ "$BUILD" = 0 ] && [ -z "${TOBU_BIN_SHA256:-}" ]; then
+    die "the release binary of $ED_MODEL_ID is not published for this checkout yet; build it with ./install.sh --build --engine $ED_MODEL_ID"
+  fi
   if [ -z "$BIN_SHA256" ]; then
     [ -x "$BIN" ] || die "$ED_BIN was not built (see $H/engine/build/build.log)"
   elif [ "$BUILD" = 1 ]; then
@@ -179,9 +182,11 @@ for id in "${ENGINES[@]}"; do
     else echo "note: built binary sha256 $(sha "$BIN" | cut -c1-16)… (release pin ${BIN_SHA256:0:16}…)"; fi
   elif [ ! -x "$BIN" ] || [ "$(sha "$BIN")" != "$BIN_SHA256" ]; then
     T=${TAG:-$ED_TAG}; R=${REPO:-$ED_REPO}
+    URL=$ED_BIN_URL   # TOBU_RELEASE / TOBU_REPO override the manifest URL
+    if [ -n "$TAG$REPO" ] || [ -z "$URL" ]; then URL="https://github.com/$R/releases/download/$T/$ED_ASSET"; fi
     say "downloading $ED_ASSET ($T)"
     mkdir -p "$(dirname "$BIN")"
-    if ! curl -fL --retry 3 -o "$BIN.part" "https://github.com/$R/releases/download/$T/$ED_ASSET"; then
+    if ! curl -fL --retry 3 -o "$BIN.part" "$URL"; then
       rm -f "$BIN.part"
       die "could not download release binary ($T/$ED_ASSET); run ./install.sh --build to build from source"
     fi
