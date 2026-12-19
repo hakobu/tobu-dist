@@ -119,7 +119,7 @@ case "$CMD" in
       nohup "$PY" -I "$ROOT/$ED_SERVER_SCRIPT" \
         --bin "$BIN_PATH" --model "$TOBU_GGUF" --model-id "$ED_MODEL_ID" \
         --host "$HOST" --port "$PORT" --context "$LEN" \
-        --batch "${TOBU_NEMO_BATCH:-4096}" --draft "${TOBU_NEMO_DRAFT:-2}" \
+        --batch "${TOBU_NEMO_BATCH:-4096}" --draft "${TOBU_NEMO_DRAFT:-3}" \
         --docker-image "${TOBU_IMAGE:-tobu-build:gfx1151}" \
         --cache-max-gb "${TOBU_NEMO_CACHE_GB:-20}" \
         ${ed_extra[@]+"${ed_extra[@]}"} ${ED_ARGS[@]+"${ED_ARGS[@]}"} ${TOBU_ARGS:-} </dev/null >>"$LOG" 2>&1 &

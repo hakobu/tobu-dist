@@ -30,7 +30,7 @@
       "repo": "hakobu/tobu-dist",
       "tag": "v0.10.0",
       "asset": "tobu-mistral5-nano",
-      "sha256": "96a59e12010f38350a3e3476586521d316d483afe9def64a5039de9aed6c35e6"
+      "sha256": "fc4869be7f6e96a38d27ad5f3c5d31d959d4c261c38b450153d3af0432cb3451"
     }
   },
   "weights": {

@@ -1,0 +1,131 @@
+{
+  "date": "2026-12-19",
+  "release": "v0.10.0",
+  "engine": "tobu-mistral5-nano",
+  "edition": "mistral5-nano-gfx1151",
+  "binary_sha256": "fc4869be7f6e96a38d27ad5f3c5d31d959d4c261c38b450153d3af0432cb3451",
+  "binary_bytes": 2545592,
+  "reproducible_build": {
+    "image": "tobu-build:gfx1151",
+    "script": "engines/mistral5-nano-gfx1151/build.sh",
+    "cmake_include": "engine/cmake/reproducible.cmake",
+    "verified_bit_identical_across_clean_dirs": true
+  },
+  "upstream_crucible_commit": {
+    "repo": "https://github.com/jaedync/crucible-strix-halo",
+    "license": "Apache-2.0",
+    "tag": "v0.49.0",
+    "commit": "6ba3a5246520aad8269f58202a041bceb212e949"
+  },
+  "hardware": "AMD Ryzen AI Max+ 395, Radeon 8060S (gfx1151), 128 GB unified memory, ROCm 10.1 (tobu-build:gfx1151, ICU 74)",
+  "power_profile": "halo1: 120 W / high-power profile (measured power1_average 69-138 W across decode/prefill); halo2 cross-check: ~85 W default profile",
+  "model": {
+    "main": "NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
+    "main_sha256": "52fdf74c8b99e85edf99ba063331668c2001119cc6b1c3d505ac723499928115",
+    "mmproj": "mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf",
+    "mmproj_sha256": "89b57b7d5c2a9b0085b7ea87cef42567d34dcf51c0918cce0d7f29bcd18fc4fd",
+    "non_expert_quant": "exact Q8_0 (default; --bf16-nonexp optional)",
+    "speculative_default": "built-in MTP PlanTree2 (--draft 3, provably lossless greedy + exact tree sampling)"
+  },
+  "progression_halo1_120w": [
+    {
+      "stage": "pre-Crucible baseline",
+      "commit": "2928509",
+      "pf_4k_tps": 1350.0,
+      "pf_32k_tps": 1280.0,
+      "short_64_tg_tps": 55.9,
+      "pf_4k_tg_tps": 51.5,
+      "notes": "Q8_0 non-experts, linear MTP d=2"
+    },
+    {
+      "stage": "Prefill complete (P3b)",
+      "commit": "0e8d8b5",
+      "pf_4k_tps": 2415.9,
+      "pf_16k_tps": 2351.8,
+      "pf_32k_tps": 2257.2,
+      "short_64_tg_tps": 55.89,
+      "pf_4k_tg_tps": 51.51,
+      "pf_32k_tg_tps": 52.04,
+      "notes": "B=4096, BF16 WMMA MoE/dense, 8-lane Compact-BF16 FusedScan GDP, 128-key GatherAttention MQA, BF16 d_streams_"
+    },
+    {
+      "stage": "Final v0.10.0 (D3 + PlanTree2)",
+      "commit": "6afdd1e",
+      "pf_4k_tps": 2421.6,
+      "pf_16k_tps": 2353.1,
+      "pf_32k_tps": 2250.3,
+      "short_64_tg_tps": 77.14,
+      "pf_4k_tg_tps": 69.35,
+      "pf_16k_tg_tps": 62.13,
+      "pf_32k_tg_tps": 64.30,
+      "notes": "Reproducible binary fc4869be; PlanTree2 d=3, zero-LDS vec8 MQA, single-kernel fused GDP + zero-copy GdpBankMap, COLS=2 streaming GEMVs, 32K+7K IQ4 draft head"
+    }
+  ],
+  "halo1_120w_reproducible_binary": {
+    "speculative_invariance": "28/28 bit-exact greedy SHA-256 across d=0, d=2, d=3 (DecodeGreedy & DecodeCycle), and d=5",
+    "synthetic_suites": [
+      {"suite": "short-64", "n": 64,    "ngen": 160, "draft": 0, "cycle": false, "pf_tps": 283.8,  "tg_tps": 38.98, "tok_per_cycle": 1.00, "accepted": 0,   "drafted": 0,   "mean_w": 69.3,  "sha": "f26c0664135cd69a", "exact": true},
+      {"suite": "short-64", "n": 64,    "ngen": 160, "draft": 2, "cycle": false, "pf_tps": 434.1,  "tg_tps": 67.96, "tok_per_cycle": 2.32, "accepted": 91,  "drafted": 136, "mean_w": 89.1,  "sha": "f26c0664135cd69a", "exact": true},
+      {"suite": "short-64", "n": 64,    "ngen": 160, "draft": 3, "cycle": false, "pf_tps": 437.0,  "tg_tps": 77.14, "tok_per_cycle": 2.81, "accepted": 103, "drafted": 146, "mean_w": 91.7,  "sha": "f26c0664135cd69a", "exact": true},
+      {"suite": "short-64", "n": 64,    "ngen": 160, "draft": 3, "cycle": true,  "pf_tps": 439.0,  "tg_tps": 77.02, "tok_per_cycle": 2.81, "accepted": 103, "drafted": 146, "mean_w": 94.6,  "sha": "f26c0664135cd69a", "exact": true},
+      {"suite": "short-64", "n": 64,    "ngen": 160, "draft": 5, "cycle": false, "pf_tps": 431.9,  "tg_tps": 74.28, "tok_per_cycle": 2.81, "accepted": 103, "drafted": 179, "mean_w": 93.3,  "sha": "f26c0664135cd69a", "exact": true},
+      {"suite": "pf-4k",    "n": 4096,  "ngen": 160, "draft": 0, "cycle": false, "pf_tps": 2421.6, "tg_tps": 38.25, "tok_per_cycle": 1.00, "accepted": 0,   "drafted": 0,   "mean_w": 104.5, "sha": "e1a3b2f64ece6255", "exact": true},
+      {"suite": "pf-4k",    "n": 4096,  "ngen": 160, "draft": 2, "cycle": false, "pf_tps": 2418.3, "tg_tps": 62.71, "tok_per_cycle": 2.22, "accepted": 88,  "drafted": 143, "mean_w": 110.6, "sha": "e1a3b2f64ece6255", "exact": true},
+      {"suite": "pf-4k",    "n": 4096,  "ngen": 160, "draft": 3, "cycle": false, "pf_tps": 2417.2, "tg_tps": 69.35, "tok_per_cycle": 2.62, "accepted": 99,  "drafted": 161, "mean_w": 114.6, "sha": "e1a3b2f64ece6255", "exact": true},
+      {"suite": "pf-4k",    "n": 4096,  "ngen": 160, "draft": 3, "cycle": true,  "pf_tps": 2414.1, "tg_tps": 67.58, "tok_per_cycle": 2.58, "accepted": 98,  "drafted": 170, "mean_w": 116.4, "sha": "e1a3b2f64ece6255", "exact": true},
+      {"suite": "pf-4k",    "n": 4096,  "ngen": 160, "draft": 5, "cycle": false, "pf_tps": 2409.6, "tg_tps": 67.06, "tok_per_cycle": 2.67, "accepted": 100, "drafted": 204, "mean_w": 118.5, "sha": "e1a3b2f64ece6255", "exact": true},
+      {"suite": "pf-16k",   "n": 16384, "ngen": 64,  "draft": 2, "cycle": false, "pf_tps": 2353.1, "tg_tps": 61.25, "tok_per_cycle": 2.21, "accepted": 35,  "drafted": 56,  "mean_w": 137.6, "sha": "bf1f12723b9dd65d", "exact": true},
+      {"suite": "pf-16k",   "n": 16384, "ngen": 64,  "draft": 3, "cycle": false, "pf_tps": 2335.1, "tg_tps": 62.13, "tok_per_cycle": 2.46, "accepted": 38,  "drafted": 69,  "mean_w": 137.3, "sha": "bf1f12723b9dd65d", "exact": true},
+      {"suite": "pf-16k",   "n": 16384, "ngen": 64,  "draft": 5, "cycle": false, "pf_tps": 2334.0, "tg_tps": 61.99, "tok_per_cycle": 2.56, "accepted": 39,  "drafted": 85,  "mean_w": 136.3, "sha": "bf1f12723b9dd65d", "exact": true},
+      {"suite": "pf-32k",   "n": 32768, "ngen": 160, "draft": 2, "cycle": false, "pf_tps": 2250.3, "tg_tps": 59.38, "tok_per_cycle": 2.22, "accepted": 88,  "drafted": 142, "mean_w": 132.6, "sha": "e1a3b2f64ece6255", "exact": true},
+      {"suite": "pf-32k",   "n": 32768, "ngen": 160, "draft": 3, "cycle": false, "pf_tps": 2247.6, "tg_tps": 64.30, "tok_per_cycle": 2.54, "accepted": 97,  "drafted": 163, "mean_w": 131.1, "sha": "e1a3b2f64ece6255", "exact": true},
+      {"suite": "pf-32k",   "n": 32768, "ngen": 160, "draft": 5, "cycle": false, "pf_tps": 2241.9, "tg_tps": 64.15, "tok_per_cycle": 2.62, "accepted": 99,  "drafted": 190, "mean_w": 130.9, "sha": "e1a3b2f64ece6255", "exact": true}
+    ],
+    "realistic_prompts": [
+      {"suite": "short_en", "ngen": 160, "draft": 0, "pf_tps": 184.9,  "tg_tps": 39.32, "tok_per_cycle": 1.00, "accepted": 0,  "drafted": 0,   "mean_w": 93.2,  "sha": "832bd34fecbda034", "exact": true},
+      {"suite": "short_en", "ngen": 160, "draft": 2, "pf_tps": 185.3,  "tg_tps": 61.51, "tok_per_cycle": 2.08, "accepted": 83, "drafted": 152, "mean_w": 95.1,  "sha": "832bd34fecbda034", "exact": true},
+      {"suite": "short_en", "ngen": 160, "draft": 3, "pf_tps": 185.9,  "tg_tps": 64.49, "tok_per_cycle": 2.32, "accepted": 91, "drafted": 181, "mean_w": 97.1,  "sha": "832bd34fecbda034", "exact": true},
+      {"suite": "short_de", "ngen": 160, "draft": 0, "pf_tps": 247.5,  "tg_tps": 39.28, "tok_per_cycle": 1.00, "accepted": 0,  "drafted": 0,   "mean_w": 93.9,  "sha": "39478c1cad2620dc", "exact": true},
+      {"suite": "short_de", "ngen": 160, "draft": 2, "pf_tps": 245.9,  "tg_tps": 54.91, "tok_per_cycle": 1.84, "accepted": 73, "drafted": 171, "mean_w": 94.6,  "sha": "39478c1cad2620dc", "exact": true},
+      {"suite": "short_de", "ngen": 160, "draft": 3, "pf_tps": 244.7,  "tg_tps": 54.88, "tok_per_cycle": 1.88, "accepted": 75, "drafted": 199, "mean_w": 96.7,  "sha": "39478c1cad2620dc", "exact": true},
+      {"suite": "code_py",  "ngen": 160, "draft": 0, "pf_tps": 221.4,  "tg_tps": 39.33, "tok_per_cycle": 1.00, "accepted": 0,  "drafted": 0,   "mean_w": 92.6,  "sha": "6235601837630399", "exact": true},
+      {"suite": "code_py",  "ngen": 160, "draft": 2, "pf_tps": 224.7,  "tg_tps": 65.16, "tok_per_cycle": 2.22, "accepted": 88, "drafted": 143, "mean_w": 93.9,  "sha": "6235601837630399", "exact": true},
+      {"suite": "code_py",  "ngen": 160, "draft": 3, "pf_tps": 221.4,  "tg_tps": 65.60, "tok_per_cycle": 2.42, "accepted": 94, "drafted": 191, "mean_w": 97.2,  "sha": "6235601837630399", "exact": true},
+      {"suite": "long_4k",  "ngen": 160, "draft": 0, "pf_tps": 2249.3, "tg_tps": 38.29, "tok_per_cycle": 1.00, "accepted": 0,  "drafted": 0,   "mean_w": 108.5, "sha": "a110922b79badfb2", "exact": true},
+      {"suite": "long_4k",  "ngen": 160, "draft": 2, "pf_tps": 2247.9, "tg_tps": 63.05, "tok_per_cycle": 2.19, "accepted": 87, "drafted": 146, "mean_w": 114.3, "sha": "a110922b79badfb2", "exact": true},
+      {"suite": "long_4k",  "ngen": 160, "draft": 3, "pf_tps": 2241.8, "tg_tps": 61.15, "tok_per_cycle": 2.22, "accepted": 88, "drafted": 183, "mean_w": 114.6, "sha": "a110922b79badfb2", "exact": true}
+    ]
+  },
+  "halo2_85w_d3_verification": {
+    "power_profile": "~85 W default profile (halo2)",
+    "all_exact": true,
+    "short_64_d3_tg_tps": 77.43,
+    "short_64_d3_tok_per_cycle": 2.81,
+    "pf_4k_pf_tps": 2171.0,
+    "pf_4k_d3_tg_tps": 69.45,
+    "pf_16k_pf_tps": 2088.0,
+    "pf_16k_d3_tg_tps": 64.45,
+    "pf_32k_pf_tps": 2016.0,
+    "pf_32k_d3_tg_tps": 65.83
+  },
+  "quality_and_smoke_gates": {
+    "kl_5stream_d3_file": "results/2026-12-mistral5-nano/nano-v0100-d3-kl-5stream.json",
+    "kl_5stream_p3b_file": "results/2026-12-mistral5-nano/nano-v0100-p3b-kl-5stream.json",
+    "d3_kl_vs_bf16_ref": {
+      "top1": "37/40 (improved from 36/40; pf_4k 8/8)",
+      "mean_kl": 0.002251,
+      "max_kl": 0.01912,
+      "code_py_vs_llama_cpp": "64/64",
+      "long_4k_vs_llama_cpp": "64/64",
+      "short_en_vs_llama_cpp": "46/64"
+    },
+    "test_cpu_parity": "PASS (TestMxfp4AndQ8 max err 0.00694, TestReluTanhClamp, TestRectangularGdpVsPaddedLlamaRef max_diff=0.00e+00 rollback_diff=0.00e+00)",
+    "server_unit_tests": "6/6 PASS (engines/mistral5-nano-gfx1151/server/test_nemo_server.py)",
+    "snapshot_save_load_canonicalization": "PASS (24/24 bit-exact, 33106432 bytes)",
+    "pixtral_vision": {
+      "vision_info": {"has_vision": true, "proj_dim": 3072, "image_size": 1540, "patch_size": 14},
+      "solid_red_112": {"encode_s": 0.087, "n_vis": 19, "tg_tps": 75.93, "pass": true},
+      "ocr_chart_1316x700": {"encode_s": 12.448, "n_vis": 1199, "pf_tps": 1880.6, "tg_tps": 69.19, "pass": true}
+    }
+  }
+}
