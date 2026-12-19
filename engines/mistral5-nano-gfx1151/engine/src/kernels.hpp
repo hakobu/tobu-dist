@@ -58,6 +58,17 @@ void LaunchLinearPlanarQ8(const PlanarQ8& W, const PlanarActQ8& X, float* out_f3
                           int M, int N, int K, hipStream_t stream,
                           bool apply_act = false, float relu_clamp = 16.0f);
 
+// Fused multi-output decode PlanarQ8 GEMV (N=1..8, Cols=2, streaming aux=6): 1 launch for wq+wk+wv(+wg)!
+void LaunchLinearPlanarQ8Quad(const PlanarQ8& W0, int M0, float* out0,
+                              const PlanarQ8& W1, int M1, float* out1,
+                              const PlanarQ8& W2, int M2, float* out2,
+                              const PlanarQ8& W3, int M3, float* out3,
+                              const PlanarActQ8& X, int N, int K, hipStream_t stream);
+void LaunchLinearPlanarQ8Triple(const PlanarQ8& W0, int M0, float* out0,
+                                const PlanarQ8& W1, int M1, float* out1,
+                                const PlanarQ8& W2, int M2, float* out2,
+                                const PlanarActQ8& X, int N, int K, hipStream_t stream);
+
 // Native BF16 WMMA TileProduct<128|256> dense prefill GEMM (zero extra VRAM via existing bf16 scratch;
 // Portions adapted from Crucible jaedync/crucible-strix-halo, Apache-2.0).
 void LaunchPackF32ToBf16Panel(const float* x_f32, uint16_t* dst_panel,
@@ -345,6 +356,19 @@ void LaunchMoePlanarDownReduce(const PlanarActQ8& h, const PlanarMxfp4& w_down_e
                                const int32_t* ids, const float* weights, float* out_lat,
                                int n_tokens, int k_used, int lat_dim, int ff_dim,
                                hipStream_t stream);
+
+// Grouped-Verify Expert Dedup for decode/verify n=2..8 (1-block route dedup + streaming aux=6 MXFP4;
+// Portions adapted from Crucible jaedync/crucible-strix-halo, Apache-2.0).
+void LaunchMoeDecodeDedupRoutes(const int32_t* ids, const MoeGroupedScratch& sc,
+                                int n_tokens, int k_used, int n_experts, hipStream_t stream);
+void LaunchMoePlanarUpActGrouped(const PlanarActQ8& lat, const PlanarMxfp4& w_up_exps,
+                                 const MoeGroupedScratch& sc, const PlanarActQ8& out_h_pq8,
+                                 int n_tokens, int k_used, int ff_dim, int lat_dim,
+                                 float relu_clamp, hipStream_t stream);
+void LaunchMoePlanarDownGroupedReduce(const PlanarActQ8& h, const PlanarMxfp4& w_down_exps,
+                                      const MoeGroupedScratch& sc, const float* weights, float* out_lat,
+                                      int n_tokens, int k_used, int lat_dim, int ff_dim,
+                                      hipStream_t stream);
 
 void LaunchMoeGroupedPreparePlanar(const int32_t* ids, const PlanarActQ8& lat,
                                    const MoeGroupedScratch& sc,

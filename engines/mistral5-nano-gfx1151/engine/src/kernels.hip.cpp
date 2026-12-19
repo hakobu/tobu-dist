@@ -115,6 +115,13 @@ __device__ __forceinline__ float warp_reduce_max32(float v) {
   return v;
 }
 
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+__device__ __forceinline__ auto d_buf_rsrc(const void* ptr, uint32_t bytes) {
+  return __builtin_amdgcn_make_buffer_rsrc(const_cast<void*>(ptr), short(0), bytes, 0x31004000);
+}
+#endif
+
 __device__ __forceinline__ int d_e2m1_i8(uint32_t n) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
@@ -1237,7 +1244,10 @@ k_gemv_iq4_nl_q8_1_mc(const BlockIq4Nl* __restrict__ W,
   }
 }
 
-template <int NT>
+// Multi-column BF16 x F32 GEMV: 8B streaming loads (aux=6, 256B/wave = 2 cache lines),
+// COLS=2 activation reuse, NT=1..8, 100% bit-exact FP32 reduction order vs scalar BF16 GEMV!
+// Portions adapted from Crucible (jaedync/crucible-strix-halo), Apache-2.0.
+template <int NT, int COLS = 1>
 __global__ void __launch_bounds__(128)
 k_gemv_bf16_f32_mc(const uint16_t* __restrict__ W,
                    const float* __restrict__ X,
@@ -1245,32 +1255,70 @@ k_gemv_bf16_f32_mc(const uint16_t* __restrict__ W,
                    int M, int K) {
   int wave = threadIdx.x >> 5;
   int lane = threadIdx.x & 31;
-  int row  = blockIdx.x * 4 + wave;
-  if (row >= M) return;
-  const uint16_t* w_row = W + static_cast<size_t>(row) * K;
-  int k4 = K >> 2;
-  const uint2* w4 = reinterpret_cast<const uint2*>(w_row);
+  int row0 = (static_cast<int>(blockIdx.x) * 4 + wave) * COLS;
+  if (row0 >= M) return;
 
-  float acc[NT];
+  float acc[COLS][NT];
 #pragma unroll
-  for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+  for (int c = 0; c < COLS; ++c) {
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[c][t] = 0.0f;
+  }
 
+  int k4 = K >> 2;
+  const size_t row_bytes = static_cast<size_t>(K) * sizeof(uint16_t);
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+  const auto wr = d_buf_rsrc(W, static_cast<uint32_t>(static_cast<size_t>(M) * row_bytes));
+  uint32_t row_off[COLS];
+#pragma unroll
+  for (int c = 0; c < COLS; ++c) {
+    int r = min(row0 + c, M - 1);
+    row_off[c] = static_cast<uint32_t>(static_cast<size_t>(r) * row_bytes);
+  }
+#else
+  const uint2* w4[COLS];
+#pragma unroll
+  for (int c = 0; c < COLS; ++c) {
+    int r = min(row0 + c, M - 1);
+    w4[c] = reinterpret_cast<const uint2*>(W + static_cast<size_t>(r) * K);
+  }
+#endif
   for (int i = lane; i < k4; i += 32) {
-    uint2 wv = w4[i];
-    float f0 = d_bf16_to_f32(wv.x & 0xFFFFu);
-    float f1 = d_bf16_to_f32(wv.x >> 16);
-    float f2 = d_bf16_to_f32(wv.y & 0xFFFFu);
-    float f3 = d_bf16_to_f32(wv.y >> 16);
+    uint2 wv[COLS];
+#pragma unroll
+    for (int c = 0; c < COLS; ++c) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+      auto raw = __builtin_amdgcn_raw_buffer_load_b64(wr, row_off[c] + static_cast<uint32_t>(i << 3), 0, 6);
+      wv[c] = __builtin_bit_cast(uint2, raw);
+#else
+      wv[c] = w4[c][i];
+#endif
+    }
 #pragma unroll
     for (int t = 0; t < NT; ++t) {
       float4 xv = reinterpret_cast<const float4*>(X + static_cast<size_t>(t) * K)[i];
-      acc[t] += f0 * xv.x + f1 * xv.y + f2 * xv.z + f3 * xv.w;
+#pragma unroll
+      for (int c = 0; c < COLS; ++c) {
+        float f0 = d_bf16_to_f32(wv[c].x & 0xFFFFu);
+        float f1 = d_bf16_to_f32(wv[c].x >> 16);
+        float f2 = d_bf16_to_f32(wv[c].y & 0xFFFFu);
+        float f3 = d_bf16_to_f32(wv[c].y >> 16);
+        acc[c][t] += f0 * xv.x + f1 * xv.y + f2 * xv.z + f3 * xv.w;
+      }
     }
   }
+
 #pragma unroll
-  for (int t = 0; t < NT; ++t) {
-    float v = warp_reduce_sum32(acc[t]);
-    if (lane == 0) out[static_cast<size_t>(t) * M + row] = v;
+  for (int c = 0; c < COLS; ++c) {
+    if (row0 + c < M) {
+#pragma unroll
+      for (int t = 0; t < NT; ++t) {
+        float v = warp_reduce_sum32(acc[c][t]);
+        if (lane == 0) out[static_cast<size_t>(t) * M + (row0 + c)] = v;
+      }
+    }
   }
 }
 
@@ -3344,12 +3392,6 @@ k_mqa_attn_wmma_prefill(const float* __restrict__ q,
 // ---------- 128-Key GatherAttention Native FP16 WMMA MQA Prefill (256 threads, 18.6 KiB LDS, 3 local barriers/128k) ----------
 // Portions adapted from Crucible (jaedync/crucible-strix-halo), Apache-2.0.
 // Zero K/V LDS staging, 8 waves x 16 keys/wave QK^T WMMA, 256-thread half-wave DPP softmax, branchless FP32-prob register-FMA PV.
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
-__device__ __forceinline__ auto d_buf_rsrc(const void* ptr, uint32_t bytes) {
-  return __builtin_amdgcn_make_buffer_rsrc(const_cast<void*>(ptr), short(0), bytes, 0x31004000);
-}
-#endif
 
 __global__ void __launch_bounds__(256)
 k_mqa_attn_gather128(const float* __restrict__ q,
@@ -4371,8 +4413,9 @@ k_linear_bf16_small_m_pair(const uint16_t* __restrict__ Wa,
   }
 }
 
-// Coalesced Multi-Column PlanarQ8 GEMV (N=1..4): 16B uint4 loads + ROW_GAP + DPP + swizzled BF16 scales!
-template <int NT>
+// Coalesced Multi-Column PlanarQ8 GEMV (N=1..8, Cols=1|2, fused ACT, streaming raw_buffer_load_b128 aux=6)!
+// Portions adapted from Crucible (jaedync/crucible-strix-halo), Apache-2.0.
+template <int NT, int COLS, bool ACT>
 __global__ void __launch_bounds__(128)
 k_gemv_planar_q8_mc(const int8_t* __restrict__ W,
                     const uint16_t* __restrict__ Wsc,
@@ -4380,46 +4423,198 @@ k_gemv_planar_q8_mc(const int8_t* __restrict__ W,
                     const int8_t* __restrict__ X,
                     const float* __restrict__ Xsc,
                     float* __restrict__ out,
-                    int M, int K) {
+                    int M, int K, float relu_clamp) {
   int wave = threadIdx.x >> 5;
   int lane = threadIdx.x & 31;
-  int row  = blockIdx.x * 4 + wave;
-  if (row >= M) return;
+  int row0 = (static_cast<int>(blockIdx.x) * 4 + wave) * COLS;
+  if (row0 >= M) return;
 
   int nb = K >> 5;
-  const int8_t* w_row = W + static_cast<size_t>(row) * stride;
-  const uint16_t* wsc_g = Wsc + static_cast<size_t>(row >> 5) * nb * 32 + d_slot_of(row & 31);
-
-  float acc[NT];
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+  const auto wr = d_buf_rsrc(W, static_cast<uint32_t>(static_cast<size_t>(M) * stride));
+  uint32_t row_off[COLS];
+#else
+  const int8_t* w_row[COLS];
+#endif
+  const uint16_t* wsc_g[COLS];
 #pragma unroll
-  for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+  for (int c = 0; c < COLS; ++c) {
+    int r = min(row0 + c, M - 1);
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+    row_off[c] = static_cast<uint32_t>(static_cast<size_t>(r) * stride);
+#else
+    w_row[c] = W + static_cast<size_t>(r) * stride;
+#endif
+    wsc_g[c] = Wsc + static_cast<size_t>(r >> 5) * nb * 32 + d_slot_of(r & 31);
+  }
+
+  float acc[COLS][NT];
+#pragma unroll
+  for (int c = 0; c < COLS; ++c)
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[c][t] = 0.0f;
 
   for (int b = lane; b < nb; b += 32) {
-    const uint4* wp = reinterpret_cast<const uint4*>(w_row + (b << 5));
-    uint4 w0 = wp[0];
-    uint4 w1 = wp[1];
-    float wd = d_bf16_to_f32(wsc_g[static_cast<size_t>(b) * 32]);
+    uint4 w0[COLS], w1[COLS];
+    float wd[COLS];
+#pragma unroll
+    for (int c = 0; c < COLS; ++c) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+      auto r0 = __builtin_amdgcn_raw_buffer_load_b128(wr, row_off[c] + static_cast<uint32_t>(b << 5), 0, 6);
+      auto r1 = __builtin_amdgcn_raw_buffer_load_b128(wr, row_off[c] + static_cast<uint32_t>((b << 5) + 16), 0, 6);
+      w0[c] = __builtin_bit_cast(uint4, r0);
+      w1[c] = __builtin_bit_cast(uint4, r1);
+#else
+      const uint4* wp = reinterpret_cast<const uint4*>(w_row[c] + (b << 5));
+      w0[c] = wp[0];
+      w1[c] = wp[1];
+#endif
+      wd[c] = d_bf16_to_f32(wsc_g[c][static_cast<size_t>(b) * 32]);
+    }
 #pragma unroll
     for (int t = 0; t < NT; ++t) {
       const uint4* xp = reinterpret_cast<const uint4*>(X + static_cast<size_t>(t) * K + (b << 5));
       uint4 x0 = xp[0];
       uint4 x1 = xp[1];
-      int isum = 0;
-      isum = d_sdot4(static_cast<int>(w0.x), static_cast<int>(x0.x), isum);
-      isum = d_sdot4(static_cast<int>(w0.y), static_cast<int>(x0.y), isum);
-      isum = d_sdot4(static_cast<int>(w0.z), static_cast<int>(x0.z), isum);
-      isum = d_sdot4(static_cast<int>(w0.w), static_cast<int>(x0.w), isum);
-      isum = d_sdot4(static_cast<int>(w1.x), static_cast<int>(x1.x), isum);
-      isum = d_sdot4(static_cast<int>(w1.y), static_cast<int>(x1.y), isum);
-      isum = d_sdot4(static_cast<int>(w1.z), static_cast<int>(x1.z), isum);
-      isum = d_sdot4(static_cast<int>(w1.w), static_cast<int>(x1.w), isum);
-      acc[t] += static_cast<float>(isum) * (wd * Xsc[static_cast<size_t>(t) * nb + b]);
+      float xsc = Xsc[static_cast<size_t>(t) * nb + b];
+#pragma unroll
+      for (int c = 0; c < COLS; ++c) {
+        int isum = 0;
+        isum = d_sdot4(static_cast<int>(w0[c].x), static_cast<int>(x0.x), isum);
+        isum = d_sdot4(static_cast<int>(w0[c].y), static_cast<int>(x0.y), isum);
+        isum = d_sdot4(static_cast<int>(w0[c].z), static_cast<int>(x0.z), isum);
+        isum = d_sdot4(static_cast<int>(w0[c].w), static_cast<int>(x0.w), isum);
+        isum = d_sdot4(static_cast<int>(w1[c].x), static_cast<int>(x1.x), isum);
+        isum = d_sdot4(static_cast<int>(w1[c].y), static_cast<int>(x1.y), isum);
+        isum = d_sdot4(static_cast<int>(w1[c].z), static_cast<int>(x1.z), isum);
+        isum = d_sdot4(static_cast<int>(w1[c].w), static_cast<int>(x1.w), isum);
+        acc[c][t] += static_cast<float>(isum) * (wd[c] * xsc);
+      }
     }
   }
 #pragma unroll
-  for (int t = 0; t < NT; ++t) {
-    float v = warp_reduce_sum32(acc[t]);
-    if (lane == 0) out[static_cast<size_t>(t) * M + row] = v;
+  for (int c = 0; c < COLS; ++c) {
+    int r = row0 + c;
+    if (r >= M) continue;
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+      float v = warp_reduce_sum32(acc[c][t]);
+      if constexpr (ACT) v = d_relu_tanh_sqr(v, relu_clamp);
+      if (lane == 0) out[static_cast<size_t>(t) * M + r] = v;
+    }
+  }
+}
+
+// Fused Multi-Output PlanarQ8 Decode GEMV (N=1..8, Cols=1|2, streaming aux=6): 1 launch for 3 or 4 sibling projections!
+struct MultiPlanarQ8Args {
+  const int8_t*   w[4];
+  const uint16_t* sc[4];
+  float*          out[4];
+  int             stride[4];
+  int             rows[4];
+  int             off[5];  // cumulative row offsets: off[0]=0, off[N_MAT]=total_rows
+};
+
+template <int NT, int COLS, int N_MAT>
+__global__ void __launch_bounds__(128)
+k_gemv_planar_q8_multi(MultiPlanarQ8Args a,
+                       const int8_t* __restrict__ X,
+                       const float* __restrict__ Xsc,
+                       int K) {
+  int wave = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+  int g_row0 = (static_cast<int>(blockIdx.x) * 4 + wave) * COLS;
+  if (g_row0 >= a.off[N_MAT]) return;
+
+  // All matrices have even M (multiples of 128), so [g_row0, g_row0+COLS-1] always stays inside 1 matrix!
+  int m_idx = 0;
+#pragma unroll
+  for (int m = 1; m < N_MAT; ++m) {
+    if (g_row0 >= a.off[m]) m_idx = m;
+  }
+  const int M      = a.rows[m_idx];
+  const int stride = a.stride[m_idx];
+  const int row0   = g_row0 - a.off[m_idx];
+  const int8_t*   W   = a.w[m_idx];
+  const uint16_t* Wsc = a.sc[m_idx];
+  float*          out = a.out[m_idx];
+  const int nb = K >> 5;
+
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+  const auto wr = d_buf_rsrc(W, static_cast<uint32_t>(static_cast<size_t>(M) * stride));
+  uint32_t row_off[COLS];
+#else
+  const int8_t* w_row[COLS];
+#endif
+  const uint16_t* wsc_g[COLS];
+#pragma unroll
+  for (int c = 0; c < COLS; ++c) {
+    int r = row0 + c;
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+    row_off[c] = static_cast<uint32_t>(static_cast<size_t>(r) * stride);
+#else
+    w_row[c] = W + static_cast<size_t>(r) * stride;
+#endif
+    wsc_g[c] = Wsc + static_cast<size_t>(r >> 5) * nb * 32 + d_slot_of(r & 31);
+  }
+
+  float acc[COLS][NT];
+#pragma unroll
+  for (int c = 0; c < COLS; ++c)
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[c][t] = 0.0f;
+
+  for (int b = lane; b < nb; b += 32) {
+    uint4 w0[COLS], w1[COLS];
+    float wd[COLS];
+#pragma unroll
+    for (int c = 0; c < COLS; ++c) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+      auto r0 = __builtin_amdgcn_raw_buffer_load_b128(wr, row_off[c] + static_cast<uint32_t>(b << 5), 0, 6);
+      auto r1 = __builtin_amdgcn_raw_buffer_load_b128(wr, row_off[c] + static_cast<uint32_t>((b << 5) + 16), 0, 6);
+      w0[c] = __builtin_bit_cast(uint4, r0);
+      w1[c] = __builtin_bit_cast(uint4, r1);
+#else
+      const uint4* wp = reinterpret_cast<const uint4*>(w_row[c] + (b << 5));
+      w0[c] = wp[0];
+      w1[c] = wp[1];
+#endif
+      wd[c] = d_bf16_to_f32(wsc_g[c][static_cast<size_t>(b) * 32]);
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+      const uint4* xp = reinterpret_cast<const uint4*>(X + static_cast<size_t>(t) * K + (b << 5));
+      uint4 x0 = xp[0];
+      uint4 x1 = xp[1];
+      float xsc = Xsc[static_cast<size_t>(t) * nb + b];
+#pragma unroll
+      for (int c = 0; c < COLS; ++c) {
+        int isum = 0;
+        isum = d_sdot4(static_cast<int>(w0[c].x), static_cast<int>(x0.x), isum);
+        isum = d_sdot4(static_cast<int>(w0[c].y), static_cast<int>(x0.y), isum);
+        isum = d_sdot4(static_cast<int>(w0[c].z), static_cast<int>(x0.z), isum);
+        isum = d_sdot4(static_cast<int>(w0[c].w), static_cast<int>(x0.w), isum);
+        isum = d_sdot4(static_cast<int>(w1[c].x), static_cast<int>(x1.x), isum);
+        isum = d_sdot4(static_cast<int>(w1[c].y), static_cast<int>(x1.y), isum);
+        isum = d_sdot4(static_cast<int>(w1[c].z), static_cast<int>(x1.z), isum);
+        isum = d_sdot4(static_cast<int>(w1[c].w), static_cast<int>(x1.w), isum);
+        acc[c][t] += static_cast<float>(isum) * (wd[c] * xsc);
+      }
+    }
+  }
+#pragma unroll
+  for (int c = 0; c < COLS; ++c) {
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+      float v = warp_reduce_sum32(acc[c][t]);
+      if (lane == 0) out[static_cast<size_t>(t) * M + row0 + c] = v;
+    }
   }
 }
 
@@ -4579,8 +4774,8 @@ k_gemm_planar_q8_wmma(const int8_t* __restrict__ W,
   }
 }
 
-// Coalesced Multi-Column PlanarIq4Nl GEMV (N=1..4): 16B uint4 + ROW_GAP=128 + v_perm_b32 LUT + DPP!
-template <int NT>
+// Coalesced Multi-Column PlanarIq4Nl GEMV (N=1..8, Cols=1|2, streaming aux=6)!
+template <int NT, int COLS>
 __global__ void __launch_bounds__(128)
 k_gemv_planar_iq4_mc(const uint8_t* __restrict__ W,
                      const uint16_t* __restrict__ Wsc,
@@ -4591,49 +4786,88 @@ k_gemv_planar_iq4_mc(const uint8_t* __restrict__ W,
                      int M, int K) {
   int wave = threadIdx.x >> 5;
   int lane = threadIdx.x & 31;
-  int row  = blockIdx.x * 4 + wave;
-  if (row >= M) return;
+  int row0 = (static_cast<int>(blockIdx.x) * 4 + wave) * COLS;
+  if (row0 >= M) return;
 
   int nb = K >> 5;
-  const uint8_t*  w_row = W + static_cast<size_t>(row) * stride;
-  const uint16_t* wsc_g = Wsc + static_cast<size_t>(row >> 5) * nb * 32 + d_slot_of(row & 31);
-
-  float acc[NT];
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+  const auto wr = d_buf_rsrc(W, static_cast<uint32_t>(static_cast<size_t>(M) * stride));
+  uint32_t row_off[COLS];
+#else
+  const uint8_t* w_row[COLS];
+#endif
+  const uint16_t* wsc_g[COLS];
 #pragma unroll
-  for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+  for (int c = 0; c < COLS; ++c) {
+    int r = min(row0 + c, M - 1);
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+    row_off[c] = static_cast<uint32_t>(static_cast<size_t>(r) * stride);
+#else
+    w_row[c] = W + static_cast<size_t>(r) * stride;
+#endif
+    wsc_g[c] = Wsc + static_cast<size_t>(r >> 5) * nb * 32 + d_slot_of(r & 31);
+  }
+
+  float acc[COLS][NT];
+#pragma unroll
+  for (int c = 0; c < COLS; ++c)
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[c][t] = 0.0f;
 
   for (int b = lane; b < nb; b += 32) {
-    uint4 wq = *reinterpret_cast<const uint4*>(w_row + (b << 4));
-    int wlo0 = d_iq4nl_i8(wq.x & 0x0F0F0F0Fu);
-    int wlo1 = d_iq4nl_i8(wq.y & 0x0F0F0F0Fu);
-    int wlo2 = d_iq4nl_i8(wq.z & 0x0F0F0F0Fu);
-    int wlo3 = d_iq4nl_i8(wq.w & 0x0F0F0F0Fu);
-    int whi0 = d_iq4nl_i8((wq.x >> 4) & 0x0F0F0F0Fu);
-    int whi1 = d_iq4nl_i8((wq.y >> 4) & 0x0F0F0F0Fu);
-    int whi2 = d_iq4nl_i8((wq.z >> 4) & 0x0F0F0F0Fu);
-    int whi3 = d_iq4nl_i8((wq.w >> 4) & 0x0F0F0F0Fu);
-    float wd = d_bf16_to_f32(wsc_g[static_cast<size_t>(b) * 32]);
+    int wlo[COLS][4], whi[COLS][4];
+    float wd[COLS];
+#pragma unroll
+    for (int c = 0; c < COLS; ++c) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+      auto raw = __builtin_amdgcn_raw_buffer_load_b128(wr, row_off[c] + static_cast<uint32_t>(b << 4), 0, 6);
+      uint4 wq = __builtin_bit_cast(uint4, raw);
+#else
+      uint4 wq = *reinterpret_cast<const uint4*>(w_row[c] + (b << 4));
+#endif
+      wlo[c][0] = d_iq4nl_i8(wq.x & 0x0F0F0F0Fu);
+      wlo[c][1] = d_iq4nl_i8(wq.y & 0x0F0F0F0Fu);
+      wlo[c][2] = d_iq4nl_i8(wq.z & 0x0F0F0F0Fu);
+      wlo[c][3] = d_iq4nl_i8(wq.w & 0x0F0F0F0Fu);
+      whi[c][0] = d_iq4nl_i8((wq.x >> 4) & 0x0F0F0F0Fu);
+      whi[c][1] = d_iq4nl_i8((wq.y >> 4) & 0x0F0F0F0Fu);
+      whi[c][2] = d_iq4nl_i8((wq.z >> 4) & 0x0F0F0F0Fu);
+      whi[c][3] = d_iq4nl_i8((wq.w >> 4) & 0x0F0F0F0Fu);
+      wd[c] = d_bf16_to_f32(wsc_g[c][static_cast<size_t>(b) * 32]);
+    }
 #pragma unroll
     for (int t = 0; t < NT; ++t) {
       const uint4* xp = reinterpret_cast<const uint4*>(X + static_cast<size_t>(t) * K + (b << 5));
       uint4 x0 = xp[0];
       uint4 x1 = xp[1];
-      int isum = 0;
-      isum = d_sdot4(wlo0, static_cast<int>(x0.x), isum);
-      isum = d_sdot4(wlo1, static_cast<int>(x0.y), isum);
-      isum = d_sdot4(wlo2, static_cast<int>(x0.z), isum);
-      isum = d_sdot4(wlo3, static_cast<int>(x0.w), isum);
-      isum = d_sdot4(whi0, static_cast<int>(x1.x), isum);
-      isum = d_sdot4(whi1, static_cast<int>(x1.y), isum);
-      isum = d_sdot4(whi2, static_cast<int>(x1.z), isum);
-      isum = d_sdot4(whi3, static_cast<int>(x1.w), isum);
-      acc[t] += static_cast<float>(isum) * (wd * Xsc[static_cast<size_t>(t) * nb + b]);
+      float xsc = Xsc[static_cast<size_t>(t) * nb + b];
+#pragma unroll
+      for (int c = 0; c < COLS; ++c) {
+        int isum = 0;
+        isum = d_sdot4(wlo[c][0], static_cast<int>(x0.x), isum);
+        isum = d_sdot4(wlo[c][1], static_cast<int>(x0.y), isum);
+        isum = d_sdot4(wlo[c][2], static_cast<int>(x0.z), isum);
+        isum = d_sdot4(wlo[c][3], static_cast<int>(x0.w), isum);
+        isum = d_sdot4(whi[c][0], static_cast<int>(x1.x), isum);
+        isum = d_sdot4(whi[c][1], static_cast<int>(x1.y), isum);
+        isum = d_sdot4(whi[c][2], static_cast<int>(x1.z), isum);
+        isum = d_sdot4(whi[c][3], static_cast<int>(x1.w), isum);
+        acc[c][t] += static_cast<float>(isum) * (wd[c] * xsc);
+      }
     }
   }
 #pragma unroll
-  for (int t = 0; t < NT; ++t) {
-    float v = warp_reduce_sum32(acc[t]);
-    if (lane == 0) out[static_cast<size_t>(t) * M + row] = v;
+  for (int c = 0; c < COLS; ++c) {
+    int r = row0 + c;
+    if (r >= M) continue;
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+      float v = warp_reduce_sum32(acc[c][t]);
+      if (lane == 0) out[static_cast<size_t>(t) * M + r] = v;
+    }
   }
 }
 
@@ -4832,7 +5066,7 @@ k_moe_scatter_planar_lat(const int32_t* __restrict__ ids,
   for (int b = lane; b < nb; b += 32) sorted_sc[static_cast<size_t>(pos) * nb + b] = lat_sc[static_cast<size_t>(tok) * nb + b];
 }
 
-// Coalesced Decode Planar MXFP4 Up+Act (half-wave 16 lanes/row -> 8 rows/block, uint4 + v_perm_b32!)
+// Coalesced Decode Planar MXFP4 Up+Act (half-wave 16 lanes/row -> 8 rows/block, streaming aux=6!)
 __global__ void __launch_bounds__(128)
 k_moe_planar_up_act(const int8_t* __restrict__ lat_i8,
                     const float* __restrict__ lat_sc,
@@ -4853,14 +5087,27 @@ k_moe_planar_up_act(const int8_t* __restrict__ lat_i8,
 
   int nb = lat_dim >> 5;  // 24
   int exp_id = ids[tok * k_used + slot];
-  const uint8_t* w_row = w_exps + (static_cast<size_t>(exp_id) * ff_dim + row) * stride;
+  const uint8_t* exp_base = w_exps + static_cast<size_t>(exp_id) * ff_dim * stride;
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+  const auto wr = d_buf_rsrc(exp_base, static_cast<uint32_t>(static_cast<size_t>(ff_dim) * stride));
+  const uint32_t row_off = static_cast<uint32_t>(static_cast<size_t>(row) * stride);
+#else
+  const uint8_t* w_row = exp_base + static_cast<size_t>(row) * stride;
+#endif
   const uint8_t* s_row = w_sc + ((static_cast<size_t>(exp_id) * (ff_dim >> 5) + (row >> 5)) * nb) * 32 + d_slot_of(row & 31);
   const int8_t*  x_row = lat_i8 + static_cast<size_t>(tok) * lat_dim;
   const float*   x_sc  = lat_sc + static_cast<size_t>(tok) * nb;
 
   float acc = 0.0f;
   for (int b = hl; b < nb; b += 16) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+    auto raw = __builtin_amdgcn_raw_buffer_load_b128(wr, row_off + static_cast<uint32_t>(b << 4), 0, 6);
+    uint4 wq = __builtin_bit_cast(uint4, raw);
+#else
     uint4 wq = *reinterpret_cast<const uint4*>(w_row + (b << 4));
+#endif
     const uint4* xp = reinterpret_cast<const uint4*>(x_row + (b << 5));
     uint4 x0 = xp[0];
     uint4 x1 = xp[1];
@@ -4884,7 +5131,7 @@ k_moe_planar_up_act(const int8_t* __restrict__ lat_i8,
   }
 }
 
-// Coalesced Decode Planar MXFP4 Down+Reduce (uint4 + ROW_GAP=128 + v_perm_b32 + DPP!)
+// Coalesced Decode Planar MXFP4 Down+Reduce (streaming aux=6!)
 __global__ void __launch_bounds__(128)
 k_moe_planar_down_reduce(const int8_t* __restrict__ h_i8,
                          const float* __restrict__ h_sc,
@@ -4907,13 +5154,26 @@ k_moe_planar_down_reduce(const int8_t* __restrict__ h_i8,
   for (int slot = 0; slot < k_used; ++slot) {
     int exp_id = ids[tok * k_used + slot];
     float w_s  = weights[tok * k_used + slot];
-    const uint8_t* w_row = w_exps + (static_cast<size_t>(exp_id) * lat_dim + row) * stride;
+    const uint8_t* exp_base = w_exps + static_cast<size_t>(exp_id) * lat_dim * stride;
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+    const auto wr = d_buf_rsrc(exp_base, static_cast<uint32_t>(static_cast<size_t>(lat_dim) * stride));
+    const uint32_t row_off = static_cast<uint32_t>(static_cast<size_t>(row) * stride);
+#else
+    const uint8_t* w_row = exp_base + static_cast<size_t>(row) * stride;
+#endif
     const uint8_t* s_row = w_sc + ((static_cast<size_t>(exp_id) * (lat_dim >> 5) + (row >> 5)) * nb) * 32 + slot_off;
     const int8_t*  x_row = h_i8 + (static_cast<size_t>(tok) * k_used + slot) * ff_dim;
     const float*   x_sc  = h_sc + (static_cast<size_t>(tok) * k_used + slot) * nb;
     float acc = 0.0f;
     for (int b = lane; b < nb; b += 32) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+      auto raw = __builtin_amdgcn_raw_buffer_load_b128(wr, row_off + static_cast<uint32_t>(b << 4), 0, 6);
+      uint4 wq = __builtin_bit_cast(uint4, raw);
+#else
       uint4 wq = *reinterpret_cast<const uint4*>(w_row + (b << 4));
+#endif
       const uint4* xp = reinterpret_cast<const uint4*>(x_row + (b << 5));
       uint4 x0 = xp[0];
       uint4 x1 = xp[1];
@@ -4931,6 +5191,496 @@ k_moe_planar_down_reduce(const int8_t* __restrict__ h_i8,
     total += w_s * warp_reduce_sum32(acc);
   }
   if (lane == 0) out_lat[static_cast<size_t>(tok) * lat_dim + row] = total;
+}
+
+// ---------- Grouped-Verify Expert Dedup for Decode/Verify (n=2..8, slots<=80, 100% bit-exact!) ----------
+// Portions adapted from Crucible (jaedync/crucible-strix-halo), Apache-2.0.
+// Single 128-thread block deduplicates <= 80 routes into unique expert groups in ~0.2 us (0 extra VRAM!).
+__global__ void __launch_bounds__(128)
+k_moe_dedup_routes(const int32_t* __restrict__ ids,
+                   int32_t* __restrict__ grp_exp,
+                   int32_t* __restrict__ grp_cnt,
+                   int32_t* __restrict__ grp_slots,
+                   int32_t* __restrict__ n_groups_out,
+                   int slots, int n_experts) {
+  __shared__ int32_t sh_map[512];
+  int tid = threadIdx.x;
+  for (int e = tid; e < n_experts; e += 128) sh_map[e] = -1;
+  d_local_sync();
+  if (tid == 0) {
+    int ng = 0;
+    for (int s = 0; s < slots; ++s) {
+      int e = ids[s];
+      int g = (e >= 0 && e < n_experts) ? sh_map[e] : -1;
+      if (g < 0) {
+        g = ng++;
+        if (e >= 0 && e < n_experts) sh_map[e] = g;
+        grp_exp[g] = e;
+        grp_cnt[g] = 1;
+        grp_slots[g * 8 + 0] = s;
+      } else {
+        int c = grp_cnt[g];
+        if (c < 8) {
+          grp_slots[g * 8 + c] = s;
+          grp_cnt[g] = c + 1;
+        }
+      }
+    }
+    n_groups_out[0] = ng;
+  }
+}
+
+template <int CNT_STATIC>
+__device__ __forceinline__ void d_moe_up_act_grouped_body(
+    const int8_t* __restrict__ lat_i8,
+    const float* __restrict__ lat_sc,
+    const uint8_t* __restrict__ w_exps,
+    const uint8_t* __restrict__ w_sc,
+    int stride,
+    int exp_id, int cnt_rt, int g,
+    const int32_t* __restrict__ grp_slots,
+    int8_t* __restrict__ out_h_i8,
+    float* __restrict__ out_h_sc,
+    float (&sh_act)[8][32],
+    int k_used, int ff_dim, int lat_dim, float relu_clamp) {
+  constexpr int NMAX = (CNT_STATIC > 0) ? CNT_STATIC : 8;
+  const int cnt = (CNT_STATIC > 0) ? CNT_STATIC : cnt_rt;
+  const int kb   = static_cast<int>(blockIdx.x);
+  const int wave = threadIdx.x >> 5;  // 0..7 (256 threads = 8 waves)
+  const int lane = threadIdx.x & 31;
+  const int sub  = lane >> 4;  // 0..1 (16 lanes/row -> bit-exact vs k_moe_planar_up_act!)
+  const int hl   = lane & 15;  // 0..15
+  const int r_local = (wave * 2 + sub) * 2;  // 0, 2, ..., 30 -> 32 rows/block!
+  const int row0 = (kb << 5) + r_local;
+  const int nb   = lat_dim >> 5;  // 24
+
+  int t_ids[NMAX];
+#pragma unroll
+  for (int c = 0; c < NMAX; ++c) {
+    t_ids[c] = (c < cnt) ? (grp_slots[g * 8 + c] / k_used) : 0;
+  }
+
+  const uint8_t* exp_base = w_exps + static_cast<size_t>(exp_id) * ff_dim * stride;
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+  const auto wr = d_buf_rsrc(exp_base, static_cast<uint32_t>(static_cast<size_t>(ff_dim) * stride));
+  const uint32_t row_off0 = static_cast<uint32_t>(static_cast<size_t>(row0) * stride);
+  const uint32_t row_off1 = row_off0 + static_cast<uint32_t>(stride);
+#else
+  const uint8_t* w_row0 = exp_base + static_cast<size_t>(row0) * stride;
+  const uint8_t* w_row1 = w_row0 + stride;
+#endif
+  const uint8_t* s_grp  = w_sc + ((static_cast<size_t>(exp_id) * (ff_dim >> 5) + kb) * nb) * 32;
+  const uint8_t* s_row0 = s_grp + d_slot_of(r_local);
+  const uint8_t* s_row1 = s_grp + d_slot_of(r_local + 1);
+
+  float acc0[NMAX];
+  float acc1[NMAX];
+#pragma unroll
+  for (int c = 0; c < NMAX; ++c) {
+    acc0[c] = 0.0f;
+    acc1[c] = 0.0f;
+  }
+
+  for (int b = hl; b < nb; b += 16) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+    auto raw0 = __builtin_amdgcn_raw_buffer_load_b128(wr, row_off0 + static_cast<uint32_t>(b << 4), 0, 6);
+    auto raw1 = __builtin_amdgcn_raw_buffer_load_b128(wr, row_off1 + static_cast<uint32_t>(b << 4), 0, 6);
+    uint4 wq0 = __builtin_bit_cast(uint4, raw0);
+    uint4 wq1 = __builtin_bit_cast(uint4, raw1);
+#else
+    uint4 wq0 = *reinterpret_cast<const uint4*>(w_row0 + (b << 4));
+    uint4 wq1 = *reinterpret_cast<const uint4*>(w_row1 + (b << 4));
+#endif
+    int w0_lo0 = d_e2m1_i8(wq0.x & 0x0F0F0F0Fu);
+    int w0_lo1 = d_e2m1_i8(wq0.y & 0x0F0F0F0Fu);
+    int w0_lo2 = d_e2m1_i8(wq0.z & 0x0F0F0F0Fu);
+    int w0_lo3 = d_e2m1_i8(wq0.w & 0x0F0F0F0Fu);
+    int w0_hi0 = d_e2m1_i8((wq0.x >> 4) & 0x0F0F0F0Fu);
+    int w0_hi1 = d_e2m1_i8((wq0.y >> 4) & 0x0F0F0F0Fu);
+    int w0_hi2 = d_e2m1_i8((wq0.z >> 4) & 0x0F0F0F0Fu);
+    int w0_hi3 = d_e2m1_i8((wq0.w >> 4) & 0x0F0F0F0Fu);
+    float wd0  = d_e8m0_to_fp32_half(s_row0[static_cast<size_t>(b) * 32]);
+
+    int w1_lo0 = d_e2m1_i8(wq1.x & 0x0F0F0F0Fu);
+    int w1_lo1 = d_e2m1_i8(wq1.y & 0x0F0F0F0Fu);
+    int w1_lo2 = d_e2m1_i8(wq1.z & 0x0F0F0F0Fu);
+    int w1_lo3 = d_e2m1_i8(wq1.w & 0x0F0F0F0Fu);
+    int w1_hi0 = d_e2m1_i8((wq1.x >> 4) & 0x0F0F0F0Fu);
+    int w1_hi1 = d_e2m1_i8((wq1.y >> 4) & 0x0F0F0F0Fu);
+    int w1_hi2 = d_e2m1_i8((wq1.z >> 4) & 0x0F0F0F0Fu);
+    int w1_hi3 = d_e2m1_i8((wq1.w >> 4) & 0x0F0F0F0Fu);
+    float wd1  = d_e8m0_to_fp32_half(s_row1[static_cast<size_t>(b) * 32]);
+
+    if constexpr (CNT_STATIC > 0) {
+#pragma unroll
+      for (int c = 0; c < CNT_STATIC; ++c) {
+        int tok = t_ids[c];
+        const uint4* xp = reinterpret_cast<const uint4*>(lat_i8 + static_cast<size_t>(tok) * lat_dim + (b << 5));
+        uint4 x0 = xp[0];
+        uint4 x1 = xp[1];
+        float xsc = lat_sc[static_cast<size_t>(tok) * nb + b];
+        int s0 = 0;
+        s0 = d_sdot4(w0_lo0, static_cast<int>(x0.x), s0);
+        s0 = d_sdot4(w0_lo1, static_cast<int>(x0.y), s0);
+        s0 = d_sdot4(w0_lo2, static_cast<int>(x0.z), s0);
+        s0 = d_sdot4(w0_lo3, static_cast<int>(x0.w), s0);
+        s0 = d_sdot4(w0_hi0, static_cast<int>(x1.x), s0);
+        s0 = d_sdot4(w0_hi1, static_cast<int>(x1.y), s0);
+        s0 = d_sdot4(w0_hi2, static_cast<int>(x1.z), s0);
+        s0 = d_sdot4(w0_hi3, static_cast<int>(x1.w), s0);
+        acc0[c] += static_cast<float>(s0) * (wd0 * xsc);
+        int s1 = 0;
+        s1 = d_sdot4(w1_lo0, static_cast<int>(x0.x), s1);
+        s1 = d_sdot4(w1_lo1, static_cast<int>(x0.y), s1);
+        s1 = d_sdot4(w1_lo2, static_cast<int>(x0.z), s1);
+        s1 = d_sdot4(w1_lo3, static_cast<int>(x0.w), s1);
+        s1 = d_sdot4(w1_hi0, static_cast<int>(x1.x), s1);
+        s1 = d_sdot4(w1_hi1, static_cast<int>(x1.y), s1);
+        s1 = d_sdot4(w1_hi2, static_cast<int>(x1.z), s1);
+        s1 = d_sdot4(w1_hi3, static_cast<int>(x1.w), s1);
+        acc1[c] += static_cast<float>(s1) * (wd1 * xsc);
+      }
+    } else {
+      for (int c = 0; c < cnt; ++c) {
+        int tok = t_ids[c];
+        const uint4* xp = reinterpret_cast<const uint4*>(lat_i8 + static_cast<size_t>(tok) * lat_dim + (b << 5));
+        uint4 x0 = xp[0];
+        uint4 x1 = xp[1];
+        float xsc = lat_sc[static_cast<size_t>(tok) * nb + b];
+        int s0 = 0;
+        s0 = d_sdot4(w0_lo0, static_cast<int>(x0.x), s0);
+        s0 = d_sdot4(w0_lo1, static_cast<int>(x0.y), s0);
+        s0 = d_sdot4(w0_lo2, static_cast<int>(x0.z), s0);
+        s0 = d_sdot4(w0_lo3, static_cast<int>(x0.w), s0);
+        s0 = d_sdot4(w0_hi0, static_cast<int>(x1.x), s0);
+        s0 = d_sdot4(w0_hi1, static_cast<int>(x1.y), s0);
+        s0 = d_sdot4(w0_hi2, static_cast<int>(x1.z), s0);
+        s0 = d_sdot4(w0_hi3, static_cast<int>(x1.w), s0);
+        acc0[c] += static_cast<float>(s0) * (wd0 * xsc);
+        int s1 = 0;
+        s1 = d_sdot4(w1_lo0, static_cast<int>(x0.x), s1);
+        s1 = d_sdot4(w1_lo1, static_cast<int>(x0.y), s1);
+        s1 = d_sdot4(w1_lo2, static_cast<int>(x0.z), s1);
+        s1 = d_sdot4(w1_lo3, static_cast<int>(x0.w), s1);
+        s1 = d_sdot4(w1_hi0, static_cast<int>(x1.x), s1);
+        s1 = d_sdot4(w1_hi1, static_cast<int>(x1.y), s1);
+        s1 = d_sdot4(w1_hi2, static_cast<int>(x1.z), s1);
+        s1 = d_sdot4(w1_hi3, static_cast<int>(x1.w), s1);
+        acc1[c] += static_cast<float>(s1) * (wd1 * xsc);
+      }
+    }
+  }
+
+  // 16-lane XOR reduction (4 steps, bit-exact vs k_moe_planar_up_act!) -> apply act -> fused PlanarActQ8!
+  if constexpr (CNT_STATIC > 0) {
+#pragma unroll
+    for (int c = 0; c < CNT_STATIC; ++c) {
+      float v0 = acc0[c];
+      v0 += d_lane_xor<8>(v0);
+      v0 += d_lane_xor<4>(v0);
+      v0 += d_lane_xor<2>(v0);
+      v0 += d_lane_xor<1>(v0);
+      float v1 = acc1[c];
+      v1 += d_lane_xor<8>(v1);
+      v1 += d_lane_xor<4>(v1);
+      v1 += d_lane_xor<2>(v1);
+      v1 += d_lane_xor<1>(v1);
+      if (hl == 0) {
+        sh_act[c][r_local + 0] = d_relu_tanh_sqr(v0, relu_clamp);
+        sh_act[c][r_local + 1] = d_relu_tanh_sqr(v1, relu_clamp);
+      }
+    }
+  } else {
+    for (int c = 0; c < cnt; ++c) {
+      float v0 = acc0[c];
+      v0 += d_lane_xor<8>(v0);
+      v0 += d_lane_xor<4>(v0);
+      v0 += d_lane_xor<2>(v0);
+      v0 += d_lane_xor<1>(v0);
+      float v1 = acc1[c];
+      v1 += d_lane_xor<8>(v1);
+      v1 += d_lane_xor<4>(v1);
+      v1 += d_lane_xor<2>(v1);
+      v1 += d_lane_xor<1>(v1);
+      if (hl == 0) {
+        sh_act[c][r_local + 0] = d_relu_tanh_sqr(v0, relu_clamp);
+        sh_act[c][r_local + 1] = d_relu_tanh_sqr(v1, relu_clamp);
+      }
+    }
+  }
+  d_local_sync();
+  if (wave < cnt) {
+    float v = sh_act[wave][lane];
+    float amax = warp_reduce_max32(fabsf(v));
+    float d  = amax / 127.0f;
+    float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+    int q    = max(-127, min(127, __float2int_rn(v * id)));
+    int sl   = grp_slots[g * 8 + wave];
+    out_h_i8[static_cast<size_t>(sl) * ff_dim + (kb << 5) + lane] = static_cast<int8_t>(q);
+    if (lane == 0) out_h_sc[static_cast<size_t>(sl) * (ff_dim >> 5) + kb] = d;
+  }
+}
+
+__global__ void __launch_bounds__(256)
+k_moe_planar_up_act_grouped(const int8_t* __restrict__ lat_i8,
+                            const float* __restrict__ lat_sc,
+                            const uint8_t* __restrict__ w_exps,
+                            const uint8_t* __restrict__ w_sc,
+                            int stride,
+                            const int32_t* __restrict__ grp_exp,
+                            const int32_t* __restrict__ grp_cnt,
+                            const int32_t* __restrict__ grp_slots,
+                            const int32_t* __restrict__ n_groups,
+                            int8_t* __restrict__ out_h_i8,
+                            float* __restrict__ out_h_sc,
+                            int k_used, int ff_dim, int lat_dim, float relu_clamp) {
+  int g = static_cast<int>(blockIdx.y);
+  if (g >= n_groups[0]) return;
+  __shared__ float sh_act[8][32];
+  int exp_id = grp_exp[g];
+  int cnt    = grp_cnt[g];
+  switch (cnt) {
+    case 1:
+      d_moe_up_act_grouped_body<1>(lat_i8, lat_sc, w_exps, w_sc, stride, exp_id, 1, g,
+                                   grp_slots, out_h_i8, out_h_sc, sh_act, k_used, ff_dim, lat_dim, relu_clamp);
+      break;
+    case 2:
+      d_moe_up_act_grouped_body<2>(lat_i8, lat_sc, w_exps, w_sc, stride, exp_id, 2, g,
+                                   grp_slots, out_h_i8, out_h_sc, sh_act, k_used, ff_dim, lat_dim, relu_clamp);
+      break;
+    case 3:
+      d_moe_up_act_grouped_body<3>(lat_i8, lat_sc, w_exps, w_sc, stride, exp_id, 3, g,
+                                   grp_slots, out_h_i8, out_h_sc, sh_act, k_used, ff_dim, lat_dim, relu_clamp);
+      break;
+    case 4:
+      d_moe_up_act_grouped_body<4>(lat_i8, lat_sc, w_exps, w_sc, stride, exp_id, 4, g,
+                                   grp_slots, out_h_i8, out_h_sc, sh_act, k_used, ff_dim, lat_dim, relu_clamp);
+      break;
+    default:
+      d_moe_up_act_grouped_body<0>(lat_i8, lat_sc, w_exps, w_sc, stride, exp_id, cnt, g,
+                                   grp_slots, out_h_i8, out_h_sc, sh_act, k_used, ff_dim, lat_dim, relu_clamp);
+      break;
+  }
+}
+
+template <int CNT_STATIC>
+__device__ __forceinline__ void d_moe_down_grouped_body(
+    const int8_t* __restrict__ h_i8,
+    const float* __restrict__ h_sc,
+    const uint8_t* __restrict__ w_exps,
+    const uint8_t* __restrict__ w_sc,
+    int stride,
+    int exp_id, int cnt_rt, int g,
+    const int32_t* __restrict__ grp_slots,
+    float* __restrict__ slot_lat_out,
+    int lat_dim, int ff_dim) {
+  constexpr int NMAX = (CNT_STATIC > 0) ? CNT_STATIC : 8;
+  const int cnt = (CNT_STATIC > 0) ? CNT_STATIC : cnt_rt;
+  const int wave = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int row0 = (static_cast<int>(blockIdx.x) * 4 + wave) * 2;
+  if (row0 >= lat_dim) return;
+  const int nb = ff_dim >> 5;  // 128
+
+  int s_ids[NMAX];
+#pragma unroll
+  for (int c = 0; c < NMAX; ++c) {
+    s_ids[c] = (c < cnt) ? grp_slots[g * 8 + c] : 0;
+  }
+
+  const uint8_t* exp_base = w_exps + static_cast<size_t>(exp_id) * lat_dim * stride;
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+  const auto wr = d_buf_rsrc(exp_base, static_cast<uint32_t>(static_cast<size_t>(lat_dim) * stride));
+  const uint32_t row_off0 = static_cast<uint32_t>(static_cast<size_t>(row0) * stride);
+  const uint32_t row_off1 = row_off0 + static_cast<uint32_t>(stride);
+#else
+  const uint8_t* w_row0 = exp_base + static_cast<size_t>(row0) * stride;
+  const uint8_t* w_row1 = w_row0 + stride;
+#endif
+  const uint8_t* s_grp  = w_sc + ((static_cast<size_t>(exp_id) * (lat_dim >> 5) + (row0 >> 5)) * nb) * 32;
+  const uint8_t* s_row0 = s_grp + d_slot_of(row0 & 31);
+  const uint8_t* s_row1 = s_grp + d_slot_of((row0 + 1) & 31);
+
+  float acc0[NMAX];
+  float acc1[NMAX];
+#pragma unroll
+  for (int c = 0; c < NMAX; ++c) {
+    acc0[c] = 0.0f;
+    acc1[c] = 0.0f;
+  }
+
+  for (int b = lane; b < nb; b += 32) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+    auto raw0 = __builtin_amdgcn_raw_buffer_load_b128(wr, row_off0 + static_cast<uint32_t>(b << 4), 0, 6);
+    auto raw1 = __builtin_amdgcn_raw_buffer_load_b128(wr, row_off1 + static_cast<uint32_t>(b << 4), 0, 6);
+    uint4 wq0 = __builtin_bit_cast(uint4, raw0);
+    uint4 wq1 = __builtin_bit_cast(uint4, raw1);
+#else
+    uint4 wq0 = *reinterpret_cast<const uint4*>(w_row0 + (b << 4));
+    uint4 wq1 = *reinterpret_cast<const uint4*>(w_row1 + (b << 4));
+#endif
+    int w0_lo0 = d_e2m1_i8(wq0.x & 0x0F0F0F0Fu);
+    int w0_lo1 = d_e2m1_i8(wq0.y & 0x0F0F0F0Fu);
+    int w0_lo2 = d_e2m1_i8(wq0.z & 0x0F0F0F0Fu);
+    int w0_lo3 = d_e2m1_i8(wq0.w & 0x0F0F0F0Fu);
+    int w0_hi0 = d_e2m1_i8((wq0.x >> 4) & 0x0F0F0F0Fu);
+    int w0_hi1 = d_e2m1_i8((wq0.y >> 4) & 0x0F0F0F0Fu);
+    int w0_hi2 = d_e2m1_i8((wq0.z >> 4) & 0x0F0F0F0Fu);
+    int w0_hi3 = d_e2m1_i8((wq0.w >> 4) & 0x0F0F0F0Fu);
+    float wd0  = d_e8m0_to_fp32_half(s_row0[static_cast<size_t>(b) * 32]);
+
+    int w1_lo0 = d_e2m1_i8(wq1.x & 0x0F0F0F0Fu);
+    int w1_lo1 = d_e2m1_i8(wq1.y & 0x0F0F0F0Fu);
+    int w1_lo2 = d_e2m1_i8(wq1.z & 0x0F0F0F0Fu);
+    int w1_lo3 = d_e2m1_i8(wq1.w & 0x0F0F0F0Fu);
+    int w1_hi0 = d_e2m1_i8((wq1.x >> 4) & 0x0F0F0F0Fu);
+    int w1_hi1 = d_e2m1_i8((wq1.y >> 4) & 0x0F0F0F0Fu);
+    int w1_hi2 = d_e2m1_i8((wq1.z >> 4) & 0x0F0F0F0Fu);
+    int w1_hi3 = d_e2m1_i8((wq1.w >> 4) & 0x0F0F0F0Fu);
+    float wd1  = d_e8m0_to_fp32_half(s_row1[static_cast<size_t>(b) * 32]);
+
+    if constexpr (CNT_STATIC > 0) {
+#pragma unroll
+      for (int c = 0; c < CNT_STATIC; ++c) {
+        int sl = s_ids[c];
+        const uint4* xp = reinterpret_cast<const uint4*>(h_i8 + static_cast<size_t>(sl) * ff_dim + (b << 5));
+        uint4 x0 = xp[0];
+        uint4 x1 = xp[1];
+        float xsc = h_sc[static_cast<size_t>(sl) * nb + b];
+        int s0 = 0;
+        s0 = d_sdot4(w0_lo0, static_cast<int>(x0.x), s0);
+        s0 = d_sdot4(w0_lo1, static_cast<int>(x0.y), s0);
+        s0 = d_sdot4(w0_lo2, static_cast<int>(x0.z), s0);
+        s0 = d_sdot4(w0_lo3, static_cast<int>(x0.w), s0);
+        s0 = d_sdot4(w0_hi0, static_cast<int>(x1.x), s0);
+        s0 = d_sdot4(w0_hi1, static_cast<int>(x1.y), s0);
+        s0 = d_sdot4(w0_hi2, static_cast<int>(x1.z), s0);
+        s0 = d_sdot4(w0_hi3, static_cast<int>(x1.w), s0);
+        acc0[c] += static_cast<float>(s0) * (wd0 * xsc);
+        int s1 = 0;
+        s1 = d_sdot4(w1_lo0, static_cast<int>(x0.x), s1);
+        s1 = d_sdot4(w1_lo1, static_cast<int>(x0.y), s1);
+        s1 = d_sdot4(w1_lo2, static_cast<int>(x0.z), s1);
+        s1 = d_sdot4(w1_lo3, static_cast<int>(x0.w), s1);
+        s1 = d_sdot4(w1_hi0, static_cast<int>(x1.x), s1);
+        s1 = d_sdot4(w1_hi1, static_cast<int>(x1.y), s1);
+        s1 = d_sdot4(w1_hi2, static_cast<int>(x1.z), s1);
+        s1 = d_sdot4(w1_hi3, static_cast<int>(x1.w), s1);
+        acc1[c] += static_cast<float>(s1) * (wd1 * xsc);
+      }
+    } else {
+      for (int c = 0; c < cnt; ++c) {
+        int sl = s_ids[c];
+        const uint4* xp = reinterpret_cast<const uint4*>(h_i8 + static_cast<size_t>(sl) * ff_dim + (b << 5));
+        uint4 x0 = xp[0];
+        uint4 x1 = xp[1];
+        float xsc = h_sc[static_cast<size_t>(sl) * nb + b];
+        int s0 = 0;
+        s0 = d_sdot4(w0_lo0, static_cast<int>(x0.x), s0);
+        s0 = d_sdot4(w0_lo1, static_cast<int>(x0.y), s0);
+        s0 = d_sdot4(w0_lo2, static_cast<int>(x0.z), s0);
+        s0 = d_sdot4(w0_lo3, static_cast<int>(x0.w), s0);
+        s0 = d_sdot4(w0_hi0, static_cast<int>(x1.x), s0);
+        s0 = d_sdot4(w0_hi1, static_cast<int>(x1.y), s0);
+        s0 = d_sdot4(w0_hi2, static_cast<int>(x1.z), s0);
+        s0 = d_sdot4(w0_hi3, static_cast<int>(x1.w), s0);
+        acc0[c] += static_cast<float>(s0) * (wd0 * xsc);
+        int s1 = 0;
+        s1 = d_sdot4(w1_lo0, static_cast<int>(x0.x), s1);
+        s1 = d_sdot4(w1_lo1, static_cast<int>(x0.y), s1);
+        s1 = d_sdot4(w1_lo2, static_cast<int>(x0.z), s1);
+        s1 = d_sdot4(w1_lo3, static_cast<int>(x0.w), s1);
+        s1 = d_sdot4(w1_hi0, static_cast<int>(x1.x), s1);
+        s1 = d_sdot4(w1_hi1, static_cast<int>(x1.y), s1);
+        s1 = d_sdot4(w1_hi2, static_cast<int>(x1.z), s1);
+        s1 = d_sdot4(w1_hi3, static_cast<int>(x1.w), s1);
+        acc1[c] += static_cast<float>(s1) * (wd1 * xsc);
+      }
+    }
+  }
+
+  if constexpr (CNT_STATIC > 0) {
+#pragma unroll
+    for (int c = 0; c < CNT_STATIC; ++c) {
+      float v0 = warp_reduce_sum32(acc0[c]);
+      float v1 = warp_reduce_sum32(acc1[c]);
+      if (lane == 0) {
+        size_t base = static_cast<size_t>(s_ids[c]) * lat_dim + row0;
+        slot_lat_out[base + 0] = v0;
+        slot_lat_out[base + 1] = v1;
+      }
+    }
+  } else {
+    for (int c = 0; c < cnt; ++c) {
+      float v0 = warp_reduce_sum32(acc0[c]);
+      float v1 = warp_reduce_sum32(acc1[c]);
+      if (lane == 0) {
+        size_t base = static_cast<size_t>(s_ids[c]) * lat_dim + row0;
+        slot_lat_out[base + 0] = v0;
+        slot_lat_out[base + 1] = v1;
+      }
+    }
+  }
+}
+
+__global__ void __launch_bounds__(128)
+k_moe_planar_down_grouped(const int8_t* __restrict__ h_i8,
+                          const float* __restrict__ h_sc,
+                          const uint8_t* __restrict__ w_exps,
+                          const uint8_t* __restrict__ w_sc,
+                          int stride,
+                          const int32_t* __restrict__ grp_exp,
+                          const int32_t* __restrict__ grp_cnt,
+                          const int32_t* __restrict__ grp_slots,
+                          const int32_t* __restrict__ n_groups,
+                          float* __restrict__ slot_lat_out,
+                          int lat_dim, int ff_dim) {
+  int g = static_cast<int>(blockIdx.y);
+  if (g >= n_groups[0]) return;
+  int exp_id = grp_exp[g];
+  int cnt    = grp_cnt[g];
+  switch (cnt) {
+    case 1:
+      d_moe_down_grouped_body<1>(h_i8, h_sc, w_exps, w_sc, stride, exp_id, 1, g,
+                                 grp_slots, slot_lat_out, lat_dim, ff_dim);
+      break;
+    case 2:
+      d_moe_down_grouped_body<2>(h_i8, h_sc, w_exps, w_sc, stride, exp_id, 2, g,
+                                 grp_slots, slot_lat_out, lat_dim, ff_dim);
+      break;
+    case 3:
+      d_moe_down_grouped_body<3>(h_i8, h_sc, w_exps, w_sc, stride, exp_id, 3, g,
+                                 grp_slots, slot_lat_out, lat_dim, ff_dim);
+      break;
+    case 4:
+      d_moe_down_grouped_body<4>(h_i8, h_sc, w_exps, w_sc, stride, exp_id, 4, g,
+                                 grp_slots, slot_lat_out, lat_dim, ff_dim);
+      break;
+    default:
+      d_moe_down_grouped_body<0>(h_i8, h_sc, w_exps, w_sc, stride, exp_id, cnt, g,
+                                 grp_slots, slot_lat_out, lat_dim, ff_dim);
+      break;
+  }
+}
+
+__global__ void __launch_bounds__(256)
+k_moe_reduce_slots(const float* __restrict__ slot_lat_out,
+                   const float* __restrict__ weights,
+                   float* __restrict__ out_lat,
+                   int k_used, int lat_dim) {
+  int tok = static_cast<int>(blockIdx.y);
+  int j   = static_cast<int>(blockIdx.x) * 256 + threadIdx.x;
+  if (j >= lat_dim) return;
+  float total = 0.0f;
+  for (int slot = 0; slot < k_used; ++slot) {
+    int sl = tok * k_used + slot;
+    total += weights[sl] * slot_lat_out[static_cast<size_t>(sl) * lat_dim + j];
+  }
+  out_lat[static_cast<size_t>(tok) * lat_dim + j] = total;
 }
 
 // Zero-Spill Double-Buffered Grouped-Expert Planar MXFP4 iu8 WMMA (EBM=256, BN=64, BK=64, 55 KB LDS)!
@@ -5930,8 +6680,13 @@ static void LaunchGemvMc(const void* W, GgmlType w_type,
     hipLaunchKernelGGL((k_gemv_q6_k_q8_1_mc<NT>), grid, dim3(128), 0, stream,
                        static_cast<const BlockQ6_K*>(W), X_q8, out_f32, M, K);
   } else if (w_type == GgmlType::BF16) {
-    hipLaunchKernelGGL((k_gemv_bf16_f32_mc<NT>), grid, dim3(128), 0, stream,
-                       static_cast<const uint16_t*>(W), X_f32, out_f32, M, K);
+    if (NT >= 2 && M >= 128 && (M & 1) == 0 && (K & 7) == 0) {
+      hipLaunchKernelGGL((k_gemv_bf16_f32_mc<NT, 2>), dim3((M + 7) / 8), dim3(128), 0, stream,
+                         static_cast<const uint16_t*>(W), X_f32, out_f32, M, K);
+    } else {
+      hipLaunchKernelGGL((k_gemv_bf16_f32_mc<NT, 1>), grid, dim3(128), 0, stream,
+                         static_cast<const uint16_t*>(W), X_f32, out_f32, M, K);
+    }
   } else {
     hipLaunchKernelGGL((k_gemv_f32_f32_mc<NT>), grid, dim3(128), 0, stream,
                        static_cast<const float*>(W), X_f32, out_f32, M, K);
@@ -5945,13 +6700,17 @@ void LaunchLinear(hipblasHandle_t blas,
                   uint16_t* scratch_bf16_w, uint16_t* scratch_bf16_x,
                   int M, int N, int K, hipStream_t stream,
                   bool apply_act, float relu_clamp) {
-  // Multi-column GEMV for N <= 4 (reads weights ONCE across all N tokens -> huge MTP speedup!)
-  if (N >= 1 && N <= 4) {
+  // Multi-column GEMV for N <= 8 (reads weights ONCE across all N tokens -> MTP-2..5 & Tree2!)
+  if (N >= 1 && N <= 8) {
     switch (N) {
       case 1: LaunchGemvMc<1>(W, w_type, X_f32, X_q8_opt, out_f32, M, K, stream); break;
       case 2: LaunchGemvMc<2>(W, w_type, X_f32, X_q8_opt, out_f32, M, K, stream); break;
       case 3: LaunchGemvMc<3>(W, w_type, X_f32, X_q8_opt, out_f32, M, K, stream); break;
       case 4: LaunchGemvMc<4>(W, w_type, X_f32, X_q8_opt, out_f32, M, K, stream); break;
+      case 5: LaunchGemvMc<5>(W, w_type, X_f32, X_q8_opt, out_f32, M, K, stream); break;
+      case 6: LaunchGemvMc<6>(W, w_type, X_f32, X_q8_opt, out_f32, M, K, stream); break;
+      case 7: LaunchGemvMc<7>(W, w_type, X_f32, X_q8_opt, out_f32, M, K, stream); break;
+      case 8: LaunchGemvMc<8>(W, w_type, X_f32, X_q8_opt, out_f32, M, K, stream); break;
     }
     if (apply_act) LaunchReluTanhSqrInplace(out_f32, N * M, relu_clamp, stream);
     return;
@@ -6437,15 +7196,35 @@ void LaunchLinearBf16PairHipblas(hipblasHandle_t blas,
 void LaunchLinearPlanarQ8(const PlanarQ8& W, const PlanarActQ8& X, float* out_f32,
                           int M, int N, int K, hipStream_t stream,
                           bool apply_act, float relu_clamp) {
-  if (N >= 1 && N <= 4) {
-    dim3 grid((M + 3) / 4);
-    switch (N) {
-      case 1: hipLaunchKernelGGL((k_gemv_planar_q8_mc<1>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K); break;
-      case 2: hipLaunchKernelGGL((k_gemv_planar_q8_mc<2>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K); break;
-      case 3: hipLaunchKernelGGL((k_gemv_planar_q8_mc<3>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K); break;
-      case 4: hipLaunchKernelGGL((k_gemv_planar_q8_mc<4>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K); break;
-    }
-    if (apply_act) LaunchReluTanhSqrInplace(out_f32, N * M, relu_clamp, stream);
+  if (N >= 1 && N <= 8) {
+    auto dispatch = [&]<bool ACT>() {
+      if (N == 1 || (M & 1) != 0) {
+        dim3 grid((M + 3) / 4);
+        switch (N) {
+          case 1: hipLaunchKernelGGL((k_gemv_planar_q8_mc<1, 1, ACT>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K, relu_clamp); break;
+          case 2: hipLaunchKernelGGL((k_gemv_planar_q8_mc<2, 1, ACT>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K, relu_clamp); break;
+          case 3: hipLaunchKernelGGL((k_gemv_planar_q8_mc<3, 1, ACT>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K, relu_clamp); break;
+          case 4: hipLaunchKernelGGL((k_gemv_planar_q8_mc<4, 1, ACT>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K, relu_clamp); break;
+          case 5: hipLaunchKernelGGL((k_gemv_planar_q8_mc<5, 1, ACT>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K, relu_clamp); break;
+          case 6: hipLaunchKernelGGL((k_gemv_planar_q8_mc<6, 1, ACT>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K, relu_clamp); break;
+          case 7: hipLaunchKernelGGL((k_gemv_planar_q8_mc<7, 1, ACT>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K, relu_clamp); break;
+          case 8: hipLaunchKernelGGL((k_gemv_planar_q8_mc<8, 1, ACT>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K, relu_clamp); break;
+        }
+      } else {
+        dim3 grid((M + 7) / 8);
+        switch (N) {
+          case 2: hipLaunchKernelGGL((k_gemv_planar_q8_mc<2, 2, ACT>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K, relu_clamp); break;
+          case 3: hipLaunchKernelGGL((k_gemv_planar_q8_mc<3, 2, ACT>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K, relu_clamp); break;
+          case 4: hipLaunchKernelGGL((k_gemv_planar_q8_mc<4, 2, ACT>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K, relu_clamp); break;
+          case 5: hipLaunchKernelGGL((k_gemv_planar_q8_mc<5, 2, ACT>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K, relu_clamp); break;
+          case 6: hipLaunchKernelGGL((k_gemv_planar_q8_mc<6, 2, ACT>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K, relu_clamp); break;
+          case 7: hipLaunchKernelGGL((k_gemv_planar_q8_mc<7, 2, ACT>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K, relu_clamp); break;
+          case 8: hipLaunchKernelGGL((k_gemv_planar_q8_mc<8, 2, ACT>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K, relu_clamp); break;
+        }
+      }
+    };
+    if (apply_act) dispatch.template operator()<true>();
+    else           dispatch.template operator()<false>();
     return;
   }
   dim3 grid((M + 127) / 128, (N + 127) / 128);
@@ -6458,16 +7237,87 @@ void LaunchLinearPlanarQ8(const PlanarQ8& W, const PlanarActQ8& X, float* out_f3
   }
 }
 
+void LaunchLinearPlanarQ8Quad(const PlanarQ8& W0, int M0, float* out0,
+                              const PlanarQ8& W1, int M1, float* out1,
+                              const PlanarQ8& W2, int M2, float* out2,
+                              const PlanarQ8& W3, int M3, float* out3,
+                              const PlanarActQ8& X, int N, int K, hipStream_t stream) {
+  MultiPlanarQ8Args a{};
+  a.w[0] = W0.w; a.sc[0] = W0.sc; a.out[0] = out0; a.stride[0] = W0.stride; a.rows[0] = M0;
+  a.w[1] = W1.w; a.sc[1] = W1.sc; a.out[1] = out1; a.stride[1] = W1.stride; a.rows[1] = M1;
+  a.w[2] = W2.w; a.sc[2] = W2.sc; a.out[2] = out2; a.stride[2] = W2.stride; a.rows[2] = M2;
+  a.w[3] = W3.w; a.sc[3] = W3.sc; a.out[3] = out3; a.stride[3] = W3.stride; a.rows[3] = M3;
+  a.off[0] = 0; a.off[1] = M0; a.off[2] = M0 + M1; a.off[3] = M0 + M1 + M2; a.off[4] = M0 + M1 + M2 + M3;
+  int tot = a.off[4];
+  if (N == 1) {
+    hipLaunchKernelGGL((k_gemv_planar_q8_multi<1, 1, 4>), dim3((tot + 3) / 4), dim3(128), 0, stream, a, X.i8, X.sc, K);
+    return;
+  }
+  dim3 grid((tot + 7) / 8);
+  switch (N) {
+    case 2: hipLaunchKernelGGL((k_gemv_planar_q8_multi<2, 2, 4>), grid, dim3(128), 0, stream, a, X.i8, X.sc, K); break;
+    case 3: hipLaunchKernelGGL((k_gemv_planar_q8_multi<3, 2, 4>), grid, dim3(128), 0, stream, a, X.i8, X.sc, K); break;
+    case 4: hipLaunchKernelGGL((k_gemv_planar_q8_multi<4, 2, 4>), grid, dim3(128), 0, stream, a, X.i8, X.sc, K); break;
+    case 5: hipLaunchKernelGGL((k_gemv_planar_q8_multi<5, 2, 4>), grid, dim3(128), 0, stream, a, X.i8, X.sc, K); break;
+    case 6: hipLaunchKernelGGL((k_gemv_planar_q8_multi<6, 2, 4>), grid, dim3(128), 0, stream, a, X.i8, X.sc, K); break;
+    case 7: hipLaunchKernelGGL((k_gemv_planar_q8_multi<7, 2, 4>), grid, dim3(128), 0, stream, a, X.i8, X.sc, K); break;
+    case 8: hipLaunchKernelGGL((k_gemv_planar_q8_multi<8, 2, 4>), grid, dim3(128), 0, stream, a, X.i8, X.sc, K); break;
+  }
+}
+
+void LaunchLinearPlanarQ8Triple(const PlanarQ8& W0, int M0, float* out0,
+                                const PlanarQ8& W1, int M1, float* out1,
+                                const PlanarQ8& W2, int M2, float* out2,
+                                const PlanarActQ8& X, int N, int K, hipStream_t stream) {
+  MultiPlanarQ8Args a{};
+  a.w[0] = W0.w; a.sc[0] = W0.sc; a.out[0] = out0; a.stride[0] = W0.stride; a.rows[0] = M0;
+  a.w[1] = W1.w; a.sc[1] = W1.sc; a.out[1] = out1; a.stride[1] = W1.stride; a.rows[1] = M1;
+  a.w[2] = W2.w; a.sc[2] = W2.sc; a.out[2] = out2; a.stride[2] = W2.stride; a.rows[2] = M2;
+  a.off[0] = 0; a.off[1] = M0; a.off[2] = M0 + M1; a.off[3] = M0 + M1 + M2;
+  int tot = a.off[3];
+  if (N == 1) {
+    hipLaunchKernelGGL((k_gemv_planar_q8_multi<1, 1, 3>), dim3((tot + 3) / 4), dim3(128), 0, stream, a, X.i8, X.sc, K);
+    return;
+  }
+  dim3 grid((tot + 7) / 8);
+  switch (N) {
+    case 2: hipLaunchKernelGGL((k_gemv_planar_q8_multi<2, 2, 3>), grid, dim3(128), 0, stream, a, X.i8, X.sc, K); break;
+    case 3: hipLaunchKernelGGL((k_gemv_planar_q8_multi<3, 2, 3>), grid, dim3(128), 0, stream, a, X.i8, X.sc, K); break;
+    case 4: hipLaunchKernelGGL((k_gemv_planar_q8_multi<4, 2, 3>), grid, dim3(128), 0, stream, a, X.i8, X.sc, K); break;
+    case 5: hipLaunchKernelGGL((k_gemv_planar_q8_multi<5, 2, 3>), grid, dim3(128), 0, stream, a, X.i8, X.sc, K); break;
+    case 6: hipLaunchKernelGGL((k_gemv_planar_q8_multi<6, 2, 3>), grid, dim3(128), 0, stream, a, X.i8, X.sc, K); break;
+    case 7: hipLaunchKernelGGL((k_gemv_planar_q8_multi<7, 2, 3>), grid, dim3(128), 0, stream, a, X.i8, X.sc, K); break;
+    case 8: hipLaunchKernelGGL((k_gemv_planar_q8_multi<8, 2, 3>), grid, dim3(128), 0, stream, a, X.i8, X.sc, K); break;
+  }
+}
+
 void LaunchLinearPlanarIq4(const PlanarIq4Nl& W, const PlanarActQ8& X, float* out_f32,
                            int M, int N, int K, hipStream_t stream,
                            bool apply_act, float relu_clamp) {
-  if (N >= 1 && N <= 4) {
-    dim3 grid((M + 3) / 4);
-    switch (N) {
-      case 1: hipLaunchKernelGGL((k_gemv_planar_iq4_mc<1>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K); break;
-      case 2: hipLaunchKernelGGL((k_gemv_planar_iq4_mc<2>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K); break;
-      case 3: hipLaunchKernelGGL((k_gemv_planar_iq4_mc<3>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K); break;
-      case 4: hipLaunchKernelGGL((k_gemv_planar_iq4_mc<4>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K); break;
+  if (N >= 1 && N <= 8) {
+    if (N == 1 || (M & 1) != 0) {
+      dim3 grid((M + 3) / 4);
+      switch (N) {
+        case 1: hipLaunchKernelGGL((k_gemv_planar_iq4_mc<1, 1>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K); break;
+        case 2: hipLaunchKernelGGL((k_gemv_planar_iq4_mc<2, 1>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K); break;
+        case 3: hipLaunchKernelGGL((k_gemv_planar_iq4_mc<3, 1>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K); break;
+        case 4: hipLaunchKernelGGL((k_gemv_planar_iq4_mc<4, 1>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K); break;
+        case 5: hipLaunchKernelGGL((k_gemv_planar_iq4_mc<5, 1>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K); break;
+        case 6: hipLaunchKernelGGL((k_gemv_planar_iq4_mc<6, 1>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K); break;
+        case 7: hipLaunchKernelGGL((k_gemv_planar_iq4_mc<7, 1>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K); break;
+        case 8: hipLaunchKernelGGL((k_gemv_planar_iq4_mc<8, 1>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K); break;
+      }
+    } else {
+      dim3 grid((M + 7) / 8);
+      switch (N) {
+        case 2: hipLaunchKernelGGL((k_gemv_planar_iq4_mc<2, 2>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K); break;
+        case 3: hipLaunchKernelGGL((k_gemv_planar_iq4_mc<3, 2>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K); break;
+        case 4: hipLaunchKernelGGL((k_gemv_planar_iq4_mc<4, 2>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K); break;
+        case 5: hipLaunchKernelGGL((k_gemv_planar_iq4_mc<5, 2>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K); break;
+        case 6: hipLaunchKernelGGL((k_gemv_planar_iq4_mc<6, 2>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K); break;
+        case 7: hipLaunchKernelGGL((k_gemv_planar_iq4_mc<7, 2>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K); break;
+        case 8: hipLaunchKernelGGL((k_gemv_planar_iq4_mc<8, 2>), grid, dim3(128), 0, stream, W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, K); break;
+      }
     }
     if (apply_act) LaunchReluTanhSqrInplace(out_f32, N * M, relu_clamp, stream);
     return;
@@ -6480,6 +7330,37 @@ void LaunchLinearPlanarIq4(const PlanarIq4Nl& W, const PlanarActQ8& X, float* ou
     hipLaunchKernelGGL((k_gemm_planar_iq4_wmma<false>), grid, dim3(256), 0, stream,
                        W.w, W.sc, W.stride, X.i8, X.sc, out_f32, M, N, K, relu_clamp);
   }
+}
+
+void LaunchMoeDecodeDedupRoutes(const int32_t* ids, const MoeGroupedScratch& sc,
+                                int n_tokens, int k_used, int n_experts, hipStream_t stream) {
+  hipLaunchKernelGGL(k_moe_dedup_routes, dim3(1), dim3(128), 0, stream,
+                     ids, sc.tile_exp, sc.tile_cnt, sc.sorted_tok, sc.total_tiles,
+                     n_tokens * k_used, n_experts);
+}
+
+void LaunchMoePlanarUpActGrouped(const PlanarActQ8& lat, const PlanarMxfp4& w_up_exps,
+                                 const MoeGroupedScratch& sc, const PlanarActQ8& out_h_pq8,
+                                 int n_tokens, int k_used, int ff_dim, int lat_dim,
+                                 float relu_clamp, hipStream_t stream) {
+  dim3 grid((ff_dim + 31) / 32, n_tokens * k_used);
+  hipLaunchKernelGGL(k_moe_planar_up_act_grouped, grid, dim3(256), 0, stream,
+                     lat.i8, lat.sc, w_up_exps.w, w_up_exps.sc, w_up_exps.stride,
+                     sc.tile_exp, sc.tile_cnt, sc.sorted_tok, sc.total_tiles,
+                     out_h_pq8.i8, out_h_pq8.sc, k_used, ff_dim, lat_dim, relu_clamp);
+}
+
+void LaunchMoePlanarDownGroupedReduce(const PlanarActQ8& h, const PlanarMxfp4& w_down_exps,
+                                      const MoeGroupedScratch& sc, const float* weights, float* out_lat,
+                                      int n_tokens, int k_used, int lat_dim, int ff_dim,
+                                      hipStream_t stream) {
+  dim3 grid((lat_dim + 7) / 8, n_tokens * k_used);
+  hipLaunchKernelGGL(k_moe_planar_down_grouped, grid, dim3(128), 0, stream,
+                     h.i8, h.sc, w_down_exps.w, w_down_exps.sc, w_down_exps.stride,
+                     sc.tile_exp, sc.tile_cnt, sc.sorted_tok, sc.total_tiles,
+                     sc.sorted_lat_out, lat_dim, ff_dim);
+  hipLaunchKernelGGL(k_moe_reduce_slots, dim3((lat_dim + 255) / 256, n_tokens), dim3(256), 0, stream,
+                     sc.sorted_lat_out, weights, out_lat, k_used, lat_dim);
 }
 
 void LaunchMoePlanarUpAct(const PlanarActQ8& lat, const PlanarMxfp4& w_up_exps,

@@ -1,4 +1,5 @@
 // tobu-nemochonk: Full NemoChonk-Nano-95B-A7B HIP execution engine implementation.
+// Portions adapted from Crucible (jaedync/crucible-strix-halo), Apache-2.0.
 #include "engine.hpp"
 
 #include <algorithm>
@@ -763,7 +764,7 @@ void NemoEngine::RunLinearOn(hipStream_t s, hipblasHandle_t blas,
   }
   const BlockQ8_1* q8_ptr = x_q8;
   bool want_q8 = (w.type == GgmlType::Q8_0) || (w.type == GgmlType::IQ4_NL) ||
-                 (n_tokens <= 4 && w.type == GgmlType::Q6_K);
+                 (n_tokens <= 8 && w.type == GgmlType::Q6_K);
   if (want_q8 && q8_ptr == nullptr) {
     LaunchQuantizeQ8_1(x_f32, q8_scratch, n_tokens, w.cols, s);
     q8_ptr = q8_scratch;
@@ -960,6 +961,14 @@ void NemoEngine::RunGdpBlock(const DevLayer& l, const float* x, const BlockQ8_1*
       proj_compact(l.wk, d_k_);
       proj_compact(l.wv, d_v_);
       proj_compact(l.wg, d_gate_);
+    } else if (n_tokens >= 1 && n_tokens <= 8 && xpq != nullptr &&
+               l.wq.pq8.w != nullptr && l.wk.pq8.w != nullptr &&
+               l.wv.pq8.w != nullptr && l.wg.pq8.w != nullptr) {
+      LaunchLinearPlanarQ8Quad(l.wq.pq8, l.wq.rows, d_q_,
+                               l.wk.pq8, l.wk.rows, d_k_,
+                               l.wv.pq8, l.wv.rows, d_v_,
+                               l.wg.pq8, l.wg.rows, d_gate_,
+                               *xpq, n_tokens, cfg_.n_embd, stream_);
     } else {
       RunLinear(l.wq,        x, xq, d_q_,     n_tokens, false, xpq, xbp);
       RunLinear(l.wk,        x, xq, d_k_,     n_tokens, false, xpq, xbp);
@@ -1093,9 +1102,17 @@ void NemoEngine::RunMqaDsaBlock(const DevLayer& l, const float* x, const BlockQ8
       LaunchQuantizeQ8_1(x, d_x_q8_, n_tokens, cfg_.n_embd, stream_);
       xq = d_x_q8_;
     }
-    RunLinear(l.wq, x, xq, d_q_, n_tokens, false, xpq, xbp);
-    RunLinear(l.wk, x, xq, d_k_, n_tokens, false, xpq, xbp);
-    RunLinear(l.wv, x, xq, d_v_, n_tokens, false, xpq, xbp);
+    if (n_tokens >= 1 && n_tokens <= 8 && xpq != nullptr &&
+        l.wq.pq8.w != nullptr && l.wk.pq8.w != nullptr && l.wv.pq8.w != nullptr) {
+      LaunchLinearPlanarQ8Triple(l.wq.pq8, l.wq.rows, d_q_,
+                                 l.wk.pq8, l.wk.rows, d_k_,
+                                 l.wv.pq8, l.wv.rows, d_v_,
+                                 *xpq, n_tokens, cfg_.n_embd, stream_);
+    } else {
+      RunLinear(l.wq, x, xq, d_q_, n_tokens, false, xpq, xbp);
+      RunLinear(l.wk, x, xq, d_k_, n_tokens, false, xpq, xbp);
+      RunLinear(l.wv, x, xq, d_v_, n_tokens, false, xpq, xbp);
+    }
   }
 
   {
@@ -1171,21 +1188,38 @@ void NemoEngine::RunRoutedMoe(const DevLayer& l, const float* routed, const Bloc
 
   // 2) Native Planar MXFP4 routed experts in latent=768 -> ff=4096 -> latent=768
   if (n_tokens <= 8) {
+    const bool use_dedup = (n_tokens >= 2 && cfg_.n_expert <= 512 && n_tokens * cfg_.n_expert_used <= 80);
+    PlanarActQ8 h_pq8;
+    h_pq8.i8 = reinterpret_cast<int8_t*>(d_moe_h_);
+    h_pq8.sc = d_moe_h_ + (static_cast<size_t>(n_tokens) * cfg_.n_expert_used * 4096 + 3) / 4;
     {
       int pidx = profile_phases ? ProfBegin(ProfPhase::MOE_EXPERTS_UP) : -1;
       LaunchQuantizePlanarQ8(d_lat_, pq8_sc, n_tokens, cfg_.moe_latent_size, s);
-      LaunchMoePlanarUpAct(pq8_sc, l.ffn_up_exps.pmx,
-                           d_exp_ids_, d_moe_h_,
-                           n_tokens, cfg_.n_expert_used, 4096, cfg_.moe_latent_size,
-                           cfg_.relu_clamp, s);
+      if (use_dedup) {
+        LaunchMoeDecodeDedupRoutes(d_exp_ids_, moe_sc_, n_tokens, cfg_.n_expert_used, cfg_.n_expert, s);
+        LaunchMoePlanarUpActGrouped(pq8_sc, l.ffn_up_exps.pmx, moe_sc_, h_pq8,
+                                    n_tokens, cfg_.n_expert_used, 4096, cfg_.moe_latent_size,
+                                    cfg_.relu_clamp, s);
+      } else {
+        LaunchMoePlanarUpAct(pq8_sc, l.ffn_up_exps.pmx,
+                             d_exp_ids_, d_moe_h_,
+                             n_tokens, cfg_.n_expert_used, 4096, cfg_.moe_latent_size,
+                             cfg_.relu_clamp, s);
+      }
       if (profile_phases) ProfEnd(pidx);
     }
     {
       int pidx = profile_phases ? ProfBegin(ProfPhase::MOE_EXPERTS_DOWN) : -1;
-      LaunchQuantizePlanarQ8(d_moe_h_, pq8_sc, n_tokens * cfg_.n_expert_used, 4096, s);
-      LaunchMoePlanarDownReduce(pq8_sc, l.ffn_down_exps.pmx,
-                                d_exp_ids_, d_exp_w_, d_lat_,
-                                n_tokens, cfg_.n_expert_used, cfg_.moe_latent_size, 4096, s);
+      if (use_dedup) {
+        LaunchMoePlanarDownGroupedReduce(h_pq8, l.ffn_down_exps.pmx, moe_sc_,
+                                         d_exp_w_, d_lat_,
+                                         n_tokens, cfg_.n_expert_used, cfg_.moe_latent_size, 4096, s);
+      } else {
+        LaunchQuantizePlanarQ8(d_moe_h_, pq8_sc, n_tokens * cfg_.n_expert_used, 4096, s);
+        LaunchMoePlanarDownReduce(pq8_sc, l.ffn_down_exps.pmx,
+                                  d_exp_ids_, d_exp_w_, d_lat_,
+                                  n_tokens, cfg_.n_expert_used, cfg_.moe_latent_size, 4096, s);
+      }
       if (profile_phases) ProfEnd(pidx);
     }
   } else if (opts_.moe_bf16 && cfg_.moe_latent_size == 768 && moe_sc_.sorted_h_bf16 != nullptr) {
