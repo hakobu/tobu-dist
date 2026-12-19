@@ -100,24 +100,37 @@ verified against plain AR over `N=600` unseeded draws/arm at `T=0.6` and `T=1.0`
 | Unseeded sampled decode `en-code` (`T=0.6` / `T=0.7 pp=1.5` / `T=1.0`) | 160.6 / 167.8 / 150.9 tok/s | up to **163.5 / 167.8 / 158.1 tok/s** | exact distribution (`p = 0.10–0.78`) |
 | Memory footprint (`--memory 131072,524288`, GTT) | baseline (`PLE` GPU-resident) | **+2.90 GiB** shared scratch + **+132 MiB/slot** (`PLE` stays GPU-resident) | verified at 131K×4 and 524K×1 |
 
-### `v0.9.2` prefill kernel speedup (120 W / ~132–140 W sustained prefill, bit-exact)
+### `v0.9.3` prefill kernel speedup (120 W / ~137–141 W sustained prefill, bit-exact)
 
-`v0.9.2` adds three bit-exact `gfx1151` prefill optimizations (`HcMix` `kRowGroup=32` for `hidden=2048`, wide `MtpBody`
-prefill for `n >= 96`, and `128×128` row-first `W8A8` tiles for `HcDown` / narrow W8A8 projections). Side-by-side CLI
-comparison vs `v0.9.1` on the same Strix Halo box at the **120 W profile** (measured sustained `power1_average`: 73–78 W
-on `cold-4k`, 102–104 W on `ctx-8k`, 132–137 W on `ctx-32k`, 139–140 W on `ctx-100k`;
+`v0.9.3` adds seven bit-exact `gfx1151` prefill kernel optimizations on top of `v0.9.2` — non-temporal MALL-bypass
+loads/stores (`NtLoad`/`NtStoreF4`) in `HcMixF16` and `HcCombineMoeF16` (keeping the 16.8 MiB `mixed_half` buffer hot
+in Strix Halo's 32 MiB Infinity Cache for downstream `ssm_in` and `UnquantF16` kernels), chunk-outer
+`HcCombineVec4StreamedKernel<2>` (4× fewer `block_out` loads, 384 B LDS, occupancy 16), full `kRowGroup=36` L2 tile
+reuse in `AttentionF16Gemm`, `128×64` `W8A8` `HcDownF16Gemm` (148 VGPRs, zero tail-wave idle), 4-query block-key reuse
+in `SelectScoreMultiQKernel<4>`, and 16-byte `uint4` epilogue stores in `RoutedPairF16Kernel`.
+
+Side-by-side CLI comparison vs `v0.9.2` and `v0.9.1` on the same Strix Halo box at the **120 W profile** (measured
+sustained `power1_average`: 72–80 W on `cold-4k`, 100–107 W on `ctx-8k`, 136–142 W on `ctx-32k`, 139–141 W on
+`ctx-100k`; [`q4-v093-prefill-receipt.json`](results/2026-12-qwen4-35b-a3b/q4-v093-prefill-receipt.json),
 [`q4-v092-prefill-receipt.json`](results/2026-12-qwen4-35b-a3b/q4-v092-prefill-receipt.json)):
 
-| prompt / mode (120 W profile, CLI, bit-exact greedy) | `v0.9.1` | **`v0.9.2`** | gain | exactness |
-|---|---:|---:|---:|---|
-| `cold-4k` (4,096 tok, `exact` `chunk=4096` + MTP) | 3,266 tok/s | **3,426 tok/s** | +4.9 % (−58 ms) | bit-identical SHA-256 |
-| `ctx-8k` (8,715 tok, `exact` `chunk=4096` + MTP) | 3,147 tok/s | **3,344 tok/s** | +6.3 % (−164 ms) | bit-identical SHA-256 |
-| `ctx-32k` (36,264 tok, `exact` `chunk=4096` + MTP) | 3,052 tok/s | **3,235 tok/s** | +6.0 % (−671 ms) | bit-identical SHA-256 |
-| `ctx-100k` (108,686 tok, `exact` `chunk=4096` + MTP) | 2,859 tok/s | **3,014 tok/s** | +5.4 % (−1,950 ms) | bit-identical SHA-256 |
-| `ctx-8k` (8,715 tok, `--fast` `chunk=16384` + MTP) | 3,261 tok/s | **3,483 tok/s** | +6.8 % (−170 ms) | bit-identical SHA-256 |
-| `ctx-32k` (36,264 tok, `--fast` `chunk=16384` + MTP) | 3,185 tok/s | **3,396 tok/s** | +6.6 % (−707 ms) | bit-identical SHA-256 |
-| `ctx-100k` (108,686 tok, `--fast` `chunk=16384` + MTP) | 2,982 tok/s | **3,150 tok/s** | +5.6 % (−1,932 ms) | bit-identical SHA-256 |
-| `ctx-32k` (36,264 tok, AR-only `chunk=4096`) | 3,181 tok/s | **3,345 tok/s** | +5.2 % (−558 ms) | bit-identical SHA-256 |
+| prompt / mode (120 W profile, CLI, bit-exact greedy) | `v0.9.1` | `v0.9.2` | **`v0.9.3`** | gain vs `v0.9.2` | gain vs `v0.9.1` | exactness |
+|---|---:|---:|---:|---:|---:|---|
+| `cold-4k` (4,096 tok, `exact` `chunk=4096` + MTP) | 3,266 tok/s | 3,483 tok/s | **3,701 tok/s** | +6.3 % (−69 ms) | +13.3 % (−147 ms) | bit-identical SHA-256 |
+| `ctx-8k` (8,715 tok, `exact` `chunk=4096` + MTP) | 3,147 tok/s | 3,340 tok/s | **3,527 tok/s** | +5.6 % (−138 ms) | +12.1 % (−299 ms) | bit-identical SHA-256 |
+| `ctx-32k` (36,264 tok, `exact` `chunk=4096` + MTP) | 3,052 tok/s | 3,236 tok/s | **3,425 tok/s** | +5.8 % (−618 ms) | +12.2 % (−1,292 ms) | bit-identical SHA-256 |
+| `ctx-100k` (108,686 tok, `exact` `chunk=4096` + MTP) | 2,859 tok/s | 2,999 tok/s | **3,191 tok/s** | +6.4 % (−2,180 ms) | +11.6 % (−3,954 ms) | bit-identical SHA-256 |
+| `cold-4k` (4,096 tok, `--fast` `chunk=16384` + MTP) | 3,249 tok/s | 3,481 tok/s | **3,699 tok/s** | +6.3 % (−70 ms) | +13.9 % (−154 ms) | bit-identical SHA-256 |
+| `ctx-8k` (8,715 tok, `--fast` `chunk=16384` + MTP) | 3,261 tok/s | 3,483 tok/s | **3,551 tok/s** | +2.0 % (−48 ms) | +8.9 % (−218 ms) | bit-identical SHA-256 |
+| `ctx-32k` (36,264 tok, `--fast` `chunk=16384` + MTP) | 3,185 tok/s | 3,399 tok/s | **3,473 tok/s** | +2.2 % (−227 ms) | +9.0 % (−944 ms) | bit-identical SHA-256 |
+| `ctx-100k` (108,686 tok, `--fast` `chunk=16384` + MTP) | 2,982 tok/s | 3,163 tok/s | **3,228 tok/s** | +2.1 % (−696 ms) | +8.2 % (−2,774 ms) | bit-identical SHA-256 |
+| `ctx-8k` (8,715 tok, AR-only `chunk=4096`) | 3,268 tok/s | 3,435 tok/s | **3,659 tok/s** | +6.5 % (−155 ms) | +12.0 % (−284 ms) | bit-identical SHA-256 |
+| `ctx-32k` (36,264 tok, AR-only `chunk=4096`) | 3,181 tok/s | 3,344 tok/s | **3,541 tok/s** | +5.9 % (−604 ms) | +11.3 % (−1,158 ms) | bit-identical SHA-256 |
+| `ctx-8k` (8,715 tok, DFlash2 + MTP `chunk=4096`) | 3,121 tok/s | 3,307 tok/s | **3,490 tok/s** | +5.5 % (−138 ms) | +11.8 % (−295 ms) | bit-identical SHA-256 |
+
+Default `exact` (`chunk=4096`) in `v0.9.3` now surpasses `v0.9.2`'s `--fast` (`chunk=16384`) at every context length
+while keeping the lower `chunk=4096` scratch footprint (`85 W` default-profile follow-up measurement pending). Decode
+throughput is unchanged (`AR ctx-32k`: `54.34 → 54.60 tok/s`; `DFlash2 + MTP ctx-8k`: `160.32 → 160.62 tok/s`).
 
 For raw JSON logs, settings, and earlier Qwen3.8-Flash-Next reference measurements, see [`results/README.md`](results/README.md).
 

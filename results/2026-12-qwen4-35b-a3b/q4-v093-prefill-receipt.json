@@ -1,0 +1,36 @@
+{
+  "date": "2026-12-19",
+  "release": "v0.9.3",
+  "binary_sha256": "235246e4c94977ef7f2a47787c272abc1826739cf78e3735f225df7a1474f6be",
+  "base_v092_binary_sha256": "6edf2b5d2bdf41905ee220219ec31ebae9ad62153fc1318dd9d2776caa31a150",
+  "hardware": "AMD Ryzen AI Max+ 395, Radeon 8060S (gfx1151), 128 GB unified memory, ROCm 10.1 (tobu-build:gfx1151, ICU 74)",
+  "power_profile": "120 W / high-power profile (measured prefill power1_average: 72–80 W on cold-4k, 100–107 W on ctx-8k, 136–142 W on ctx-32k, 139–141 W on ctx-100k; 85 W default-profile follow-up pending)",
+  "model": {
+    "main": "Qwen4-35B-A3B-UD-Q4_K_XL",
+    "mtp": "mtp-Qwen4-35B-A3B-unsloth-dec7-Q8_0.gguf",
+    "dflash": "Qwen4-35B-A3B-DFlash2-Q8_0.gguf"
+  },
+  "optimizations": [
+    "HcMixF16: vectorized non-temporal load (NtLoad4Half) on the 67 MiB single-use xn input so the 16.8 MiB mixed_half output stays hot in Strix Halo's 32 MiB Infinity Cache (MALL) for downstream ssm_in and UnquantF16 router/alpha_beta kernels (-47 ms direct + -200 ms cascading MALL-pinning win on ctx-32k).",
+    "HcCombineMoeF16Kernel (n_tokens >= 96, used == 8, hidden <= 2048): unrolled 8-expert prefetch, vectorized non-temporal loads (expert_out, shared_out, prior_out, res), contiguous NtStoreF4(res), hoisted gamma[4], and disjoint per-chunk inject_shared[c] (-184 ms on ctx-32k, ~190 GB/s LPDDR5X ceiling).",
+    "HcCombineVec4StreamedKernel<2> (kDefer=true, kInject=true, hidden <= 2048): chunk-outer (hidden_chunk, stream) loop cuts block_out loads 4x, shrinks LDS from 16 KiB to 384 B (VGPR=82, occ=16), and uses disjoint per-chunk inject_shared[c] (-35 ms on ctx-32k, ~185 GB/s).",
+    "AttentionF16Gemm (attn_qkv, n_tokens >= 1024 && row_tiles == 36): full kRowGroup=36 keeps each 512 KiB 128-token activation slab L2-resident across all 36 head tiles (-129 ms on ctx-32k, -633 ms on ctx-100k).",
+    "HcDownF16Gemm (rank % 128 == 0): W8A8BlockedWmmaGEMMKernel<128, 64, 2, 4, 2, true, true> drops VGPRs 215 -> 148 (occ 7 -> 9), eliminates the 40%-idle tail wave (128 vs 64 WGs on 40 CUs), and keeps the 557 KiB weight matrix L2-resident (-33 ms on ctx-32k).",
+    "SelectScoreMultiQKernel<4> (n_tokens >= 4): reuses 256 B block keys in registers across 4 queries (VGPR=165, occ=9, lds=0; -35 ms on ctx-32k).",
+    "RoutedPairF16Kernel: 16-byte aligned uint4 epilogue stores (kPairStride=72; -11 ms on ctx-32k)."
+  ],
+  "exactness": "11/11 A/B pairs bit-identical greedy token SHA-256 vs published v0.9.2 (and v0.9.1) across cold-4k, ctx-8k, ctx-32k, ctx-100k (chunk=4096 exact, --fast chunk=16384, AR, MTP, and DFlash2+MTP). Zero VGPR spills across all modified kernels; reproducible bit-identical binary across clean builds in tobu-build:gfx1151 (ICU 74).",
+  "ab_vs_v092": [
+    {"cfg": "exact_4k_mtp", "prompt": "cold-4k",  "tokens": 4096,   "v091_pf_tps": 3266, "v092_pf_ms": 1176.0,  "v092_pf_tps": 3483, "v092_tg_tps": 116.28, "v092_w": 72.2,  "v093_pf_ms": 1107.0,  "v093_pf_tps": 3701, "v093_tg_tps": 115.98, "v093_w": 78.4,  "delta_ms": -69.0,   "gain_vs_v092_pct": 6.26, "gain_vs_v091_pct": 13.32, "sha256_exact": true, "sha256": "5f22088b27f9f26b"},
+    {"cfg": "exact_4k_mtp", "prompt": "ctx-8k",   "tokens": 8715,   "v091_pf_tps": 3147, "v092_pf_ms": 2609.0,  "v092_pf_tps": 3340, "v092_tg_tps": 124.01, "v092_w": 104.2, "v093_pf_ms": 2471.0,  "v093_pf_tps": 3527, "v093_tg_tps": 124.16, "v093_w": 105.8, "delta_ms": -138.0,  "gain_vs_v092_pct": 5.60, "gain_vs_v091_pct": 12.08, "sha256_exact": true, "sha256": "a7b709c464bc754e"},
+    {"cfg": "exact_4k_mtp", "prompt": "ctx-32k",  "tokens": 36264,  "v091_pf_tps": 3052, "v092_pf_ms": 11207.0, "v092_pf_tps": 3236, "v092_tg_tps": 192.69, "v092_w": 135.6, "v093_pf_ms": 10589.0, "v093_pf_tps": 3425, "v093_tg_tps": 191.56, "v093_w": 140.2, "delta_ms": -618.0,  "gain_vs_v092_pct": 5.84, "gain_vs_v091_pct": 12.22, "sha256_exact": true, "sha256": "b5164ec450d8415e"},
+    {"cfg": "exact_4k_mtp", "prompt": "ctx-100k", "tokens": 108686, "v091_pf_tps": 2859, "v092_pf_ms": 36242.0, "v092_pf_tps": 2999, "v092_tg_tps": 194.11, "v092_w": 139.7, "v093_pf_ms": 34062.0, "v093_pf_tps": 3191, "v093_tg_tps": 194.31, "v093_w": 141.1, "delta_ms": -2180.0, "gain_vs_v092_pct": 6.40, "gain_vs_v091_pct": 11.61, "sha256_exact": true, "sha256": "7cf7af6438312685"},
+    {"cfg": "fast_16k_mtp", "prompt": "cold-4k",  "tokens": 4096,   "v091_pf_tps": 3249, "v092_pf_ms": 1177.0,  "v092_pf_tps": 3481, "v092_tg_tps": 116.29, "v092_w": 77.3,  "v093_pf_ms": 1107.0,  "v093_pf_tps": 3699, "v093_tg_tps": 116.16, "v093_w": 79.9,  "delta_ms": -70.0,   "gain_vs_v092_pct": 6.26, "gain_vs_v091_pct": 13.85, "sha256_exact": true, "sha256": "5f22088b27f9f26b"},
+    {"cfg": "fast_16k_mtp", "prompt": "ctx-8k",   "tokens": 8715,   "v091_pf_tps": 3261, "v092_pf_ms": 2502.0,  "v092_pf_tps": 3483, "v092_tg_tps": 123.57, "v092_w": 100.3, "v093_pf_ms": 2454.0,  "v093_pf_tps": 3551, "v093_tg_tps": 123.97, "v093_w": 106.0, "delta_ms": -48.0,   "gain_vs_v092_pct": 1.95, "gain_vs_v091_pct": 8.89,  "sha256_exact": true, "sha256": "a7b709c464bc754e"},
+    {"cfg": "fast_16k_mtp", "prompt": "ctx-32k",  "tokens": 36264,  "v091_pf_tps": 3185, "v092_pf_ms": 10669.0, "v092_pf_tps": 3399, "v092_tg_tps": 192.16, "v092_w": 136.4, "v093_pf_ms": 10442.0, "v093_pf_tps": 3473, "v093_tg_tps": 191.63, "v093_w": 137.2, "delta_ms": -227.0,  "gain_vs_v092_pct": 2.18, "gain_vs_v091_pct": 9.04,  "sha256_exact": true, "sha256": "b5164ec450d8415e"},
+    {"cfg": "fast_16k_mtp", "prompt": "ctx-100k", "tokens": 108686, "v091_pf_tps": 2982, "v092_pf_ms": 34363.0, "v092_pf_tps": 3163, "v092_tg_tps": 198.85, "v092_w": 139.7, "v093_pf_ms": 33667.0, "v093_pf_tps": 3228, "v093_tg_tps": 198.29, "v093_w": 139.4, "delta_ms": -696.0,  "gain_vs_v092_pct": 2.06, "gain_vs_v091_pct": 8.25,  "sha256_exact": true, "sha256": "7cf7af6438312685"},
+    {"cfg": "exact_4k_ar",  "prompt": "ctx-8k",   "tokens": 8715,   "v091_pf_tps": 3268, "v092_pf_ms": 2537.0,  "v092_pf_tps": 3435, "v092_tg_tps": 54.78,  "v092_w": 104.2, "v093_pf_ms": 2382.0,  "v093_pf_tps": 3659, "v093_tg_tps": 54.90,  "v093_w": 105.2, "delta_ms": -155.0,  "gain_vs_v092_pct": 6.52, "gain_vs_v091_pct": 11.96, "sha256_exact": true, "sha256": "a7b709c464bc754e"},
+    {"cfg": "exact_4k_ar",  "prompt": "ctx-32k",  "tokens": 36264,  "v091_pf_tps": 3181, "v092_pf_ms": 10845.0, "v092_pf_tps": 3344, "v092_tg_tps": 54.34,  "v092_w": 137.1, "v093_pf_ms": 10241.0, "v093_pf_tps": 3541, "v093_tg_tps": 54.60,  "v093_w": 141.5, "delta_ms": -604.0,  "gain_vs_v092_pct": 5.89, "gain_vs_v091_pct": 11.32, "sha256_exact": true, "sha256": "b5164ec450d8415e"},
+    {"cfg": "dflash2_mtp",  "prompt": "ctx-8k",   "tokens": 8715,   "v091_pf_tps": 3121, "v092_pf_ms": 2635.0,  "v092_pf_tps": 3307, "v092_tg_tps": 160.32, "v092_w": 102.0, "v093_pf_ms": 2497.0,  "v093_pf_tps": 3490, "v093_tg_tps": 160.62, "v093_w": 106.6, "delta_ms": -138.0,  "gain_vs_v092_pct": 5.53, "gain_vs_v091_pct": 11.82, "sha256_exact": true, "sha256": "cafd0031fab0697c"}
+  ]
+}
