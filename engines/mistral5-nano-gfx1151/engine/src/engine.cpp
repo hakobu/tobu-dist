@@ -2015,7 +2015,8 @@ TreeWindow PlanTree2(int32_t root, ProposeOne propose_one, ProposePair propose_p
   if (depth < 1) return w;
 
   const DraftPair a = propose_one(0, root);
-  constexpr float kFirst = 0.25f, kExtend = 0.45f, kExtra = 0.22f, kExtraWide = 0.28f, kAltDraft = 0.26f;
+  // Q8_0-tuned reach thresholds (30 ms trunk vs ~1 ms draft -> deeper chains & 2-branch rescue pay off down to ~12-15%!)
+  constexpr float kFirst = 0.12f, kExtend = 0.22f, kExtra = 0.10f, kExtraWide = 0.14f, kAltDraft = 0.15f;
   if (a.first < 0 || a.primary < kFirst) return w;
   w.Append(a.first);
 
@@ -2059,7 +2060,7 @@ TreeWindow PlanTree2(int32_t root, ProposeOne propose_one, ProposePair propose_p
   }
 
   const int branch_cap = std::min(budget, depth > 3 ? budget : 6);
-  auto bar = [&]() { return (w.count >= 6) ? 0.34f : ((w.count >= 4) ? kExtraWide : kExtra); };
+  auto bar = [&]() { return (w.count >= 6) ? 0.20f : ((w.count >= 4) ? kExtraWide : kExtra); };
   int alt1_row = -1;
   auto try_alt1 = [&]() {
     if (alt1_row < 0 && w.count < branch_cap && a.second >= 0 && p_alt1 >= bar()) {
