@@ -62,14 +62,11 @@ Clean-room note: some Flash-Next prefill techniques (paired IQ gate/up and regis
 after observing the behaviour and timing of halogen, a commercial closed-source engine. No code was copied from it.
 Nothing is taken from AGPL projects.
 
-## Release binary (`tobu-q4-35b`, `gfx1151`)
+## Release binaries (`tobu-q4-35b` and `tobu-mistral5-nano`, `gfx1151`)
 
-Built from `engine/` in `docker/Dockerfile` (base image `rocm/dev-ubuntu-24.04:10.1.0-full`, pinned by digest):
-- Contains compiled code from the MIT parts above.
-- Contains header-only ROCm libraries compiled into it: hipCUB (BSD-3-Clause), rocPRIM (MIT), and rocWMMA (MIT). Their
-  texts are in `third_party/gufo/licenses/{hipcub,rocprim,rocwmma}.txt`.
-- Links dynamically at run time against ROCm (HIP, hipBLAS, hipBLASLt), ICU, OpenSSL (`libcrypto`), and `libgomp` from
-  the container image.
+Built from `engine/` and `engines/mistral5-nano-gfx1151/engine/` in `docker/Dockerfile` (base image `rocm/dev-ubuntu-24.04:10.1.0-full`, pinned by digest):
+- `tobu-q4-35b` contains compiled code from the MIT parts above, header-only ROCm libraries hipCUB (BSD-3-Clause), rocPRIM (MIT), and rocWMMA (MIT) (`third_party/gufo/licenses/{hipcub,rocprim,rocwmma}.txt`), and links dynamically at run time against ROCm (HIP, hipBLAS, hipBLASLt), ICU 74, OpenSSL (`libcrypto`), and `libgomp` from the container image.
+- `tobu-mistral5-nano` is a standalone C++20/HIP engine (Apache-2.0) embedding `stb_image.h` (MIT / Public Domain, Sean Barrett, `engines/mistral5-nano-gfx1151/engine/src/stb_image.h`) for PNG/JPEG/BMP/GIF decoding, linking dynamically at run time only against ROCm (`libamdhip64`, `libhipblas`) and standard C/C++ libraries from the container image.
 
 ## `server/json_schema_to_grammar.py`
 
@@ -90,5 +87,12 @@ used unchanged as prompt text. MIT License, Copyright (c) 2023-2026 The ggml aut
 - `MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf` — GGUF conversion by Unsloth of
   `RadixArk/Qwen4-35B-A3B-Dflash2` (revision `162f0a55c9d0649a91eaf7d4514df15f6c5c95c8`), also under the **Apache
   License 2.0** (`MTP/DFLASH_LICENSE`, `MTP/DFLASH_NOTICE`).
+
+For the `mistral5-nano` edition, `install.sh --engine mistral5-nano` downloads from Hugging Face
+(`ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF`, pinned revision `5b23cecc099385045e5a93341377e3996b42a536`):
+- `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (including integrated MTP head) and optional
+  `mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf` — licensed under the **Mistral 5 Ecosystem Open-Weight License**
+  (modified MIT, attribution `2026 - Mistral`; commercial license required for Model-as-a-Service offerings or entities
+  exceeding \$1B annual revenue; see `LICENSE.md` in the pinned repository).
 
 Weights are not bundled with tobu and retain their publishers' licenses.

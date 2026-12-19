@@ -34,7 +34,8 @@ while [ $# -gt 0 ]; do
       if [ "$1" = --engine ]; then ENGINE_ARG=$2; else PRESET_ARG=$2; fi; shift ;;
     --engine=*) ENGINE_ARG=${1#--engine=} ;;
     --preset=*) PRESET_ARG=${1#--preset=} ;;
-    *) echo "usage: $0 start|stop|status [--engine ID] [--preset NAME]" >&2; exit 2 ;;
+    --fast) PRESET_ARG=fast; export TOBU_Q4_FAST=1 ;;
+    *) echo "usage: $0 start|stop|status [--engine ID] [--preset NAME] [--fast]" >&2; exit 2 ;;
   esac
   shift
 done
@@ -59,7 +60,7 @@ export TOBU_EDITION=$EDITION
 ed=$(reg shell "$EDITION" --preset "${PRESET_ARG:-${TOBU_PRESET:-}}") || exit 2
 eval "$ed"
 case "$ED_STATUS" in coming-soon) echo "$ED_MODEL_ID is coming soon (no engine in this checkout yet)" >&2; exit 2 ;; esac
-[ "$ED_RUNTIME" = tobu-server ] || { echo "$ED_MODEL_ID: runtime $ED_RUNTIME is not started by serve.sh" >&2; exit 2; }
+[ "$ED_RUNTIME" = tobu-server ] || [ "$ED_RUNTIME" = edition-server ] || { echo "$ED_MODEL_ID: runtime $ED_RUNTIME is not started by serve.sh" >&2; exit 2; }
 
 MODEL_DIR_DEFAULT=$HOME/models/$ED_MODEL_DIR
 export TOBU_GGUF=${TOBU_GGUF:-$MODEL_DIR_DEFAULT/$ED_GGUF}
@@ -104,20 +105,38 @@ case "$CMD" in
   start)
     if running; then echo "already running (PID $(cat "$PID"), http://$URL_HOST:$PORT)"; exit 0; fi
     [ -f "$TOBU_GGUF" ] || { echo "model not found: $TOBU_GGUF (set TOBU_GGUF)" >&2; exit 1; }
-    extra=()
-    if [ -n "${TOBU_MTP:-}" ] && [ -f "$TOBU_MTP" ]; then
-      extra+=(--fnx-mtp "$TOBU_MTP")
-    else
-      echo "note: MTP head not found (${TOBU_MTP:-unset}) - starting without MTP (slower, same output)"
-    fi
-    if [ -n "${TOBU_DFLASH:-}" ] && [ -f "$TOBU_DFLASH" ]; then
-      extra+=(--dflash "$TOBU_DFLASH")
-    fi
     mkdir -p "$STATE"
     echo "===== start $(date -u +%FT%TZ) =====" >> "$LOG"
-    # shellcheck disable=SC2086  # TOBU_ARGS: extra flags, split on purpose
-    nohup "$PY" -I "$ROOT/server/server.py" --engine "$ED_SERVER_ENGINE" --gguf "$TOBU_GGUF" ${extra[@]+"${extra[@]}"} \
-      --max-len "$LEN" --slots "$SLOTS" --host "$HOST" --port "$PORT" ${ED_ARGS[@]+"${ED_ARGS[@]}"} ${TOBU_ARGS:-} </dev/null >>"$LOG" 2>&1 &
+    if [ "$ED_RUNTIME" = edition-server ]; then
+      BIN_PATH=$ROOT/engine/build/$ED_BIN
+      [ -x "$BIN_PATH" ] || { echo "engine binary not found: $BIN_PATH (run ./install.sh --engine $EDITION)" >&2; exit 1; }
+      ed_extra=()
+      if [ -n "${TOBU_FNX_MMPROJ:-}" ] && [ -f "$TOBU_FNX_MMPROJ" ]; then
+        ed_extra+=(--mmproj "$TOBU_FNX_MMPROJ")
+      fi
+      [ "${TOBU_NEMO_FAST:-0}" = 1 ] && ed_extra+=(--fast)
+      # shellcheck disable=SC2086  # TOBU_ARGS: extra flags, split on purpose
+      nohup "$PY" -I "$ROOT/$ED_SERVER_SCRIPT" \
+        --bin "$BIN_PATH" --model "$TOBU_GGUF" --model-id "$ED_MODEL_ID" \
+        --host "$HOST" --port "$PORT" --context "$LEN" \
+        --batch "${TOBU_NEMO_BATCH:-2048}" --draft "${TOBU_NEMO_DRAFT:-2}" \
+        --docker-image "${TOBU_IMAGE:-tobu-build:gfx1151}" \
+        --cache-max-gb "${TOBU_NEMO_CACHE_GB:-20}" \
+        ${ed_extra[@]+"${ed_extra[@]}"} ${ED_ARGS[@]+"${ED_ARGS[@]}"} ${TOBU_ARGS:-} </dev/null >>"$LOG" 2>&1 &
+    else
+      extra=()
+      if [ -n "${TOBU_MTP:-}" ] && [ -f "$TOBU_MTP" ]; then
+        extra+=(--fnx-mtp "$TOBU_MTP")
+      else
+        echo "note: MTP head not found (${TOBU_MTP:-unset}) - starting without MTP (slower, same output)"
+      fi
+      if [ -n "${TOBU_DFLASH:-}" ] && [ -f "$TOBU_DFLASH" ]; then
+        extra+=(--dflash "$TOBU_DFLASH")
+      fi
+      # shellcheck disable=SC2086  # TOBU_ARGS: extra flags, split on purpose
+      nohup "$PY" -I "$ROOT/server/server.py" --engine "$ED_SERVER_ENGINE" --gguf "$TOBU_GGUF" ${extra[@]+"${extra[@]}"} \
+        --max-len "$LEN" --slots "$SLOTS" --host "$HOST" --port "$PORT" ${ED_ARGS[@]+"${ED_ARGS[@]}"} ${TOBU_ARGS:-} </dev/null >>"$LOG" 2>&1 &
+    fi
     echo $! > "$PID"
     t0=$(date +%s)
     while :; do
@@ -157,5 +176,5 @@ case "$CMD" in
       echo "not running"; exit 3
     fi ;;
   *)
-    echo "usage: $0 start|stop|status [--engine ID] [--preset NAME]" >&2; exit 2 ;;
+    echo "usage: $0 start|stop|status [--engine ID] [--preset NAME] [--fast]" >&2; exit 2 ;;
 esac

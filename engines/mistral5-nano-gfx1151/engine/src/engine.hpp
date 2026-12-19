@@ -1,0 +1,396 @@
+// tobu-nemochonk: NemoChonk-Nano-95B-A7B HIP inference engine (single-halo gfx1151).
+#pragma once
+
+#include <hip/hip_runtime.h>
+#include <hipblas/hipblas.h>
+
+#include <cstdint>
+#include <memory>
+#include <random>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "gguf.hpp"
+#include "kernels.hpp"
+#include "vision.hpp"
+
+namespace tobu::nemo {
+
+struct DevTensor {
+  void*       ptr{nullptr};
+  GgmlType    type{GgmlType::F32};
+  int         rows{1};
+  int         cols{1};
+  size_t      nbytes{0};
+  PlanarQ8    pq8{};
+  PlanarIq4Nl piq4{};
+  PlanarMxfp4 pmx{};
+};
+
+struct DevLayer {
+  bool is_recr{false};
+  bool is_draft{false};
+  bool has_ffn{false};
+  bool has_moe{false};
+  int  attn_idx{-1};   // 0..8
+  int  gdp_idx{-1};    // 0..31
+
+  DevTensor attn_norm;
+  DevTensor hc_attn_read, hc_attn_write, hc_attn_mix;
+  DevTensor hc_ffn_read, hc_ffn_write, hc_ffn_mix;
+  DevTensor hc_moe_read;
+
+  DevTensor nextn_enorm, nextn_hnorm, nextn_eh_proj, nextn_shared_head_norm;
+
+  DevTensor wq, wk, wv, wo, wg;
+  DevTensor ssm_conv1d, ssm_alpha, ssm_beta, ssm_a, ssm_dt_b, ssm_norm;
+
+  DevTensor idx_q_norm, idx_q_norm_b, idx_k_norm, idx_k_norm_b;
+  DevTensor idx_attn_q_b, idx_attn_k, idx_proj;
+
+  DevTensor ffn_norm;
+  DevTensor ffn_up, ffn_down;
+
+  DevTensor ffn_pre_exp_norm;
+  DevTensor ffn_gate_inp, ffn_exp_probs_b;
+  DevTensor ffn_latent_down, ffn_latent_up, ffn_routed_norm;
+  DevTensor ffn_up_exps, ffn_down_exps;
+  DevTensor ffn_up_shexp, ffn_down_shexp;
+};
+
+struct SlotSnapshot {
+  int pos{0};
+  std::vector<int32_t> tokens;
+  std::vector<uint8_t> gdp_bytes;
+  std::vector<uint8_t> conv_bytes;
+  std::vector<uint8_t> kv_k_bytes;
+  std::vector<uint8_t> kv_v_bytes;
+  std::vector<uint8_t> idx_k_bytes;
+  std::vector<float>   h_last;
+  std::vector<float>   logits;
+  bool has_logits{false};
+};
+
+struct StepStats {
+  std::vector<int32_t> tokens;
+  bool     stopped{false};
+  uint64_t cycles{0};
+  uint64_t drafted{0};
+  uint64_t accepted{0};
+  double   elapsed_us{0.0};
+};
+
+struct SampleParams {
+  float    temperature{0.0f};       // <= 1e-5 => greedy argmax
+  float    top_p{1.0f};             // (0, 1]
+  float    min_p{0.0f};             // [0, 1)
+  int      top_k{0};                // <= 0 => disabled
+  uint64_t seed{0};
+  bool     reseed{false};
+  float    presence_penalty{0.0f};  // subtracted once per unique token generated in current turn
+  float    frequency_penalty{0.0f}; // subtracted * count in current turn's generated tokens
+  float    repeat_penalty{1.0f};    // multiplicative penalty over last repeat_last_n tokens
+  int      repeat_last_n{64};       // window for repeat_penalty (0 => disabled)
+};
+
+enum class QuantMode : int {
+  NATIVE = 0,  // keep GGUF native (BF16 / F32)
+  BF16   = 1,  // force BF16 (e.g. repack F32 router -> BF16)
+  Q8_0   = 2,  // load-time RTN Q8_0
+  Q6_K   = 3,  // load-time RTN Q6_K
+  IQ4_NL = 4,  // load-time least-squares IQ4_NL (18 B / 32 weights)
+};
+
+struct EngineOptions {
+  uint32_t  max_context{65536};
+  uint32_t  max_batch{2048};     // prefill chunk rows (4096 for max prefill throughput)
+  int       draft_depth{1};      // 0 = no MTP, 1..3 = built-in MTP
+  bool      q8_non_experts{true}; // default legacy toggle (sets all groups to Q8_0 unless overridden)
+  bool      fast_mode{false};    // --fast / TOBU_NEMO_FAST=1: validated T5_planar (IQ4 GDP K/V/Q + IQ4 head+rescore1024)
+  QuantMode quant_gdp{QuantMode::Q8_0};
+  QuantMode quant_gdp_k{QuantMode::Q8_0};
+  QuantMode quant_gdp_v{QuantMode::Q8_0};
+  QuantMode quant_gdp_q{QuantMode::Q8_0};
+  QuantMode quant_gdp_og{QuantMode::Q8_0}; // wo + wg
+  QuantMode quant_attn{QuantMode::Q8_0};
+  QuantMode quant_dense{QuantMode::Q8_0};  // dense FFN
+  QuantMode quant_shexp{QuantMode::Q8_0};  // shared expert up/down
+  QuantMode quant_latent{QuantMode::Q8_0}; // MoE latent down/up (can be kept BF16 separately!)
+  QuantMode quant_lmhead{QuantMode::Q8_0};
+  QuantMode quant_router{QuantMode::NATIVE}; // ffn_gate_inp (F32 native, or BF16/Q8_0)
+  int       head_rescore_k{0};   // >0 (e.g. 1024): exact BF16 rescore of top-K lm_head candidates!
+  bool      draft_q4_head{true}; // keep PlanarIq4Nl lm_head copy for fast MTP draft prediction (0 KL impact)
+  bool      overlap_moe{true};   // run routed-MoE on 2nd HIP stream concurrently with GDP/MQA mixer (n<=4)
+  int       device_id{0};
+  std::string mmproj_path;       // optional path to mmproj-NemoChonk-Nano-*-BF16.gguf for Pixtral vision
+};
+
+enum class ProfPhase : int {
+  EMBED_HC = 0,
+  GDP_PROJ,
+  GDP_CONV,
+  GDP_STEP,
+  GDP_GATE_NORM,
+  MQA_PROJ,
+  DSA_IDX_PROJ,
+  DSA_IDX_SCORE,
+  DSA_TOPK,
+  MQA_ATTN,
+  DENSE_FFN,
+  MOE_ROUTER_LATENT,
+  MOE_EXPERTS_UP,
+  MOE_EXPERTS_DOWN,
+  MOE_SHEXP,
+  LM_HEAD,
+  MTP_DRAFT,
+  MTP_ROLLBACK,
+  MEMCPY_OTHER,
+  COUNT
+};
+
+class NemoEngine {
+ public:
+  NemoEngine() = default;
+  ~NemoEngine();
+  NemoEngine(const NemoEngine&) = delete;
+  NemoEngine& operator=(const NemoEngine&) = delete;
+
+  bool Load(const std::string& gguf_path, const EngineOptions& opts, std::string* err = nullptr);
+  void Unload();
+
+  const NemoConfig& Config() const { return cfg_; }
+  int Position() const { return pos_; }
+  bool HasMtp() const { return cfg_.n_layer_nextn > 0; }
+  bool HasVision() const { return vision_.IsLoaded(); }
+  const VisionConfig& VisionCfg() const { return vision_.Config(); }
+  size_t WeightBytesGpu() const { return weight_bytes_gpu_; }
+
+  // Encode image bytes (or return cached content-addressed img_id + n_vis_tokens)
+  bool EncodeOrGetImage(uint64_t hash_lo, uint64_t hash_hi,
+                        const uint8_t* bytes, size_t nbytes,
+                        int32_t* out_img_id, int32_t* out_n_vis,
+                        int32_t* out_w, int32_t* out_h,
+                        std::string* err = nullptr);
+
+  void Reset();
+  // Prefill / synchronize prompt tokens (reuses matching prefix automatically!)
+  bool SyncPrompt(const std::vector<int32_t>& ids, double* out_us = nullptr);
+  // Append single forced token (EVAL)
+  bool EvalToken(int32_t tok);
+  // Greedy decode up to max_tokens (uses MTP if draft_depth > 0 && HasMtp())
+  StepStats DecodeGreedy(int max_tokens, int draft_depth_override = -1);
+  // Single verify cycle (1..depth+1 tokens) for low-latency streaming with exact speculative sampling!
+  StepStats DecodeCycle(int max_tokens_left, int draft_depth_override, const SampleParams& sp);
+  // Copy current logits[vocab] to host
+  bool CopyLogits(std::vector<float>& out);
+  int32_t ArgmaxCurrentLogits();
+
+  // Host prefix snapshots (SAVE / LOAD / DROP)
+  size_t SaveSnapshot(int slot_id);
+  bool LoadSnapshot(int slot_id);
+  void DropSnapshot(int slot_id);
+
+  // Lifetime counters
+  uint64_t TotalCycles() const { return total_cycles_; }
+  uint64_t TotalDrafted() const { return total_drafted_; }
+  uint64_t TotalAccepted() const { return total_accepted_; }
+
+ private:
+  void RunLinear(const DevTensor& w, const float* x_f32, const BlockQ8_1* x_q8,
+                 float* out_f32, int n_tokens, bool apply_act = false,
+                 const PlanarActQ8* x_pq8 = nullptr);
+  void RunLinearOn(hipStream_t s, hipblasHandle_t blas,
+                   BlockQ8_1* q8_scratch, const PlanarActQ8& pq8_scratch,
+                   uint16_t* bf16_w, uint16_t* bf16_x,
+                   const DevTensor& w, const float* x_f32, const BlockQ8_1* x_q8,
+                   const PlanarActQ8* x_pq8,
+                   float* out_f32, int n_tokens, bool apply_act = false);
+  void RunLmHead(const float* h_f32, const BlockQ8_1* h_q8, const PlanarActQ8* h_pq8,
+                 int n_tokens, float* out_logits);
+  void RunRoutedMoe(const DevLayer& l, const float* routed, const BlockQ8_1* routed_q8,
+                    const PlanarActQ8* routed_pq8,
+                    float* out_moe, int n_tokens, hipStream_t s, bool profile_phases);
+  void RunSharedExpert(const DevLayer& l, const float* x_ffn, const BlockQ8_1* x_ffn_q8,
+                       const PlanarActQ8* x_ffn_pq8,
+                       float* out_shexp, int n_tokens);
+  void RunMoeBlock(const DevLayer& l, const float* x_ffn, const BlockQ8_1* x_ffn_q8,
+                   const PlanarActQ8* x_ffn_pq8,
+                   const float* routed, const BlockQ8_1* routed_q8,
+                   const PlanarActQ8* routed_pq8,
+                   float* out_moe, int n_tokens);
+  void RunMqaDsaBlock(const DevLayer& l, const float* x, const BlockQ8_1* x_q8,
+                      const PlanarActQ8* x_pq8, float* out,
+                      int n_tokens, int pos_start);
+  void RunGdpBlock(const DevLayer& l, const float* x, const BlockQ8_1* x_q8,
+                   const PlanarActQ8* x_pq8, float* out,
+                   int n_tokens, bool save_rb_slots);
+  void OverlayVisionEmbeddings(const int32_t* ids_host, int n_tokens, float* out_x_dev);
+  void ForwardTrunkChunkDev(const int32_t* d_ids, int n_tokens, int pos_start,
+                            bool compute_logits, int logits_token_idx,
+                            bool save_rb_slots = false, bool embeds_ready = false);
+  void ForwardTrunkChunk(const int32_t* ids_host, int n_tokens, int pos_start,
+                         bool compute_logits, int logits_token_idx, bool save_rb_slots = false);
+  void ForwardMtpBatch(const int32_t* next_ids_host, const float* h_prev_dev,
+                       int n_tokens, int pos_start,
+                       float* h_next_dev, bool compute_draft_tok, int32_t* out_draft_tok_host);
+  void ForwardMtpStepDev(const int32_t* d_tok_in, const float* h_prev_dev, int pos,
+                         float* h_next_dev, int32_t* d_tok_out);
+  void ForwardMtpStep(int32_t tok, const float* h_prev_dev, int pos,
+                      float* h_next_dev, int32_t* out_draft_tok_host);
+
+  void SaveGdpSlot(int slot);     // 0..3 zero-replay rollback ring
+  void RestoreGdpSlot(int slot);
+
+  EngineOptions opts_;
+  NemoConfig cfg_;
+  hipStream_t stream_{nullptr};
+  hipblasHandle_t blas_{nullptr};
+  // Secondary stream for concurrent shortcut Routed-MoE overlap (TOBU_NEMO_OVERLAP_MOE=1)
+  hipStream_t moe_stream_{nullptr};
+  hipblasHandle_t blas_moe_{nullptr};
+  hipEvent_t ev_moe_start_{nullptr};
+  hipEvent_t ev_moe_done_{nullptr};
+
+  // GPU weights
+  std::vector<void*> owned_allocs_;
+  size_t weight_bytes_gpu_{0};
+  DevTensor tok_embd_, output_, output_bf16_, output_draft_q4_, output_norm_, hc_head_read_;
+  std::vector<DevLayer> layers_;
+
+  // Per-layer GPU state
+  // 32 GDP layers: state[h=24, v=64, d=128] F32 + conv[3, C=16896] F32
+  std::vector<float*> gdp_state_;
+  std::vector<float*> gdp_conv_;
+  // 4-slot GDP/conv rollback ring for zero-replay MTP recovery (4 * 30.5 MiB = 122 MiB)
+  static constexpr int kRollbackSlots = 4;
+  float* rb_gdp_all_{nullptr};
+  float* rb_conv_all_{nullptr};
+  size_t gdp_layer_elems_{0};
+  size_t conv_layer_elems_{0};
+  // Saved trunk hidden state from previous token (for MTP blk.40 KV catch-up)
+  float* d_h_prev_chunk_{nullptr};  // [B, 3072]
+  bool   has_prev_h_{false};
+
+  // 9 Attention layers (8 trunk + 1 MTP): FP16 KV + FP16 indexer K
+  std::vector<uint16_t*> kv_k_;
+  std::vector<uint16_t*> kv_v_;
+  std::vector<uint16_t*> idx_k_;
+
+  // Reusable GPU activation scratch (sized for opts_.max_batch)
+  int32_t*  d_tok_ids_{nullptr};
+  int32_t*  d_vis_rows_{nullptr};
+  int32_t*  d_verify_ids_{nullptr}; // [4] GPU-resident MTP draft+verify token IDs (zero draft sync!)
+  float*    d_streams_{nullptr};    // [B, 3, 3072]
+  float*    d_x_{nullptr};          // [B, 3072]
+  float*    d_shortcut_{nullptr};   // [B, 3072]
+  float*    d_cur_{nullptr};        // [B, 3072]
+  float*    d_buf_a_{nullptr};      // [B, max(16896, 12288)]
+  float*    d_buf_b_{nullptr};      // [B, max(16896, 12288)]
+  float*    d_q_{nullptr};          // [B, 4096]
+  float*    d_k_{nullptr};          // [B, 9216]
+  float*    d_v_{nullptr};          // [B, 4608]
+  float*    d_gate_{nullptr};       // [B, 1536]
+  float*    d_alpha_{nullptr};      // [B, 24]
+  float*    d_beta_{nullptr};       // [B, 72]
+  float*    d_idx_q_{nullptr};      // [B, 512]
+  float*    d_idx_k_{nullptr};      // [B, 128]
+  float*    d_idx_w_{nullptr};      // [B, 4]
+  DsaStreamScratch dsa_sc_{};       // Fixed 24 MiB streaming DSA indexer+TopK scratch (any ctx up to 1M!)
+  int32_t*  d_idx_topk_{nullptr};   // [B, 2048]
+  float*    d_router_logits_{nullptr}; // [B, 512]
+  int32_t*  d_exp_ids_{nullptr};    // [B, 10]
+  float*    d_exp_w_{nullptr};      // [B, 10]
+  float*    d_lat_{nullptr};        // [B, 768]
+  float*    d_moe_h_{nullptr};      // [B, 10, 4096]
+  float*    d_moe_out_{nullptr};    // [B, 3072]
+  float*    d_h_last_{nullptr};     // [3072]
+  float*    d_h_mtp_{nullptr};      // [3072]
+  float*    d_concat_{nullptr};     // [6144]
+  float*    d_logits_{nullptr};     // [vocab]
+  float*    d_logits_batch_{nullptr};// [4 * vocab] for batched multi-column MTP lm_head!
+  int32_t*  d_head_topk_{nullptr};  // [4 * head_rescore_k] for 4-bit head + BF16 rescore!
+  float*    d_argmax_vals_{nullptr};// [64]
+  int32_t*  d_argmax_ids_{nullptr}; // [64]
+  int32_t*  d_argmax_{nullptr};     // [4]
+  float*    d_mqa_splitk_{nullptr}; // [4 * 16 * 32 * 258] (~2.1 MB) Split-K MQA FlashDecoding scratch
+  BlockQ8_1* d_x_q8_{nullptr};      // [B, max(12288, 10*4096)/32]
+  BlockQ8_1* d_shortcut_q8_{nullptr};// [B, E/32] fused pre-MoE Q8_1
+  BlockQ8_1* d_x_q8_moe_{nullptr};  // [B, (10*4096)/32] dedicated moe_stream_ Q8_1 scratch
+  PlanarActQ8 d_x_pq8_{};           // [B, max(12288, 10*4096)] planar dynamic Q8 activations!
+  PlanarActQ8 d_shortcut_pq8_{};    // [B, E] fused pre-MoE planar Q8
+  PlanarActQ8 d_x_pq8_moe_{};       // [B, 10*4096] dedicated moe_stream_ planar Q8 scratch
+  bool        has_legacy_q8_1_{false}; // true iff any tensor uses IQ4_NL or Q6_K
+  float*     d_moe_norm_{nullptr};  // [B, 768] dedicated moe_stream_ routed_norm buffer
+  uint16_t*  d_bf16_w_{nullptr};    // [12288 * 3072] (~72 MiB) for hipBLAS prefill
+  uint16_t*  d_bf16_x_{nullptr};    // [B * 12288]
+  uint16_t*  d_bf16_w_moe_{nullptr};// [3072 * 3072] dedicated moe_stream_ BF16 weight scratch
+  uint16_t*  d_bf16_x_moe_{nullptr};// [B * 3072] dedicated moe_stream_ BF16 act scratch
+  MoeGroupedScratch moe_sc_{};      // Grouped-Expert iu8 WMMA MoE scratch (~80 MB @ B=2048)
+
+  // Sequence state
+  int pos_{0};
+  std::vector<int32_t> tokens_;
+  size_t turn_gen_start_{0};
+  bool has_logits_{false};
+  bool has_cached_sampled_{false};
+  int32_t cached_sampled_tok_{0};
+  std::mt19937_64 rng_{0x9E3779B97F4A7C15ULL};
+  std::vector<float> host_logits_buf_;
+  std::unordered_map<int, SlotSnapshot> snapshots_;
+
+  // Native Pixtral vision encoder + content-addressed image embedding cache (LRU up to 32 images)
+  struct CachedImage {
+    int32_t img_id{0};
+    int32_t n_vis{0};
+    int32_t w_t{0};
+    int32_t h_t{0};
+    uint64_t last_use{0};
+    std::vector<uint16_t> embd_bf16;  // [n_vis * n_embd]
+  };
+  NemoVisionEncoder vision_;
+  std::unordered_map<int32_t, CachedImage> vis_by_id_;
+  std::unordered_map<std::string, int32_t> vis_hash_to_id_;
+  int32_t next_vis_id_{1};
+  uint64_t vis_use_seq_{0};
+
+  uint64_t total_cycles_{0};
+  uint64_t total_drafted_{0};
+  uint64_t total_accepted_{0};
+
+  // Opt-in HIP-event per-phase profiler (TOBU_NEMO_PROFILE=1)
+  struct ProfSpan {
+    hipEvent_t start{nullptr};
+    hipEvent_t stop{nullptr};
+    ProfPhase  phase{ProfPhase::COUNT};
+    int        mode{0};  // 0=prefill, 1=decode
+  };
+  static constexpr int kProfCap = 4096;
+  static constexpr int kProfPhases = static_cast<int>(ProfPhase::COUNT);
+  bool prof_enabled_{false};
+  int  prof_mode_{0};
+  int  prof_depth_{0};
+  int  prof_count_{0};
+  std::vector<ProfSpan> prof_spans_;
+  double   prof_ms_[2][kProfPhases]{};
+  uint64_t prof_calls_[2][kProfPhases]{};
+  double   prof_wall_ms_[2]{};
+  uint64_t prof_tokens_[2]{};
+
+  void ProfInit();
+  void ProfDestroy();
+  void ProfFlush();
+  void ProfDump(const char* tag, int mode, int n_tok, double wall_ms,
+                const double prev_ms[kProfPhases], const uint64_t prev_calls[kProfPhases]);
+  int  ProfBegin(ProfPhase p);
+  void ProfEnd(int idx);
+
+  struct ProfScope {
+    NemoEngine* eng;
+    int idx;
+    ProfScope(NemoEngine* e, ProfPhase p) : eng(e), idx(e->ProfBegin(p)) {}
+    ~ProfScope() { eng->ProfEnd(idx); }
+  };
+};
+
+}  // namespace tobu::nemo

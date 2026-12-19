@@ -1,0 +1,293 @@
+// tobu-nemochonk: HIP kernel declarations for Mistral 5 Nano (gfx1151).
+#pragma once
+
+#include <hip/hip_runtime.h>
+#include <hipblas/hipblas.h>
+#include <cstdint>
+
+#include "quant.hpp"
+
+namespace tobu::nemo {
+
+// Planar Q8 weight tensor (16B-aligned int8 + ROW_GAP + pre-swizzled BF16 scales for 22+ TOPS WMMA & coalesced GEMV!)
+struct PlanarQ8 {
+  int8_t*   w{nullptr};   // [rows, stride] (stride = cols + 128)
+  uint16_t* sc{nullptr};  // [rows/32, cols/32, 32] BF16 scales, slot_of(r) = (r&1)*16 + (r>>1)
+  int       stride{0};
+};
+
+// Planar IQ4_NL weight tensor (16B-aligned packed 4-bit nibbles + ROW_GAP + pre-swizzled BF16 scales!)
+struct PlanarIq4Nl {
+  uint8_t*  w{nullptr};   // [rows, stride] (stride = cols/2 + 128; lo=0..15, hi=16..31)
+  uint16_t* sc{nullptr};  // [rows/32, cols/32, 32] BF16 scales, slot_of(r)
+  int       stride{0};
+};
+
+// Planar MXFP4 expert weight tensor (16B-aligned packed nibbles + pre-swizzled UE8M0 scales, 0 re-quant!)
+struct PlanarMxfp4 {
+  uint8_t* w{nullptr};    // [E * rows, stride] (stride = cols/2 + row_gap)
+  uint8_t* sc{nullptr};   // [E, rows/32, cols/32, 32] UE8M0 scales, slot_of(r)
+  int      stride{0};
+};
+
+// Planar dynamic Q8 activation buffer (16B-aligned int8 + FP32 scales)
+struct PlanarActQ8 {
+  int8_t* i8{nullptr};    // [N, K]
+  float*  sc{nullptr};    // [N, K/32]
+};
+
+// Load-time GPU repack: BF16 [rows, cols] -> Q8_0 / PlanarQ8 / Q6_K / IQ4_NL; BlockMxfp4 -> PlanarMxfp4
+void LaunchRepackBf16ToQ8_0(const uint16_t* src_bf16, BlockQ8_0* dst_q8,
+                            int rows, int cols, hipStream_t stream);
+void LaunchRepackBf16ToPlanarQ8(const uint16_t* src_bf16, const PlanarQ8& dst,
+                                int rows, int cols, hipStream_t stream);
+void LaunchRepackBf16ToPlanarIq4(const uint16_t* src_bf16, const PlanarIq4Nl& dst,
+                                 int rows, int cols, hipStream_t stream);
+void LaunchRepackMxfp4ToPlanar(const BlockMxfp4* src, const PlanarMxfp4& dst,
+                               int n_experts, int rows, int cols, hipStream_t stream);
+void LaunchRepackBf16ToQ6_K(const uint16_t* src_bf16, BlockQ6_K* dst_q6,
+                            int rows, int cols, hipStream_t stream);
+void LaunchRepackBf16ToIq4Nl(const uint16_t* src_bf16, BlockIq4Nl* dst_q4,
+                             int rows, int cols, hipStream_t stream);
+void LaunchRepackF32ToBf16(const float* src_f32, uint16_t* dst_bf16,
+                           int rows, int cols, hipStream_t stream);
+
+void LaunchQuantizePlanarQ8(const float* x, const PlanarActQ8& out, int n_tokens, int K, hipStream_t stream);
+
+void LaunchLinearPlanarQ8(const PlanarQ8& W, const PlanarActQ8& X, float* out_f32,
+                          int M, int N, int K, hipStream_t stream,
+                          bool apply_act = false, float relu_clamp = 16.0f);
+
+void LaunchLinearPlanarIq4(const PlanarIq4Nl& W, const PlanarActQ8& X, float* out_f32,
+                           int M, int N, int K, hipStream_t stream,
+                           bool apply_act = false, float relu_clamp = 16.0f);
+
+void LaunchHcReadRmsNormDualQ8(const float* streams, const float* w_read, const float* norm,
+                               float* out_f32, const PlanarActQ8& out_pq8, BlockQ8_1* out_q8_opt,
+                               int n_tokens, int n_embd, float eps, hipStream_t stream);
+
+void LaunchHcReadRmsNormDualPair(const float* streams,
+                                 const float* w_read_a, const float* norm_a,
+                                 float* out_a_f32, const PlanarActQ8& out_a_pq8, BlockQ8_1* out_a_q8_opt,
+                                 const float* w_read_b, const float* norm_b,
+                                 float* out_b_f32, const PlanarActQ8& out_b_pq8, BlockQ8_1* out_b_q8_opt,
+                                 int n_tokens, int n_embd, float eps, hipStream_t stream);
+
+void LaunchHcMixWriteReadDualQ8(float* streams,
+                                const float* mix, const float* w_write, const float* update,
+                                const float* w_read, const float* norm,
+                                float* out_f32, const PlanarActQ8& out_pq8, BlockQ8_1* out_q8_opt,
+                                int n_tokens, int n_embd, float eps, hipStream_t stream);
+
+void LaunchHcMixWriteReadDualPair(float* streams,
+                                  const float* mix, const float* w_write, const float* update,
+                                  const float* w_read_a, const float* norm_a,
+                                  float* out_a_f32, const PlanarActQ8& out_a_pq8, BlockQ8_1* out_a_q8_opt,
+                                  const float* w_read_b, const float* norm_b,
+                                  float* out_b_f32, const PlanarActQ8& out_b_pq8, BlockQ8_1* out_b_q8_opt,
+                                  int n_tokens, int n_embd, float eps, hipStream_t stream);
+
+void LaunchLinearBf16PairHipblas(hipblasHandle_t blas,
+                                 const uint16_t* Wa, const uint16_t* Wb,
+                                 const float* X_f32, uint16_t* scratch_bf16_x,
+                                 float* out_a, float* out_b,
+                                 int Ma, int Mb, int N, int K, hipStream_t stream);
+
+// Embedding lookup (BF16 / Q8_0 / F32) -> F32 [n_tokens, n_embd]
+void LaunchEmbedLookup(const void* embd, GgmlType type, const int32_t* token_ids,
+                       float* out, int n_tokens, int n_embd, hipStream_t stream);
+
+void LaunchScatterBf16RowsToF32(const uint16_t* src_bf16, const int32_t* dst_rows,
+                                float* out_f32, int n_rows, int n_embd, hipStream_t stream);
+
+// Replicate x [n_tokens, n_embd] -> streams [n_tokens, 3, n_embd]
+void LaunchInitStreams3(const float* x, float* streams, int n_tokens, int n_embd,
+                        hipStream_t stream);
+
+// Fused 3-stream HC read + RMSNorm: out[t, j] = RMSNorm(sum_r w[r]*streams[t, r, j], norm[j], eps)
+void LaunchHcReadRmsNorm(const float* streams, const float* w_read, const float* norm,
+                         float* out, int n_tokens, int n_embd, float eps, hipStream_t stream);
+
+// Fused 3-stream HC read + RMSNorm + Q8_1 quantization (saves 112+ kernel launches/token!)
+void LaunchHcReadRmsNormQ8_1(const float* streams, const float* w_read, const float* norm,
+                             float* out_f32, BlockQ8_1* out_q8, int n_tokens, int n_embd, float eps,
+                             hipStream_t stream);
+
+// Fused 3-stream HC mix + write (in-place on streams[t, 3, n_embd]):
+// new_s[r] = sum_c mix[r*3 + c] * s[c] + w_write[r] * update
+void LaunchHcMixWrite(float* streams, const float* mix, const float* w_write,
+                      const float* update, int n_tokens, int n_embd, hipStream_t stream);
+
+// Standard RMSNorm / LayerNorm / Residual / Activation / Concat / Argmax
+void LaunchRmsNorm(const float* x, const float* w, float* out,
+                   int n_tokens, int dim, float eps, hipStream_t stream);
+
+void LaunchLayerNorm(const float* x, const float* w, const float* b, float* out,
+                     int n_tokens, int dim, float eps, hipStream_t stream);
+
+void LaunchReluTanhSqrInplace(float* x, int n_elems, float limit, hipStream_t stream);
+
+void LaunchAddInplace(float* dst, const float* src, int n_elems, hipStream_t stream);
+
+void LaunchConcat2(const float* a, const float* b, float* out,
+                   int n_tokens, int dim_a, int dim_b, hipStream_t stream);
+
+void LaunchArgmax(const float* logits, float* tmp_vals, int32_t* tmp_ids,
+                  int32_t* out_id, int vocab, hipStream_t stream);
+
+// Quantize F32 [n_tokens, K] -> BlockQ8_1 [n_tokens, K/32]
+void LaunchQuantizeQ8_1(const float* x, BlockQ8_1* out, int n_tokens, int K, hipStream_t stream);
+
+// Dequantize Q8_0 / Q6_K / IQ4_NL -> BF16 [M, K] (for hipBLAS prefill GEMM)
+void LaunchDequantQ8_0ToBf16(const BlockQ8_0* src, uint16_t* dst_bf16,
+                             int M, int K, hipStream_t stream);
+void LaunchDequantQ6_KToBf16(const BlockQ6_K* src, uint16_t* dst_bf16,
+                             int M, int K, hipStream_t stream);
+void LaunchDequantIq4NlToBf16(const BlockIq4Nl* src, uint16_t* dst_bf16,
+                              int M, int K, hipStream_t stream);
+
+// Selective BF16 lm_head rescore for top-K candidate token rows (4-bit head + exact BF16 rescore!)
+void LaunchLmHeadRescoreBf16(const uint16_t* w_bf16, const float* x_f32,
+                             const int32_t* topk_ids, float* logits_inout,
+                             int n_tokens, int top_k, int vocab, int K, hipStream_t stream);
+
+// F32 -> BF16 / BF16 -> F32 conversions for hipBLAS GEMM
+void LaunchF32ToBf16(const float* src, uint16_t* dst, int n_elems, hipStream_t stream);
+
+// Linear projection: out[N, M] = X[N, K] * W[M, K]^T (optional fused relu_tanh_sqr on WMMA prefill!)
+void LaunchLinear(hipblasHandle_t blas,
+                  const void* W, GgmlType w_type,
+                  const float* X_f32, const BlockQ8_1* X_q8_opt,
+                  float* out_f32,
+                  uint16_t* scratch_bf16_w, uint16_t* scratch_bf16_x,
+                  int M, int N, int K, hipStream_t stream,
+                  bool apply_act = false, float relu_clamp = 16.0f);
+
+// GDP: causal depthwise conv1d (kernel=4) + SiLU, updates rolling conv_state[3, C]
+// Optional rb_conv_out (stride rb_conv_stride): saves post-token conv state for t=0..n_tokens-2 (zero-replay MTP!)
+void LaunchGdpConv1dSilu(const float* q_in, const float* k_in, const float* v_in,
+                         float* conv_state, const float* conv_w, float* out_mixed,
+                         int n_tokens, int h, int d, int v, int r, hipStream_t stream,
+                         float* rb_conv_out = nullptr, size_t rb_conv_stride = 0);
+
+// GDP: fused 3-Householder rectangular state update (S[h=24, v=64, d=128]) in VGPR registers!
+// Optional rb_state_out (stride rb_state_stride): saves post-token GDP state for t=0..n_tokens-2 (zero-replay MTP!)
+void LaunchGdpStepR3(const float* mixed, const float* alpha_raw, const float* beta_raw,
+                     const float* ssm_a, const float* ssm_dt_b, float decay_min,
+                     float* state, float* out_gdp,
+                     int n_tokens, int h, int d, int v, int r, hipStream_t stream,
+                     float* rb_state_out = nullptr, size_t rb_state_stride = 0);
+
+// GDP: out = RMSNorm_per_head(gdp_out * silu(gate), v_dim=64, eps) * ssm_norm
+void LaunchGdpGateRmsNorm(const float* gdp_out, const float* gate, const float* ssm_norm,
+                          float* out, int n_tokens, int h, int v, float eps, hipStream_t stream);
+
+// MQA + DSA KV/Indexer cache append (FP16 storage)
+void LaunchKvAppend(const float* k_in, const float* v_in, const float* idx_k_in,
+                    uint16_t* k_cache, uint16_t* v_cache, uint16_t* idx_k_cache,
+                    int n_tokens, int pos_start, int head_dim, int idx_dim, hipStream_t stream);
+
+// DSA Lightning Indexer scoring: scores[t, ik] = sum_h max(dot(q[t,h], k[ik]), 0) * w[t,h] * scale (causal masked)
+void LaunchLightningIndexer(const float* idx_q, const uint16_t* idx_k_cache, const float* idx_w,
+                            float* scores, int n_tokens, int pos_start, int n_kv,
+                            int n_heads, int idx_dim, float w_scale, hipStream_t stream);
+
+// Top-K selection per query row (top_k = 2048) -> int32 indices [n_tokens, top_k]
+void LaunchTopKSelect(const float* scores, int32_t* out_idx,
+                      int n_tokens, int n_kv, int top_k, hipStream_t stream);
+
+// Blockwise Streaming DSA Indexer + Top-K (24 MiB fixed scratch for ANY context up to 1M!)
+struct DsaStreamScratch {
+  static constexpr int kQBlk      = 256;
+  static constexpr int kScoresCap = 256 * 16384; // 4,194,304 floats = 16 MiB (fits in 32 MiB Infinity Cache)
+  float*   scores{nullptr};                      // [kScoresCap]
+  float*   keep_scores[2]{nullptr, nullptr};     // 2 * [kQBlk * top_k]
+  int32_t* keep_ids[2]{nullptr, nullptr};        // 2 * [kQBlk * top_k]
+};
+
+void LaunchStreamingDsaTopK(const float* idx_q, const uint16_t* idx_k_cache, const float* idx_w,
+                            const DsaStreamScratch& sc, int32_t* out_topk,
+                            int n_tokens, int pos_start, int n_kv, int top_k,
+                            int n_heads, int idx_dim, float w_scale, hipStream_t stream);
+
+// MQA NoPE FlashAttention (n_heads=16, n_kv_heads=1, head_dim=256), dense or sparse (topk_idx != nullptr)
+void LaunchMqaAttention(const float* q, const uint16_t* k_cache, const uint16_t* v_cache,
+                        const int32_t* topk_idx, float* out, float* splitk_buf,
+                        int n_tokens, int pos_start, int n_kv, int top_k,
+                        int n_heads, int head_dim, hipStream_t stream);
+
+// MoE Router: sigmoid(logits) [+ score bias] -> top-10 -> normalized * scale (3.16)
+void LaunchMoeRouteTopK(const float* logits, const float* bias, bool bias_on_logits,
+                        float w_scale, bool norm_w,
+                        int32_t* out_ids, float* out_weights,
+                        int n_tokens, int n_experts, int k_used, hipStream_t stream);
+
+// Fused Latent MXFP4 MoE up-projection + tanh-clamped relu^2 (limit=16.0):
+// out[t, s, ff] = act(lat[t] @ w_up_exps[ids[t,s]]^T)
+void LaunchMoeMxfp4UpAct(const BlockQ8_1* lat_q8, const BlockMxfp4* w_up_exps,
+                         const int32_t* ids, float* out_h,
+                         int n_tokens, int k_used, int ff_dim, int lat_dim,
+                         float relu_clamp, hipStream_t stream);
+
+// Fused Latent MXFP4 MoE down-projection + weighted reduction over top-K experts:
+// out_lat[t, lat_dim] = sum_s weights[t, s] * (h_q8[t, s] @ w_down_exps[ids[t,s]]^T)
+void LaunchMoeMxfp4DownReduce(const BlockQ8_1* h_q8, const BlockMxfp4* w_down_exps,
+                              const int32_t* ids, const float* weights, float* out_lat,
+                              int n_tokens, int k_used, int lat_dim, int ff_dim,
+                              hipStream_t stream);
+
+// Grouped-Expert MXFP4 iu8 WMMA MoE Prefill (Planar MXFP4 + PlanarActQ8, EBM=256, BN=64, BK=64!)
+struct MoeGroupedScratch {
+  int32_t*    exp_cnt{nullptr};        // [512]
+  int32_t*    exp_off{nullptr};        // [512]
+  int32_t*    exp_cur{nullptr};        // [512]
+  int32_t*    tile_exp{nullptr};       // [max_tiles]
+  int32_t*    tile_off{nullptr};       // [max_tiles]
+  int32_t*    tile_cnt{nullptr};       // [max_tiles]
+  int32_t*    total_tiles{nullptr};    // [1]
+  int32_t*    unsort_pos{nullptr};     // [B * k_used]
+  BlockQ8_1*  sorted_lat_q8{nullptr};  // [B * k_used * (lat_dim / 32)] (legacy fallback)
+  PlanarActQ8 sorted_lat_pq8{};        // [B * k_used, lat_dim] planar int8 + fp32 scales
+  PlanarActQ8 sorted_h_pq8{};          // [B * k_used, 4096] fused up-proj ACT+requant output!
+  float*      sorted_lat_out{nullptr}; // [B * k_used * lat_dim]
+};
+
+void LaunchMoePlanarUpAct(const PlanarActQ8& lat, const PlanarMxfp4& w_up_exps,
+                          const int32_t* ids, float* out_h,
+                          int n_tokens, int k_used, int ff_dim, int lat_dim,
+                          float relu_clamp, hipStream_t stream);
+
+void LaunchMoePlanarDownReduce(const PlanarActQ8& h, const PlanarMxfp4& w_down_exps,
+                               const int32_t* ids, const float* weights, float* out_lat,
+                               int n_tokens, int k_used, int lat_dim, int ff_dim,
+                               hipStream_t stream);
+
+void LaunchMoeGroupedPreparePlanar(const int32_t* ids, const PlanarActQ8& lat,
+                                   const MoeGroupedScratch& sc,
+                                   int n_tokens, int k_used, int n_experts, int lat_dim,
+                                   hipStream_t stream);
+
+void LaunchMoeGroupedPlanarMxfp4Wmma(const PlanarActQ8& x_sorted, const PlanarMxfp4& w_exps,
+                                     const MoeGroupedScratch& sc,
+                                     float* out_sorted, const PlanarActQ8* out_sorted_pq8,
+                                     int n_tokens, int k_used, int n_experts,
+                                     int M, int K, bool apply_act, float relu_clamp,
+                                     hipStream_t stream);
+
+void LaunchMoeGroupedPrepare(const int32_t* ids, const BlockQ8_1* lat_q8,
+                             const MoeGroupedScratch& sc,
+                             int n_tokens, int k_used, int n_experts, int lat_dim,
+                             hipStream_t stream);
+
+void LaunchMoeGroupedMxfp4Wmma(const BlockQ8_1* x_sorted_q8, const BlockMxfp4* w_exps,
+                               const MoeGroupedScratch& sc,
+                               float* out_sorted, BlockQ8_1* out_sorted_q8,
+                               int n_tokens, int k_used, int n_experts,
+                               int M, int K, bool apply_act, float relu_clamp,
+                               hipStream_t stream);
+
+void LaunchMoeGroupedReduce(const float* sorted_lat_out, const int32_t* unsort_pos,
+                            const float* exp_weights, float* out_lat,
+                            int n_tokens, int k_used, int lat_dim, hipStream_t stream);
+
+}  // namespace tobu::nemo

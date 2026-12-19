@@ -153,10 +153,19 @@ if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
   else docker build -t "$IMAGE" "$H/docker"; fi
 fi
 
-# ---- engine binaries (engine/build.sh builds every target of this checkout: tobu-q4-35b and tobu-fnx) ---------------
+# ---- engine binaries (runs each selected engine's build script when --build or source-only) -------------------------
+BUILT_SCRIPTS=""
 if [ "$NEED_BUILD" = 1 ]; then
-  say "building ${ENGINES[*]} engine(s) from source (10–20 min)"
-  TOBU_IMAGE=$IMAGE "$H/engine/build.sh" "$H/engine/build"
+  for id in "${ENGINES[@]}"; do
+    load_ed "$id"
+    if [ "$BUILD" = 1 ] || [ "$ED_STATUS" = source-only ]; then
+      [ -n "$ED_BUILD" ] || die "$ED_MODEL_ID has no build script in manifest"
+      case " $BUILT_SCRIPTS " in *" $ED_BUILD "*) continue ;; esac
+      say "building $ED_MODEL_ID from source via $ED_BUILD"
+      TOBU_IMAGE=$IMAGE "$H/$ED_BUILD" "$H/engine/build"
+      BUILT_SCRIPTS="$BUILT_SCRIPTS $ED_BUILD"
+    fi
+  done
 fi
 for id in "${ENGINES[@]}"; do
   load_ed "$id"

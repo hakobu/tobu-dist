@@ -12,10 +12,10 @@ engines speak the same API (OpenAI **and** Anthropic Messages), so any client, i
 
 | model id | edition | boxes | status |
 |---|---|---|---|
-| `qwen4-35b-a3b` (default) | `qwen4-35b-a3b-gfx1151` | 1 | available (release v0.9.0) |
+| `qwen4-35b-a3b` (default) | `qwen4-35b-a3b-gfx1151` | 1 | available (release v0.10.0 / v0.9.3 kernels) |
+| `mistral5-nano` | `mistral5-nano-gfx1151` | 1 | available (release v0.10.0, Preview model) |
 | `qwen38-flash-next` | `qwen38-flash-next-gfx1151` | 1 | source-only (built from this checkout, target `tobu-fnx`) |
 | `deepseek-v4.1-flash-1214` | `deepseek-v41-flash-1214-gfx1151-tp2` | 2 (USB4) | coming soon |
-| `mistral5-nano` | `mistral5-nano-gfx1151` | 1 | coming soon |
 
 `./tobu engines` (or `./install.sh --list-engines`) prints this list from the registry.
 
@@ -69,7 +69,7 @@ The default must be `available`; `scripts/engines.py validate` enforces this and
 | `hardware.gpu_arch` | `gfx1151` |
 | `hardware.boxes`, `hardware.link` | number of Strix Halo boxes and how they are linked: `none` (1 box), `usb4`, `ethernet` |
 | `hardware.min_memory_gib`, `recommended_memory_gib`, `disk_gib` | warnings and the free-disk check of the installer |
-| `engine.runtime` | `tobu-server` (engine behind `server/server.py`, stdin/stdout protocol) or `native-openai` (engine brings its own HTTP server, e.g. DS41) |
+| `engine.runtime` | `tobu-server` (shared `server/server.py`, stdin/stdout protocol), `edition-server` (edition's own OpenAI+Anthropic server script `serve.server_script`, e.g. `mistral5-nano`), or `native-openai` (engine brings its own HTTP server, e.g. DS41) |
 | `engine.binary`, `engine.build`, `engine.release{repo,tag,asset,sha256}` | binary name, how to build it, pinned release asset (null if none) |
 | `weights.hf_repo`, `weights.revision`, `weights.model_dir` | Hugging Face repo, pinned 40-hex revision, folder under `~/models` |
 | `weights.files[]` | `{path, sha256, role, optional}`; role `model` (first shard, exactly one), `shard`, `mtp`, `dflash`, `mmproj`, `other`; `optional` names an install switch (`dflash` → `--no-dflash`, `vision` → `--no-vision`) |

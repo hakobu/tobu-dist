@@ -4,58 +4,76 @@
   "model_id": "mistral5-nano",
   "aliases": [
     "nemochonk-nano",
-    "tobu-nemochonk"
+    "tobu-nemochonk",
+    "nano"
   ],
-  "display_name": "Mistral 5 Nano (NemoChonk-Nano-95B-A7B, MXFP4, MTP)",
-  "status": "coming-soon",
-  "status_note": "Engine and OpenAI server still in development; publication waits for the open-source status of the MTP head. Nothing is downloadable from here yet.",
+  "display_name": "Mistral 5 Nano Preview (NemoChonk-Nano-95B-A7B, MXFP4, built-in MTP + Pixtral Vision)",
+  "status": "available",
   "license": {
     "engine": "Apache-2.0",
-    "weights": "TBD (license of the published checkpoint)",
-    "weights_url": null
+    "weights": "Mistral 5 Ecosystem Open-Weight License",
+    "weights_url": "https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF/blob/5b23cecc099385045e5a93341377e3996b42a536/LICENSE.md"
   },
   "hardware": {
     "gpu_arch": "gfx1151",
     "boxes": 1,
     "link": "none",
-    "min_memory_gib": null,
+    "min_memory_gib": 96,
     "recommended_memory_gib": 128,
-    "disk_gib": null
+    "disk_gib": 64
   },
   "engine": {
-    "runtime": "tobu-server",
-    "binary": "tobu-nemochonk",
-    "build": null,
-    "release": null
+    "runtime": "edition-server",
+    "binary": "tobu-mistral5-nano",
+    "build": "engines/mistral5-nano-gfx1151/build.sh",
+    "release": {
+      "repo": "hakobu/tobu-dist",
+      "tag": "v0.10.0",
+      "asset": "tobu-mistral5-nano",
+      "sha256": "96a59e12010f38350a3e3476586521d316d483afe9def64a5039de9aed6c35e6"
+    }
   },
   "weights": {
     "format": "gguf-mxfp4",
-    "hf_repo": null,
-    "revision": null,
-    "model_dir": "NemoChonk-Nano-95B-A7B-MXFP4",
-    "files": []
+    "hf_repo": "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+    "revision": "5b23cecc099385045e5a93341377e3996b42a536",
+    "model_dir": "NemoChonk-Nano-95B-A7B-Preview-MXFP4",
+    "files": [
+      {
+        "path": "NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
+        "sha256": "52fdf74c8b99e85edf99ba063331668c2001119cc6b1c3d505ac723499928115",
+        "role": "model"
+      },
+      {
+        "path": "mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf",
+        "sha256": "89b57b7d5c2a9b0085b7ea87cef42567d34dcf51c0918cce0d7f29bcd18fc4fd",
+        "role": "mmproj",
+        "optional": "vision"
+      }
+    ]
   },
   "serve": {
-    "server_engine": "nemochonk",
+    "server_script": "engines/mistral5-nano-gfx1151/server/nemo_server.py",
+    "server_engine": "mistral5-nano",
     "args": [],
     "port": 8080,
     "internal_port": 18083,
-    "docker_label": "tobu=nemochonk",
-    "max_len": 131072,
-    "slots": 4,
+    "docker_label": "tobu=mistral5-nano",
+    "max_len": 262144,
+    "slots": 1,
     "default_preset": "default",
     "presets": {
-      "default": null,
-      "fast": null
+      "default": "presets/default.env",
+      "fast": "presets/fast.env"
     }
   },
   "api": {
     "openai": true,
     "anthropic": true,
     "tools": true,
-    "vision": false,
-    "reasoning_effort": null,
+    "vision": "optional",
+    "reasoning_effort": ["low", "high", "max"],
     "prefix_cache": "ram",
-    "max_context": null
+    "max_context": 524288
   }
 }

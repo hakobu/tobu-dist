@@ -36,7 +36,13 @@ V090_FILES = [
     "mmproj-BF16.gguf db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e",
 ]
 V090_HF = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad"
-V090_BIN = "531375caf2cc4e09c96fcf02cbe510fec782f3a188e127f55ba6f3d0574291f6"
+V0100_Q4_BIN = "235246e4c94977ef7f2a47787c272abc1826739cf78e3735f225df7a1474f6be"
+V0100_NANO_BIN = "96a59e12010f38350a3e3476586521d316d483afe9def64a5039de9aed6c35e6"
+V0100_NANO_HF = "https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF/resolve/5b23cecc099385045e5a93341377e3996b42a536"
+V0100_NANO_FILES = [
+    "NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf 52fdf74c8b99e85edf99ba063331668c2001119cc6b1c3d505ac723499928115",
+    "mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf 89b57b7d5c2a9b0085b7ea87cef42567d34dcf51c0918cce0d7f29bcd18fc4fd",
+]
 
 
 def bash_eval(args: list[str], probe: str) -> str:
@@ -64,13 +70,22 @@ def main() -> int:
     files = bash_eval(["qwen4-35b-a3b"], 'printf "%s\\n" "${ED_FILES[@]}"').splitlines()
     check("qwen4 files without --with == v0.9.0 --no-dflash --no-vision", files == V090_FILES[:3], str(files))
     got = bash_eval(["qwen4-35b-a3b"], 'echo "$ED_HF_BASE|$ED_BIN_SHA256|$ED_TAG|$ED_BIN|$ED_SERVER_ENGINE|${ED_ARGS[*]}"')
-    check("qwen4 HF base, binary pin, tag, server args == v0.9.0",
-          got == f"{V090_HF}|{V090_BIN}|v0.9.0|tobu-q4-35b|q4-35b|--arm C", got)
+    check("qwen4 HF base, binary pin, tag, server args == v0.10.0 (v0.9.3 binary)",
+          got == f"{V090_HF}|{V0100_Q4_BIN}|v0.10.0|tobu-q4-35b|q4-35b|--arm C", got)
     got = bash_eval(["qwen4-35b-a3b"], 'echo "$ED_PORT $ED_MAX_LEN $ED_SLOTS $ED_LABEL $ED_MODEL_DIR"')
     check("qwen4 serve defaults == v0.9.0 serve.sh", got == "8080 131072 4 tobu=q4-35b Qwen4-35B-A3B-UD-Q4_K_XL", got)
     preset = dict(E.preset_lines(E.ENGINES / "qwen4-35b-a3b-gfx1151/presets/default.env"))
     check("qwen4 default preset has the 20 v0.9.0 engine defaults", len(preset) == 20 and
           preset.get("TOBU_FNX_DFLASH_MODE") == "auto" and preset.get("TOBU_LOOP_BRAKE") == "1", str(preset))
+
+    # Mistral 5 Nano edition checks
+    nfiles = bash_eval(["mistral5-nano", "--with", "vision"], 'printf "%s\\n" "${ED_FILES[@]}"').splitlines()
+    check("mistral5-nano files + sha256 (with vision)", nfiles == V0100_NANO_FILES, str(nfiles))
+    nfiles_novis = bash_eval(["mistral5-nano"], 'printf "%s\\n" "${ED_FILES[@]}"').splitlines()
+    check("mistral5-nano files without vision", nfiles_novis == V0100_NANO_FILES[:1], str(nfiles_novis))
+    ngot = bash_eval(["mistral5-nano"], 'echo "$ED_HF_BASE|$ED_BIN_SHA256|$ED_TAG|$ED_BIN|$ED_RUNTIME|$ED_SERVER_SCRIPT"')
+    check("mistral5-nano HF base, binary pin, tag, runtime",
+          ngot == f"{V0100_NANO_HF}|{V0100_NANO_BIN}|v0.10.0|tobu-mistral5-nano|edition-server|engines/mistral5-nano-gfx1151/server/nemo_server.py", ngot)
 
     for _, m in E.entries():
         if m["status"] == "coming-soon":

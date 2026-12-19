@@ -24,9 +24,9 @@
     "build": "engine/build.sh",
     "release": {
       "repo": "hakobu/tobu-dist",
-      "tag": "v0.9.0",
+      "tag": "v0.10.0",
       "asset": "tobu-q4-35b",
-      "sha256": "531375caf2cc4e09c96fcf02cbe510fec782f3a188e127f55ba6f3d0574291f6"
+      "sha256": "235246e4c94977ef7f2a47787c272abc1826739cf78e3735f225df7a1474f6be"
     }
   },
   "weights": {
@@ -52,6 +52,7 @@
     "default_preset": "default",
     "presets": {
       "default": "presets/default.env",
+      "fast": "presets/fast.env",
       "low-mem": "presets/low-mem.env"
     }
   },

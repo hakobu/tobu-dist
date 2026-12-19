@@ -92,6 +92,7 @@ def shell(name: str, with_opt: set[str], preset: str | None, root: Path = ENGINE
         "ED_BOXES": str(hw["boxes"]), "ED_LINK": hw["link"],
         "ED_MIN_MEM_GIB": str(hw.get("min_memory_gib") or 0), "ED_DISK_GIB": str(hw.get("disk_gib") or 0),
         "ED_RUNTIME": eng["runtime"], "ED_BIN": eng.get("binary") or "",
+        "ED_BUILD": eng.get("build") or "",
         "ED_REPO": rel.get("repo", ""), "ED_TAG": rel.get("tag", ""), "ED_ASSET": rel.get("asset", ""),
         "ED_BIN_SHA256": rel.get("sha256", ""),
         "ED_HF_REPO": w.get("hf_repo") or "", "ED_HF_BASE": hf_base,
@@ -99,7 +100,9 @@ def shell(name: str, with_opt: set[str], preset: str | None, root: Path = ENGINE
         "ED_MODEL_DIR": w["model_dir"],
         "ED_GGUF": by_role.get("model", ""), "ED_MTP": by_role.get("mtp", ""),
         "ED_DFLASH": by_role.get("dflash", ""), "ED_MMPROJ": by_role.get("mmproj", ""),
-        "ED_SERVER_ENGINE": s.get("server_engine") or "", "ED_PORT": str(s["port"]),
+        "ED_SERVER_ENGINE": s.get("server_engine") or "",
+        "ED_SERVER_SCRIPT": s.get("server_script") or "",
+        "ED_PORT": str(s["port"]),
         "ED_INTERNAL_PORT": str(s["internal_port"]), "ED_LABEL": s["docker_label"],
         "ED_MAX_LEN": str(s["max_len"]), "ED_SLOTS": str(s["slots"]),
         "ED_PRESET": pname, "ED_PRESET_FILE": str(ppath) if ppath else "",
@@ -168,8 +171,16 @@ def validate(root: Path = ENGINES) -> list[str]:
         # installable editions
         if hw.get("boxes") != 1:
             errs.append(f"{p}: install.sh handles single-box editions only")
-        if eng.get("runtime") != "tobu-server" or not s.get("server_engine"):
-            errs.append(f"{p}: installable editions need engine.runtime tobu-server and serve.server_engine")
+        rt = eng.get("runtime")
+        if rt == "tobu-server":
+            if not s.get("server_engine"):
+                errs.append(f"{p}: tobu-server edition needs serve.server_engine")
+        elif rt == "edition-server":
+            scr = s.get("server_script") or ""
+            if not scr or not (ROOT / scr).is_file():
+                errs.append(f"{p}: edition-server needs existing serve.server_script ({scr!r})")
+        else:
+            errs.append(f"{p}: installable editions need engine.runtime tobu-server or edition-server")
         rel = eng.get("release")
         if m.get("status") == "available" and not (rel and SHA_RE.match(rel.get("sha256", ""))):
             errs.append(f"{p}: available editions need engine.release with sha256")
