@@ -1,15 +1,16 @@
 #!/bin/bash
-# tobu – small command front-end:  ./tobu bench [...] | ./tobu serve start|stop|status [--engine ID] | ./tobu engines | ./tobu install [...]
+# tobu – small command front-end:  ./tobu bench [...] | ./tobu serve start|stop|status [--engine ID] | ./tobu engines | ./tobu gateway [--config F] | ./tobu install [...]
 H=$(cd "$(dirname "$0")" && pwd)
 cmd=${1:-help}; shift || true
 case "$cmd" in   # serve and install read the saved settings themselves (per engine), so they are not preloaded here
   serve) exec "$H/scripts/serve.sh" "$@" ;;
   install) exec "$H/install.sh" "$@" ;;
   engines) exec python3 -I "$H/scripts/engines.py" list --all ;;
+  gateway) exec python3 -I "$H/server/gateway.py" "$@" ;;
 esac
 . "$H/scripts/tobu-env.sh" && tobu_load_env "$H"   # settings from install.sh (.tobu.env)
 PY=${TOBU_PY:-$([ -x "$H/.venv/bin/python" ] && echo "$H/.venv/bin/python" || echo python3)}
 case "$cmd" in
   bench) exec "$PY" -I "$H/bench/tobu_bench.py" "$@" ;;
-  *) echo "usage: ./tobu bench [--quick] [--help] | ./tobu serve start|stop|status [--engine ID] [--preset NAME] [--fast] | ./tobu engines | ./tobu install [--engine ID] [--build] [--no-start] [--no-dflash] [--no-vision]"; [ "$cmd" = help ] ;;
+  *) echo "usage: ./tobu bench [--quick] [--help] | ./tobu serve start|stop|status [--engine ID] [--preset NAME] [--fast] | ./tobu engines | ./tobu gateway [--config F] | ./tobu install [--engine ID] [--build] [--no-start] [--no-dflash] [--no-vision]"; [ "$cmd" = help ] ;;
 esac

@@ -1,7 +1,8 @@
 # Multi-engine tobu-dist
 
-Status: design + first step implemented (registry, manifests, per-engine install/serve). The front router and the
-systemd units are designed here but not implemented yet. See "Implementation status" at the end.
+Status: design + first steps implemented (registry, manifests, per-engine install/serve, the gateway = front router
+without on-demand start/stop and Anthropic shim, see [GATEWAY.md](GATEWAY.md)). The systemd engine units are designed
+here but not implemented yet. See "Implementation status" at the end.
 
 ## Goal
 
@@ -165,6 +166,23 @@ Claude Code also sends its own model names (e.g. for background tasks). The rout
   conversation prefix), so multi-turn agent sessions keep hitting the cache.
 - Greedy output stays bit-identical to the engine's own non-speculative output; the router never rewrites tokens.
 
+## Gateway (implemented part of the front router)
+
+`server/gateway.py` (`./tobu gateway`, details in [GATEWAY.md](GATEWAY.md)): one port (default `0.0.0.0:8080`) for
+all engines, local (registry + `.tobu.d/`, internal ports) and remote (`backends`: base URLs of other boxes, models
+from their `/v1/models`).
+
+- Routing by `model`: exact id → manifest alias → `aliases` globs (`claude-*` → `default`) → 404 with the served list;
+  alias resolution rewrites only `model` (`X-Tobu-Gateway-Adapted: model`), everything else is forwarded unchanged;
+  SSE streamed through chunk by chunk, client disconnect closes the upstream connection.
+- Readiness from `/health` (polled, `poll_s`); no ready engine → wait up to `wait_ready_s`, then `503` + reason +
+  `Retry-After`; refused connection or engine `503` → retry within the wait.
+- Statistics: `GET /tobu/gateway/metrics` (live per engine), `GET /tobu/gateway/stats?window=day|week|14d|month|all`
+  (per model, source, host, day), `GET /tobu/metrics` (compatible view); JSONL per day in the tobu inference-stats
+  format, no contents.
+- Auth once at the gateway (Bearer / `x-api-key`, token file or `TOBU_GATEWAY_TOKEN`); per-backend tokens optional.
+- Not yet: Anthropic shim for `anthropic: false` engines (clear `501`), on-demand start/stop with memory budget.
+
 ## Front router (design)
 
 ```
@@ -247,9 +265,12 @@ Done:
 - `scripts/serve.sh`: `--engine`, `--preset`, manifest-driven; v0.9.0 behaviour for qwen4 unchanged.
 - `./tobu engines`, `./tobu serve … --engine`.
 
+- `server/gateway.py` (branch `gateway`): routing by model/alias across local and remote engines, `/v1/models`
+  union, readiness with wait, streaming passthrough, live metrics + JSONL stats with windows, `server/test_gateway.py`,
+  `docs/GATEWAY.md`, user unit template `scripts/systemd/tobu-gateway.service`.
+
 Open:
-- `server/router.py` (routing, `/v1/models` union, aliases, Anthropic shim for native-openai engines, on-demand
-  start/stop with memory budget) and its tests.
+- Gateway: Anthropic shim for native-openai engines, on-demand start/stop with memory budget.
 - `serve.sh run` (foreground) + `./tobu units install` for the systemd units.
 - Contract test suite runnable against any live engine URL (OpenAI + Anthropic).
 - DS41: multi-box install (`--peer`), rank units, link checks; engine publication.

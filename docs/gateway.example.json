@@ -1,0 +1,17 @@
+{
+  "bind": "0.0.0.0",
+  "port": 8080,
+  "token_file": "~/.config/tobu/gateway-token",
+  "local_engines": "auto",
+  "backends": [
+    {"name": "box2", "url": "http://<other-box>:8095", "host": "box2", "token_env": "TOBU_BOX2_TOKEN"}
+  ],
+  "aliases": {"claude-*": "default", "gpt-*": "default"},
+  "default_model": "",
+  "wait_ready_s": 20,
+  "poll_s": 5,
+  "stats_dir": "~/.local/share/tobu/gateway-stats",
+  "timezone": "Europe/Berlin",
+  "client_names": {"<client-ip>": "tablet"},
+  "public_metrics": false
+}

@@ -1,0 +1,21 @@
+# tobu gateway as a systemd user unit (template, not installed by anything).
+#   cp scripts/systemd/tobu-gateway.service ~/.config/systemd/user/
+#   edit the checkout path below, then: systemctl --user daemon-reload && systemctl --user enable --now tobu-gateway
+#   (loginctl enable-linger $USER keeps user units running without a login session)
+# Token: ~/.config/tobu/gateway-token (generated 0600 on first start) or Environment=TOBU_GATEWAY_TOKEN via an
+# EnvironmentFile; never put the token itself into this file.
+[Unit]
+Description=tobu gateway (one port for all engines)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/tobu-dist
+ExecStart=/usr/bin/python3 -I %h/tobu-dist/server/gateway.py --config %h/.config/tobu/gateway.json
+# EnvironmentFile=-%h/.config/tobu/gateway.env
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
