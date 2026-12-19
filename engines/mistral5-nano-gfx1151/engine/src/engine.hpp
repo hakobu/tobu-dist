@@ -121,6 +121,7 @@ struct EngineOptions {
   QuantMode quant_router{QuantMode::NATIVE}; // ffn_gate_inp (F32 native, or BF16/Q8_0)
   int       head_rescore_k{0};   // >0 (e.g. 1024): exact BF16 rescore of top-K lm_head candidates!
   bool      draft_q4_head{true}; // keep PlanarIq4Nl lm_head copy for fast MTP draft prediction (0 KL impact)
+  bool      head_screen{true};   // provably lossless Cauchy-Schwarz Q4 lm_head screen (exact Q8 rescore)
   bool      overlap_moe{true};   // run routed-MoE on 2nd HIP stream concurrently with GDP/MQA mixer (n<=4)
   bool      moe_bf16{true};      // native gfx1151 BF16 WMMA MoE (v_perm_b32 E2M1->BF16, 16-24 KB LDS)
   int       device_id{0};
@@ -208,7 +209,7 @@ class NemoEngine {
                    const PlanarActQ8* x_pq8,
                    float* out_f32, int n_tokens, bool apply_act = false);
   void RunLmHead(const float* h_f32, const BlockQ8_1* h_q8, const PlanarActQ8* h_pq8,
-                 int n_tokens, float* out_logits);
+                 int n_tokens, float* out_logits, bool use_screen = false, double screen_margin = 0.0);
   void RunRoutedMoe(const DevLayer& l, const float* routed, const BlockQ8_1* routed_q8,
                     const PlanarActQ8* routed_pq8,
                     float* out_moe, int n_tokens, hipStream_t s, bool profile_phases);
@@ -229,9 +230,11 @@ class NemoEngine {
   void OverlayVisionEmbeddings(const int32_t* ids_host, int n_tokens, float* out_x_dev);
   void ForwardTrunkChunkDev(const int32_t* d_ids, int n_tokens, int pos_start,
                             bool compute_logits, int logits_token_idx,
-                            bool save_rb_slots = false, bool embeds_ready = false);
+                            bool save_rb_slots = false, bool embeds_ready = false,
+                            bool screen_logits = false, double screen_margin = 0.0);
   void ForwardTrunkChunk(const int32_t* ids_host, int n_tokens, int pos_start,
-                         bool compute_logits, int logits_token_idx, bool save_rb_slots = false);
+                         bool compute_logits, int logits_token_idx, bool save_rb_slots = false,
+                         bool screen_logits = false, double screen_margin = 0.0);
   void ForwardMtpBatch(const int32_t* next_ids_host, const float* h_prev_dev,
                        int n_tokens, int pos_start,
                        float* h_next_dev, bool compute_draft_tok, int32_t* out_draft_tok_host);
@@ -311,6 +314,7 @@ class NemoEngine {
   float*    d_logits_{nullptr};     // [vocab]
   float*    d_logits_batch_{nullptr};// [4 * vocab] for batched multi-column MTP lm_head!
   int32_t*  d_head_topk_{nullptr};  // [4 * head_rescore_k] for 4-bit head + BF16 rescore!
+  HeadScreenScratch head_sc_{};     // provably lossless Cauchy-Schwarz Q4 lm_head screen scratch
   float*    d_argmax_vals_{nullptr};// [64]
   int32_t*  d_argmax_ids_{nullptr}; // [64]
   int32_t*  d_argmax_{nullptr};     // [4]

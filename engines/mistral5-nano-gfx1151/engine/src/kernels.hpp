@@ -62,6 +62,23 @@ void LaunchLinearPlanarIq4(const PlanarIq4Nl& W, const PlanarActQ8& X, float* ou
                            int M, int N, int K, hipStream_t stream,
                            bool apply_act = false, float relu_clamp = 16.0f);
 
+// Provably lossless Cauchy-Schwarz Q4 lm_head screen (exact PlanarQ8 rescore of survivors)
+struct HeadScreenScratch {
+  static constexpr int kSeeds = 256;
+  float*  radius{nullptr};     // [M] per-row Cauchy-Schwarz error radius
+  float*  rough{nullptr};      // [4 * M] coarse IQ4 logits
+  float*  peaks{nullptr};      // [4 * kSeeds] per-shard exact PlanarQ8 peak seeds
+  float2* cutoff{nullptr};     // [4] {peak, 1.0005 * ||x_q||_2}
+};
+
+void LaunchHeadScreenBuildRadius(const PlanarQ8& exact_q8, const PlanarIq4Nl& coarse_q4,
+                                 float* out_radius, int M, int K, hipStream_t stream);
+
+void LaunchLmHeadCauchyScreen(const PlanarQ8& exact_q8, const PlanarIq4Nl& coarse_q4,
+                              const PlanarActQ8& X, const HeadScreenScratch& sc,
+                              float* out_logits, int M, int N, int K,
+                              double margin, hipStream_t stream);
+
 void LaunchHcReadRmsNormDualQ8(const float* streams, const float* w_read, const float* norm,
                                float* out_f32, const PlanarActQ8& out_pq8, BlockQ8_1* out_q8_opt,
                                int n_tokens, int n_embd, float eps, hipStream_t stream);

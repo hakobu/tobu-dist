@@ -82,6 +82,7 @@ void NemoEngine::Unload() {
   owned_allocs_.clear();
   output_bf16_ = DevTensor{};
   output_draft_q4_ = DevTensor{};
+  head_sc_ = HeadScreenScratch{};
   layers_.clear();
   gdp_state_.clear();
   gdp_conv_.clear();
@@ -134,6 +135,7 @@ bool NemoEngine::Load(const std::string& gguf_path, const EngineOptions& opts, s
     // Exact BF16 reference mode: disable fast_mode & draft_q4_head unless explicitly overridden
     opts_.fast_mode = false;
     opts_.draft_q4_head = false;
+    opts_.head_screen = false;
   }
   QuantMode def_gdp_kvq = opts_.fast_mode ? QuantMode::IQ4_NL : base_q;
   QuantMode def_lmhead  = opts_.fast_mode ? QuantMode::IQ4_NL : base_q;
@@ -155,6 +157,9 @@ bool NemoEngine::Load(const std::string& gguf_path, const EngineOptions& opts, s
   }
   if (const char* env_dq4 = std::getenv("TOBU_NEMO_DRAFT_Q4_HEAD")) {
     opts_.draft_q4_head = (std::strcmp(env_dq4, "0") != 0 && env_dq4[0] != '\0');
+  }
+  if (const char* env_hs = std::getenv("TOBU_NEMO_HEAD_SCREEN")) {
+    opts_.head_screen = (std::strcmp(env_hs, "0") != 0 && env_hs[0] != '\0');
   }
   if (const char* env_ov = std::getenv("TOBU_NEMO_OVERLAP_MOE")) {
     opts_.overlap_moe = (std::strcmp(env_ov, "0") != 0 && env_ov[0] != '\0');
@@ -411,7 +416,9 @@ bool NemoEngine::Load(const std::string& gguf_path, const EngineOptions& opts, s
       return false;
     }
   }
-  if (opts_.draft_q4_head && opts_.draft_depth > 0 && output_.type != GgmlType::IQ4_NL && w.output.type == GgmlType::BF16) {
+  const bool want_q4_head = ((opts_.draft_q4_head && opts_.draft_depth > 0) ||
+                             (opts_.head_screen && output_.pq8.w != nullptr));
+  if (want_q4_head && output_.type != GgmlType::IQ4_NL && w.output.type == GgmlType::BF16) {
     if (!upload(w.output, output_draft_q4_, QuantMode::IQ4_NL)) {
       if (stage_bf16) (void)hipFree(stage_bf16);
       if (err) *err = "failed uploading output_draft_q4";
@@ -594,6 +601,19 @@ bool NemoEngine::Load(const std::string& gguf_path, const EngineOptions& opts, s
   if (opts_.head_rescore_k > 0) {
     d_head_topk_   = static_cast<int32_t*>(AllocTracked(owned_allocs_, 4 * static_cast<size_t>(opts_.head_rescore_k) * sizeof(int32_t)));
   }
+  if (opts_.head_screen && output_.pq8.w != nullptr && output_draft_q4_.piq4.w != nullptr) {
+    head_sc_.radius = alloc_f(cfg_.n_vocab);
+    head_sc_.rough  = alloc_f(4 * static_cast<size_t>(cfg_.n_vocab));
+    head_sc_.peaks  = alloc_f(4 * HeadScreenScratch::kSeeds);
+    head_sc_.cutoff = static_cast<float2*>(AllocTracked(owned_allocs_, 4 * sizeof(float2)));
+    if (head_sc_.radius && head_sc_.rough && head_sc_.peaks && head_sc_.cutoff) {
+      LaunchHeadScreenBuildRadius(output_.pq8, output_draft_q4_.piq4, head_sc_.radius,
+                                  static_cast<int>(cfg_.n_vocab), static_cast<int>(cfg_.n_embd), stream_);
+      (void)hipStreamSynchronize(stream_);
+    } else {
+      head_sc_ = HeadScreenScratch{};
+    }
+  }
   d_argmax_vals_   = alloc_f(64);
   d_argmax_ids_    = static_cast<int32_t*>(AllocTracked(owned_allocs_, 64 * sizeof(int32_t)));
   d_argmax_        = static_cast<int32_t*>(AllocTracked(owned_allocs_, 4 * sizeof(int32_t)));
@@ -725,7 +745,20 @@ void NemoEngine::RunLinear(const DevTensor& w, const float* x_f32, const BlockQ8
 }
 
 void NemoEngine::RunLmHead(const float* h_f32, const BlockQ8_1* h_q8, const PlanarActQ8* h_pq8,
-                           int n_tokens, float* out_logits) {
+                           int n_tokens, float* out_logits, bool use_screen, double screen_margin) {
+  if (use_screen && head_sc_.radius != nullptr && output_.pq8.w != nullptr &&
+      output_draft_q4_.piq4.w != nullptr && n_tokens >= 1 && n_tokens <= 4) {
+    PlanarActQ8 pq = d_x_pq8_;
+    if (h_pq8 != nullptr) {
+      pq = *h_pq8;
+    } else {
+      LaunchQuantizePlanarQ8(h_f32, d_x_pq8_, n_tokens, static_cast<int>(cfg_.n_embd), stream_);
+    }
+    LaunchLmHeadCauchyScreen(output_.pq8, output_draft_q4_.piq4, pq, head_sc_,
+                             out_logits, static_cast<int>(cfg_.n_vocab), n_tokens,
+                             static_cast<int>(cfg_.n_embd), screen_margin, stream_);
+    return;
+  }
   RunLinear(output_, h_f32, h_q8, out_logits, n_tokens, false, h_pq8);
   if (opts_.head_rescore_k > 0 && output_bf16_.ptr != nullptr && d_head_topk_ != nullptr) {
     LaunchTopKSelect(out_logits, d_head_topk_, n_tokens, cfg_.n_vocab, opts_.head_rescore_k, stream_);
@@ -1236,7 +1269,8 @@ void NemoEngine::OverlayVisionEmbeddings(const int32_t* ids_host, int n_tokens, 
 }
 
 void NemoEngine::ForwardTrunkChunk(const int32_t* ids_host, int n_tokens, int pos_start,
-                                   bool compute_logits, int logits_token_idx, bool save_rb_slots) {
+                                   bool compute_logits, int logits_token_idx, bool save_rb_slots,
+                                   bool screen_logits, double screen_margin) {
   {
     ProfScope ps(this, ProfPhase::EMBED_HC);
     (void)hipMemcpyAsync(d_tok_ids_, ids_host, n_tokens * sizeof(int32_t), hipMemcpyHostToDevice, stream_);
@@ -1244,12 +1278,14 @@ void NemoEngine::ForwardTrunkChunk(const int32_t* ids_host, int n_tokens, int po
     OverlayVisionEmbeddings(ids_host, n_tokens, d_x_);
     LaunchInitStreams3(d_x_, d_streams_, n_tokens, cfg_.n_embd, stream_);
   }
-  ForwardTrunkChunkDev(d_tok_ids_, n_tokens, pos_start, compute_logits, logits_token_idx, save_rb_slots, /*embeds_ready=*/true);
+  ForwardTrunkChunkDev(d_tok_ids_, n_tokens, pos_start, compute_logits, logits_token_idx,
+                       save_rb_slots, /*embeds_ready=*/true, screen_logits, screen_margin);
 }
 
 void NemoEngine::ForwardTrunkChunkDev(const int32_t* d_ids, int n_tokens, int pos_start,
                                       bool compute_logits, int logits_token_idx,
-                                      bool save_rb_slots, bool embeds_ready) {
+                                      bool save_rb_slots, bool embeds_ready,
+                                      bool screen_logits, double screen_margin) {
   if (!embeds_ready) {
     ProfScope ps(this, ProfPhase::EMBED_HC);
     LaunchEmbedLookup(tok_embd_.ptr, tok_embd_.type, d_ids, d_x_, n_tokens, cfg_.n_embd, stream_);
@@ -1379,7 +1415,7 @@ void NemoEngine::ForwardTrunkChunkDev(const int32_t* d_ids, int n_tokens, int po
     PlanarActQ8 h_pq8{
         d_x_pq8_.i8 + static_cast<size_t>(logits_token_idx) * cfg_.n_embd,
         d_x_pq8_.sc + static_cast<size_t>(logits_token_idx) * (cfg_.n_embd / 32)};
-    RunLmHead(d_h_last_, h_q8, &h_pq8, 1, d_logits_);
+    RunLmHead(d_h_last_, h_q8, &h_pq8, 1, d_logits_, screen_logits, screen_margin);
   }
 }
 
@@ -1637,7 +1673,7 @@ StepStats NemoEngine::DecodeGreedy(int max_tokens, int draft_depth_override) {
       if (static_cast<int>(st.tokens.size()) >= max_tokens || pos_ >= static_cast<int>(opts_.max_context)) {
         break;
       }
-      ForwardTrunkChunk(&next_tok, 1, pos_, true, 0);
+      ForwardTrunkChunk(&next_tok, 1, pos_, true, 0, false, /*screen_logits=*/true, 0.0);
       (void)hipStreamSynchronize(stream_);
       tokens_.push_back(next_tok);
       ++pos_;
@@ -1655,7 +1691,7 @@ StepStats NemoEngine::DecodeGreedy(int max_tokens, int draft_depth_override) {
     int rem = std::min(depth, max_tokens - static_cast<int>(st.tokens.size()));
     rem = std::min(rem, static_cast<int>(opts_.max_context) - pos_ - 1);
     if (rem <= 0) {
-      ForwardTrunkChunk(&first_tok, 1, pos_, true, 0);
+      ForwardTrunkChunk(&first_tok, 1, pos_, true, 0, false, /*screen_logits=*/true, 0.0);
       (void)hipStreamSynchronize(stream_);
       tokens_.push_back(first_tok);
       ++pos_;
@@ -1688,7 +1724,8 @@ StepStats NemoEngine::DecodeGreedy(int max_tokens, int draft_depth_override) {
     int32_t preds[4] = {0, 0, 0, 0};
     {
       ProfScope ps_lh(this, ProfPhase::LM_HEAD);
-      RunLmHead(d_h_prev_chunk_, has_legacy_q8_1_ ? d_x_q8_ : nullptr, &d_x_pq8_, nv, d_logits_batch_);
+      RunLmHead(d_h_prev_chunk_, has_legacy_q8_1_ ? d_x_q8_ : nullptr, &d_x_pq8_, nv, d_logits_batch_,
+                /*use_screen=*/true, 0.0);
       for (int k = 0; k < nv; ++k) {
         LaunchArgmax(d_logits_batch_ + static_cast<size_t>(k) * cfg_.n_vocab,
                      d_argmax_vals_, d_argmax_ids_, d_argmax_ + k, cfg_.n_vocab, stream_);
@@ -1964,6 +2001,9 @@ StepStats NemoEngine::DecodeCycle(int max_tokens_left, int draft_depth_override,
     return st;
   }
 
+  const bool can_screen = (sp.repeat_penalty == 1.0f && sp.frequency_penalty == 0.0f);
+  const double screen_margin = (greedy && !has_pen) ? 0.0 : (-32.0 - std::fabs(static_cast<double>(sp.presence_penalty)));
+
   int rem = std::min(depth, max_tokens_left - 1);
   rem = std::min(rem, static_cast<int>(opts_.max_context) - pos_ - 1);
   if (rem <= 0) {
@@ -1972,7 +2012,7 @@ StepStats NemoEngine::DecodeCycle(int max_tokens_left, int draft_depth_override,
       if (HasMtp() && opts_.draft_depth > 0 && has_prev_h_) {
         ForwardMtpBatch(&first_tok, d_h_last_, 1, pos_ - 1, nullptr, false, nullptr);
       }
-      ForwardTrunkChunk(&first_tok, 1, pos_, true, 0);
+      ForwardTrunkChunk(&first_tok, 1, pos_, true, 0, false, can_screen, screen_margin);
       (void)hipStreamSynchronize(stream_);
       tokens_.push_back(first_tok);
       ++pos_;
@@ -1997,7 +2037,8 @@ StepStats NemoEngine::DecodeCycle(int max_tokens_left, int draft_depth_override,
   (void)hipMemcpyAsync(d_h_prev_chunk_, d_x_,
                        static_cast<size_t>(nv) * cfg_.n_embd * sizeof(float),
                        hipMemcpyDeviceToDevice, stream_);
-  RunLmHead(d_h_prev_chunk_, has_legacy_q8_1_ ? d_x_q8_ : nullptr, &d_x_pq8_, nv, d_logits_batch_);
+  RunLmHead(d_h_prev_chunk_, has_legacy_q8_1_ ? d_x_q8_ : nullptr, &d_x_pq8_, nv, d_logits_batch_,
+            can_screen, screen_margin);
 
   int32_t verify_ids[4] = {0, 0, 0, 0};
   int32_t next_cached = 0;

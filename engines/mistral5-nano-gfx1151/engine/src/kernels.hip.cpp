@@ -4912,6 +4912,231 @@ k_moe_bf16_w2(const uint16_t* __restrict__ sorted_h_bf16,
   else                 d_moe_bf16_w2_body<128>(stage, h_u4, w_down_w, w_down_sc, w_stride, out_sorted, exp_id, base, span, slots);
 }
 
+// ---------- Provably Lossless Cauchy-Schwarz Q4 lm_head Screen (exact PlanarQ8 rescore) ----------
+// Portions adapted from Crucible (jaedync/crucible-strix-halo), Apache-2.0.
+__device__ __forceinline__ void d_accum_err4(uint32_t w_i8, int q_i8, float wd8, float wd4,
+                                             float& ee, float& ww) {
+  uint32_t qu = static_cast<uint32_t>(q_i8);
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    float wf = static_cast<float>(static_cast<int8_t>((w_i8 >> (k * 8)) & 0xFFu)) * wd8;
+    float qf = static_cast<float>(static_cast<int8_t>((qu >> (k * 8)) & 0xFFu)) * wd4;
+    float df = wf - qf;
+    ee = fmaf(df, df, ee);
+    ww = fmaf(wf, wf, ww);
+  }
+}
+
+__global__ void __launch_bounds__(128)
+k_head_screen_build_radius(const int8_t* __restrict__ W8,
+                           const uint16_t* __restrict__ W8sc,
+                           int stride8,
+                           const uint8_t* __restrict__ W4,
+                           const uint16_t* __restrict__ W4sc,
+                           int stride4,
+                           float* __restrict__ out_radius,
+                           int M, int K) {
+  int wave = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+  int row  = blockIdx.x * 4 + wave;
+  if (row >= M) return;
+
+  int nb = K >> 5;
+  const int8_t*   w8_row = W8 + static_cast<size_t>(row) * stride8;
+  const uint16_t* w8sc_g = W8sc + static_cast<size_t>(row >> 5) * nb * 32 + d_slot_of(row & 31);
+  const uint8_t*  w4_row = W4 + static_cast<size_t>(row) * stride4;
+  const uint16_t* w4sc_g = W4sc + static_cast<size_t>(row >> 5) * nb * 32 + d_slot_of(row & 31);
+
+  float ee = 0.0f, ww = 0.0f;
+  for (int b = lane; b < nb; b += 32) {
+    const uint4* wp = reinterpret_cast<const uint4*>(w8_row + (b << 5));
+    uint4 w0 = wp[0];
+    uint4 w1 = wp[1];
+    float wd8 = d_bf16_to_f32(w8sc_g[static_cast<size_t>(b) * 32]);
+
+    uint4 wq = *reinterpret_cast<const uint4*>(w4_row + (b << 4));
+    int wlo0 = d_iq4nl_i8(wq.x & 0x0F0F0F0Fu);
+    int wlo1 = d_iq4nl_i8(wq.y & 0x0F0F0F0Fu);
+    int wlo2 = d_iq4nl_i8(wq.z & 0x0F0F0F0Fu);
+    int wlo3 = d_iq4nl_i8(wq.w & 0x0F0F0F0Fu);
+    int whi0 = d_iq4nl_i8((wq.x >> 4) & 0x0F0F0F0Fu);
+    int whi1 = d_iq4nl_i8((wq.y >> 4) & 0x0F0F0F0Fu);
+    int whi2 = d_iq4nl_i8((wq.z >> 4) & 0x0F0F0F0Fu);
+    int whi3 = d_iq4nl_i8((wq.w >> 4) & 0x0F0F0F0Fu);
+    float wd4 = d_bf16_to_f32(w4sc_g[static_cast<size_t>(b) * 32]);
+
+    d_accum_err4(w0.x, wlo0, wd8, wd4, ee, ww);
+    d_accum_err4(w0.y, wlo1, wd8, wd4, ee, ww);
+    d_accum_err4(w0.z, wlo2, wd8, wd4, ee, ww);
+    d_accum_err4(w0.w, wlo3, wd8, wd4, ee, ww);
+    d_accum_err4(w1.x, whi0, wd8, wd4, ee, ww);
+    d_accum_err4(w1.y, whi1, wd8, wd4, ee, ww);
+    d_accum_err4(w1.z, whi2, wd8, wd4, ee, ww);
+    d_accum_err4(w1.w, whi3, wd8, wd4, ee, ww);
+  }
+  ee = warp_reduce_sum32(ee);
+  ww = warp_reduce_sum32(ww);
+  if (lane == 0) {
+    out_radius[row] = 1.0005f * sqrtf(ee) + 0.0005f * sqrtf(ww);
+  }
+}
+
+__device__ __forceinline__ float d_score_planar_q8_row(const int8_t* __restrict__ W,
+                                                       const uint16_t* __restrict__ Wsc,
+                                                       int stride,
+                                                       const int8_t* __restrict__ X_row,
+                                                       const float* __restrict__ Xsc_row,
+                                                       int row, int K) {
+  int lane = threadIdx.x & 31;
+  int nb = K >> 5;
+  const int8_t*   w_row = W + static_cast<size_t>(row) * stride;
+  const uint16_t* wsc_g = Wsc + static_cast<size_t>(row >> 5) * nb * 32 + d_slot_of(row & 31);
+  float acc = 0.0f;
+  for (int b = lane; b < nb; b += 32) {
+    const uint4* wp = reinterpret_cast<const uint4*>(w_row + (b << 5));
+    const uint4* xp = reinterpret_cast<const uint4*>(X_row + (b << 5));
+    uint4 w0 = wp[0];
+    uint4 w1 = wp[1];
+    uint4 x0 = xp[0];
+    uint4 x1 = xp[1];
+    float wd = d_bf16_to_f32(wsc_g[static_cast<size_t>(b) * 32]);
+    int isum = 0;
+    isum = d_sdot4(static_cast<int>(w0.x), static_cast<int>(x0.x), isum);
+    isum = d_sdot4(static_cast<int>(w0.y), static_cast<int>(x0.y), isum);
+    isum = d_sdot4(static_cast<int>(w0.z), static_cast<int>(x0.z), isum);
+    isum = d_sdot4(static_cast<int>(w0.w), static_cast<int>(x0.w), isum);
+    isum = d_sdot4(static_cast<int>(w1.x), static_cast<int>(x1.x), isum);
+    isum = d_sdot4(static_cast<int>(w1.y), static_cast<int>(x1.y), isum);
+    isum = d_sdot4(static_cast<int>(w1.z), static_cast<int>(x1.z), isum);
+    isum = d_sdot4(static_cast<int>(w1.w), static_cast<int>(x1.w), isum);
+    acc += static_cast<float>(isum) * (wd * Xsc_row[b]);
+  }
+  return warp_reduce_sum32(acc);
+}
+
+__global__ void __launch_bounds__(128)
+k_head_screen_seed(const int8_t* __restrict__ W8,
+                   const uint16_t* __restrict__ W8sc,
+                   int stride8,
+                   const int8_t* __restrict__ X,
+                   const float* __restrict__ Xsc,
+                   const float* __restrict__ rough,
+                   float* __restrict__ peaks,
+                   int M, int K) {
+  constexpr int kSeeds = HeadScreenScratch::kSeeds;
+  int r     = blockIdx.y;
+  int shard = blockIdx.x * 4 + (threadIdx.x >> 5);
+  int lane  = threadIdx.x & 31;
+  int shard_sz = (M + kSeeds - 1) / kSeeds;
+  int first = shard * shard_sz;
+  int last  = min(M, first + shard_sz);
+  if (first >= last) {
+    if (lane == 0) peaks[r * kSeeds + shard] = -INFINITY;
+    return;
+  }
+  const float* r_row = rough + static_cast<size_t>(r) * M;
+  float best = -INFINITY;
+  int best_id = first;
+  for (int i = first + lane; i < last; i += 32) {
+    float v = r_row[i];
+    if (v > best) { best = v; best_id = i; }
+  }
+#pragma unroll
+  for (int d = 16; d > 0; d >>= 1) {
+    float v = __shfl_down(best, d, 32);
+    int id  = __shfl_down(best_id, d, 32);
+    if (v > best) { best = v; best_id = id; }
+  }
+  best_id = __shfl(best_id, 0, 32);
+  int nb = K >> 5;
+  float score = d_score_planar_q8_row(W8, W8sc, stride8,
+                                      X + static_cast<size_t>(r) * K,
+                                      Xsc + static_cast<size_t>(r) * nb,
+                                      best_id, K);
+  if (lane == 0) peaks[r * kSeeds + shard] = score;
+}
+
+__global__ void __launch_bounds__(32)
+k_head_screen_prepare(const int8_t* __restrict__ X,
+                      const float* __restrict__ Xsc,
+                      const float* __restrict__ peaks,
+                      float2* __restrict__ cutoff,
+                      int K) {
+  constexpr int kSeeds = HeadScreenScratch::kSeeds;
+  int r    = blockIdx.x;
+  int lane = threadIdx.x;
+  int nb   = K >> 5;
+  const int8_t* x_row = X + static_cast<size_t>(r) * K;
+  const float*  x_sc  = Xsc + static_cast<size_t>(r) * nb;
+  float xx = 0.0f;
+  for (int b = lane; b < nb; b += 32) {
+    const uint4* xp = reinterpret_cast<const uint4*>(x_row + (b << 5));
+    uint4 x0 = xp[0];
+    uint4 x1 = xp[1];
+    int isq = 0;
+    isq = d_sdot4(static_cast<int>(x0.x), static_cast<int>(x0.x), isq);
+    isq = d_sdot4(static_cast<int>(x0.y), static_cast<int>(x0.y), isq);
+    isq = d_sdot4(static_cast<int>(x0.z), static_cast<int>(x0.z), isq);
+    isq = d_sdot4(static_cast<int>(x0.w), static_cast<int>(x0.w), isq);
+    isq = d_sdot4(static_cast<int>(x1.x), static_cast<int>(x1.x), isq);
+    isq = d_sdot4(static_cast<int>(x1.y), static_cast<int>(x1.y), isq);
+    isq = d_sdot4(static_cast<int>(x1.z), static_cast<int>(x1.z), isq);
+    isq = d_sdot4(static_cast<int>(x1.w), static_cast<int>(x1.w), isq);
+    float sc = x_sc[b];
+    xx = isfinite(sc) ? fmaf(static_cast<float>(isq), sc * sc, xx) : INFINITY;
+  }
+  xx = warp_reduce_sum32(xx);
+
+  float peak = -INFINITY;
+  for (int s = lane; s < kSeeds; s += 32) {
+    peak = fmaxf(peak, peaks[r * kSeeds + s]);
+  }
+  peak = warp_reduce_max32(peak);
+  if (lane == 0) {
+    cutoff[r] = make_float2(peak, 1.0005f * sqrtf(xx));
+  }
+}
+
+__global__ void __launch_bounds__(128)
+k_head_screen_rescore(const int8_t* __restrict__ W8,
+                      const uint16_t* __restrict__ W8sc,
+                      int stride8,
+                      const int8_t* __restrict__ X,
+                      const float* __restrict__ Xsc,
+                      const float* __restrict__ rough,
+                      const float* __restrict__ radius,
+                      const float2* __restrict__ cutoff,
+                      float* __restrict__ out_logits,
+                      int M, int K, double margin) {
+  int r         = blockIdx.y;
+  int i         = blockIdx.x * 128 + threadIdx.x;
+  int lane      = threadIdx.x & 31;
+  int wave_base = blockIdx.x * 128 + (threadIdx.x & ~31);
+  float2 bound  = cutoff[r];
+
+  bool keep = false;
+  if (i < M) {
+    double upper = static_cast<double>(rough[static_cast<size_t>(r) * M + i]) +
+                   static_cast<double>(bound.y) * static_cast<double>(radius[i]);
+    double delta = upper - static_cast<double>(bound.x);
+    keep = !(delta < margin && delta > -INFINITY);
+  }
+  uint32_t mask = static_cast<uint32_t>(__ballot(keep));
+  float val = -INFINITY;
+  int nb = K >> 5;
+  const int8_t* x_row = X + static_cast<size_t>(r) * K;
+  const float*  x_sc  = Xsc + static_cast<size_t>(r) * nb;
+  while (mask) {
+    int j = __ffs(mask) - 1;
+    float sc = d_score_planar_q8_row(W8, W8sc, stride8, x_row, x_sc, wave_base + j, K);
+    if (lane == j) val = sc;
+    mask &= mask - 1;
+  }
+  if (i < M) {
+    out_logits[static_cast<size_t>(r) * M + i] = val;
+  }
+}
+
 }  // namespace
 
 // ==================== Host Launch Wrappers ====================
@@ -5655,6 +5880,30 @@ void LaunchMoeGroupedBf16W2(const uint16_t* sorted_h_bf16, const PlanarMxfp4& w_
                      sorted_h_bf16, w_down_exps.w, w_down_exps.sc, w_down_exps.stride,
                      sc.tile_exp, sc.tile_off, sc.tile_cnt, sc.total_tiles,
                      out_sorted, n_pairs);
+}
+
+void LaunchHeadScreenBuildRadius(const PlanarQ8& exact_q8, const PlanarIq4Nl& coarse_q4,
+                                 float* out_radius, int M, int K, hipStream_t stream) {
+  hipLaunchKernelGGL(k_head_screen_build_radius, dim3((M + 3) / 4), dim3(128), 0, stream,
+                     exact_q8.w, exact_q8.sc, exact_q8.stride,
+                     coarse_q4.w, coarse_q4.sc, coarse_q4.stride,
+                     out_radius, M, K);
+}
+
+void LaunchLmHeadCauchyScreen(const PlanarQ8& exact_q8, const PlanarIq4Nl& coarse_q4,
+                              const PlanarActQ8& X, const HeadScreenScratch& sc,
+                              float* out_logits, int M, int N, int K,
+                              double margin, hipStream_t stream) {
+  LaunchLinearPlanarIq4(coarse_q4, X, sc.rough, M, N, K, stream, false, 16.0f);
+  hipLaunchKernelGGL(k_head_screen_seed, dim3(HeadScreenScratch::kSeeds / 4, N), dim3(128), 0, stream,
+                     exact_q8.w, exact_q8.sc, exact_q8.stride,
+                     X.i8, X.sc, sc.rough, sc.peaks, M, K);
+  hipLaunchKernelGGL(k_head_screen_prepare, dim3(N), dim3(32), 0, stream,
+                     X.i8, X.sc, sc.peaks, sc.cutoff, K);
+  hipLaunchKernelGGL(k_head_screen_rescore, dim3((M + 127) / 128, N), dim3(128), 0, stream,
+                     exact_q8.w, exact_q8.sc, exact_q8.stride,
+                     X.i8, X.sc, sc.rough, sc.radius, sc.cutoff,
+                     out_logits, M, K, margin);
 }
 
 }  // namespace tobu::nemo
