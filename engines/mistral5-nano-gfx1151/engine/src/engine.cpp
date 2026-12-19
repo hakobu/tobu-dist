@@ -911,6 +911,13 @@ void NemoEngine::ProfDump(const char* tag, int mode, int n_tok, double wall_ms,
 
 void NemoEngine::RunGdpBlock(const DevLayer& l, const float* x, const BlockQ8_1* x_q8,
                              const PlanarActQ8* x_pq8, float* out, int n_tokens, bool save_rb_slots) {
+  static const bool use_gdp_8lane = []() {
+    const char* v = std::getenv("TOBU_NEMO_GDP_8LANE");
+    return !(v != nullptr && std::strcmp(v, "0") == 0);
+  }();
+  const bool can_fused_gdp = (n_tokens > 4 && !save_rb_slots &&
+                              cfg_.ssm_state_size == 128 && cfg_.ssm_v_head_dim == 64 && cfg_.ssm_householder == 3);
+  bool compact_qkv_bf16 = false;
   {
     ProfScope ps(this, ProfPhase::GDP_PROJ);
     const BlockQ8_1* xq = x_q8;
@@ -940,10 +947,25 @@ void NemoEngine::RunGdpBlock(const DevLayer& l, const float* x, const BlockQ8_1*
       LaunchQuantizeQ8_1(x, d_x_q8_, n_tokens, cfg_.n_embd, stream_);
       xq = d_x_q8_;
     }
-    RunLinear(l.wq,        x, xq, d_q_,     n_tokens, false, xpq, xbp);
-    RunLinear(l.wk,        x, xq, d_k_,     n_tokens, false, xpq, xbp);
-    RunLinear(l.wv,        x, xq, d_v_,     n_tokens, false, xpq, xbp);
-    RunLinear(l.wg,        x, xq, d_gate_,  n_tokens, false, xpq, xbp);
+    if (can_fused_gdp && use_gdp_8lane && xbp != nullptr &&
+        (l.wq.rows & 127) == 0 && (l.wk.rows & 127) == 0 &&
+        (l.wv.rows & 127) == 0 && (l.wg.rows & 127) == 0) {
+      compact_qkv_bf16 = true;
+      auto proj_compact = [&](const DevTensor& w, float* dst_buf) {
+        LaunchExpandPlanarQ8ToBf16Panel(w.pq8, d_bf16_w_, w.rows, w.cols, stream_);
+        LaunchGemmBf16TileProductCompactOut(xbp, d_bf16_w_, reinterpret_cast<uint16_t*>(dst_buf),
+                                            n_tokens, w.rows, w.cols, stream_);
+      };
+      proj_compact(l.wq, d_q_);
+      proj_compact(l.wk, d_k_);
+      proj_compact(l.wv, d_v_);
+      proj_compact(l.wg, d_gate_);
+    } else {
+      RunLinear(l.wq,        x, xq, d_q_,     n_tokens, false, xpq, xbp);
+      RunLinear(l.wk,        x, xq, d_k_,     n_tokens, false, xpq, xbp);
+      RunLinear(l.wv,        x, xq, d_v_,     n_tokens, false, xpq, xbp);
+      RunLinear(l.wg,        x, xq, d_gate_,  n_tokens, false, xpq, xbp);
+    }
     if (n_tokens > 4 && l.ssm_alpha.type == GgmlType::BF16 && l.ssm_beta.type == GgmlType::BF16) {
       LaunchLinearBf16PairHipblas(blas_,
                                    static_cast<const uint16_t*>(l.ssm_alpha.ptr),
@@ -969,13 +991,33 @@ void NemoEngine::RunGdpBlock(const DevLayer& l, const float* x, const BlockQ8_1*
     rb_state_ptr = rb_gdp_all_ + static_cast<size_t>(l.gdp_idx) * gdp_layer_elems_;
   }
 
-  const bool can_fused_gdp = (n_tokens > 4 && !save_rb_slots &&
-                              cfg_.ssm_state_size == 128 && cfg_.ssm_v_head_dim == 64 && cfg_.ssm_householder == 3);
   if (can_fused_gdp) {
     const int m_pad = (n_tokens + 127) & ~127;
     const bool wo_uses_bf16 = (UseBf16DensePrefill() && l.wo.pq8.w != nullptr && n_tokens >= 128 &&
                                static_cast<size_t>(m_pad) * l.wo.cols <= static_cast<size_t>(opts_.max_batch) * 12288);
     const bool wo_uses_pq8 = !wo_uses_bf16 && (l.wo.pq8.w != nullptr || l.wo.piq4.w != nullptr);
+    if (use_gdp_8lane && (wo_uses_bf16 || !wo_uses_pq8)) {
+      {
+        ProfScope ps(this, ProfPhase::GDP_STEP);
+        LaunchGdpFusedPrefill8Lane(d_q_, d_k_, d_v_, d_gate_, compact_qkv_bf16,
+                                   d_alpha_, d_beta_,
+                                   static_cast<const float*>(l.ssm_conv1d.ptr),
+                                   static_cast<const float*>(l.ssm_a.ptr),
+                                   static_cast<const float*>(l.ssm_dt_b.ptr),
+                                   static_cast<const float*>(l.ssm_norm.ptr),
+                                   cfg_.ssm_decay_min, cfg_.rms_eps,
+                                   gdp_conv_[l.gdp_idx], gdp_state_[l.gdp_idx],
+                                   wo_uses_bf16 ? nullptr : d_buf_a_,
+                                   wo_uses_bf16 ? d_bf16_x_ : nullptr,
+                                   n_tokens, cfg_.ssm_n_group, stream_);
+      }
+      {
+        ProfScope ps(this, ProfPhase::GDP_PROJ);
+        RunLinear(l.wo, d_buf_a_, nullptr, out, n_tokens, false, nullptr,
+                  wo_uses_bf16 ? d_bf16_x_ : nullptr);
+      }
+      return;
+    }
     {
       ProfScope ps(this, ProfPhase::GDP_STEP);
       LaunchGdpFusedPrefill(d_q_, d_k_, d_v_, d_gate_, d_alpha_, d_beta_,

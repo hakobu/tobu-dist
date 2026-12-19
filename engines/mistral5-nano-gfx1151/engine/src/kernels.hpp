@@ -70,6 +70,9 @@ void LaunchGemmBf16TileProduct(const uint16_t* x_panel, const uint16_t* w_panel,
 void LaunchGemmBf16TileProductPanelOut(const uint16_t* x_panel, const uint16_t* w_panel,
                                        uint16_t* out_panel, int n_tokens, int M, int K,
                                        float relu_clamp, hipStream_t stream);
+void LaunchGemmBf16TileProductCompactOut(const uint16_t* x_panel, const uint16_t* w_panel,
+                                         uint16_t* out_bf16, int n_tokens, int M, int K,
+                                         hipStream_t stream);
 
 void LaunchLinearPlanarIq4(const PlanarIq4Nl& W, const PlanarActQ8& X, float* out_f32,
                            int M, int N, int K, hipStream_t stream,
@@ -226,6 +229,17 @@ void LaunchGdpFusedPrefill(const float* q_in, const float* k_in, const float* v_
                            float* conv_state, float* state,
                            float* out_f32, const PlanarActQ8* out_pq8,
                            int n_tokens, int h, hipStream_t stream);
+
+// 8-lane/row Compact-BF16 FusedScan GDP Prefill (values=2 key reuse, 3-step DPP, direct BF16-panel wo output;
+// Portions adapted from Crucible jaedync/crucible-strix-halo, Apache-2.0).
+void LaunchGdpFusedPrefill8Lane(const void* q_in, const void* k_in, const void* v_in,
+                                const void* gate, bool compact_bf16_in,
+                                const float* alpha_raw, const float* beta_raw,
+                                const float* conv_w, const float* ssm_a, const float* ssm_dt_b,
+                                const float* ssm_norm, float decay_min, float eps,
+                                float* conv_state, float* state,
+                                float* out_f32, uint16_t* out_bf16_panel,
+                                int n_tokens, int h, hipStream_t stream);
 
 // MQA + DSA KV/Indexer cache append (FP16 storage)
 void LaunchKvAppend(const float* k_in, const float* v_in, const float* idx_k_in,
