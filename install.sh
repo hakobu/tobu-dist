@@ -93,7 +93,7 @@ PRIMARY=${ENGINES[0]}
 # for (a .tobu.env without TOBU_EDITION comes from v0.9.0 and belongs to the default engine).
 USER_PY=${TOBU_PY:-}; USER_MODELS=${TOBU_MODELS:-}
 . "$H/scripts/tobu-env.sh" && tobu_load_env "$H" TOBU_IMAGE TOBU_PY
-saved() { sed -n "s/^$2=//p" "$1" 2>/dev/null | tail -n 1; }   # saved <file> <KEY>
+saved() { [ -f "$1" ] || return 0; sed -n "s/^$2=//p" "$1" | tail -n 1; }   # saved <file> <KEY> (missing file: empty)
 SAVED_EDITION=$(saved "$H/.tobu.env" TOBU_EDITION); SAVED_EDITION=$(reg resolve "${SAVED_EDITION:-$(reg default)}" 2>/dev/null || true)
 SAVED_MODELS=$(saved "$H/.tobu.env" TOBU_MODELS)   # read once: .tobu.env is rewritten below
 model_dir() { # model_dir <model id> <model_dir of the manifest>
