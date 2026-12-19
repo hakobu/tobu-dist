@@ -110,7 +110,7 @@ void LaunchLmHeadCauchyScreen(const PlanarQ8& exact_q8, const PlanarIq4Nl& coars
 // Portions adapted from Crucible jaedync/crucible-strix-halo, Apache-2.0).
 void LaunchDraftHeadPrefixBands(const PlanarIq4Nl& draft_q4, const PlanarActQ8& X,
                                 const float* prior_logits, float* out_logits,
-                                int M, int K, int prefix, hipStream_t stream);
+                                int M, int K, int prefix, hipStream_t stream, int n_tokens = 1);
 
 void LaunchHcReadRmsNormDualQ8(const float* streams, const float* w_read, const float* norm,
                                float* out_f32, const PlanarActQ8& out_pq8, BlockQ8_1* out_q8_opt,
@@ -265,9 +265,31 @@ inline constexpr int kTreeDepth     = 5;
 inline constexpr int kTreeMaxRows   = 8;
 inline constexpr int kGdpWindowRows = 8;
 
+inline constexpr int TreeRows(int depth) {
+  return depth <= 0 ? 1 : (depth <= 2 ? (1 + depth) : ((1 + depth + 2) < kTreeMaxRows ? (1 + depth + 2) : kTreeMaxRows));
+}
+
+struct DraftPair {
+  int32_t first     = -1;
+  int32_t second    = -1;
+  float   primary   = 0.0f;
+  float   alternate = 0.0f;
+};
+
+// Fast GPU top-2 + tempered confidence ranker for PlanTree2 (16 bytes D2H per row, 0 logit copy!).
+void LaunchDraftRankTop2(const float* logits, void* tmp_partials_dev, DraftPair* out_pairs_dev,
+                         int n_rows, int vocab, float beta, hipStream_t stream);
+
 struct TreeFork {
   int8_t parent[kTreeMaxRows] = {-1, 0, 1, 2, 3, 4, 5, 6};
   bool branched = false;
+
+  static constexpr TreeFork Siblings() {
+    TreeFork f;
+    f.branched = true;
+    for (int i = 0; i < kTreeMaxRows; ++i) f.parent[i] = -1;
+    return f;
+  }
 
   __host__ __device__ int Parent(int row) const {
     return (row >= 0 && row < kTreeMaxRows) ? static_cast<int>(parent[row]) : -1;
@@ -280,6 +302,14 @@ struct TreeFork {
       ++d;
     }
     return d;
+  }
+  __host__ __device__ int Key(int row, int rank) const {
+    if (!branched || rank < 0) return rank;
+    const int d = Depth(row);
+    if (rank > d) return -1;
+    int cur = row;
+    for (int step = d - rank; step > 0; --step) cur = Parent(cur);
+    return cur;
   }
   __host__ __device__ bool IsAncestor(int cand, int row) const {
     if (cand < 0 || cand > row) return false;
@@ -359,10 +389,12 @@ void LaunchGdpCanonicalize(float* live_conv_base, float* live_mat_base,
                            int n_gdp_layers, size_t gdp_layer_elems, int C,
                            const GdpBankMap& map, hipStream_t stream);
 
-// MQA + DSA KV/Indexer cache append (FP16 storage)
+// MQA + DSA KV/Indexer cache append (FP16 storage) + single-row compaction copy for tree commit
 void LaunchKvAppend(const float* k_in, const float* v_in, const float* idx_k_in,
                     uint16_t* k_cache, uint16_t* v_cache, uint16_t* idx_k_cache,
                     int n_tokens, int pos_start, int head_dim, int idx_dim, hipStream_t stream);
+void LaunchKvCopyRow(uint16_t* k_cache, uint16_t* v_cache, uint16_t* idx_k_cache,
+                     int dst_pos, int src_pos, int head_dim, int idx_dim, hipStream_t stream);
 
 // DSA Lightning Indexer scoring: scores[t, ik] = sum_h max(dot(q[t,h], k[ik]), 0) * w[t,h] * scale (causal masked)
 void LaunchLightningIndexer(const float* idx_q, const uint16_t* idx_k_cache, const float* idx_w,
@@ -385,13 +417,15 @@ struct DsaStreamScratch {
 void LaunchStreamingDsaTopK(const float* idx_q, const uint16_t* idx_k_cache, const float* idx_w,
                             const DsaStreamScratch& sc, int32_t* out_topk,
                             int n_tokens, int pos_start, int n_kv, int top_k,
-                            int n_heads, int idx_dim, float w_scale, hipStream_t stream);
+                            int n_heads, int idx_dim, float w_scale, hipStream_t stream,
+                            const TreeFork& fork = {});
 
 // MQA NoPE FlashAttention (n_heads=16, n_kv_heads=1, head_dim=256), dense or sparse (topk_idx != nullptr)
 void LaunchMqaAttention(const float* q, const uint16_t* k_cache, const uint16_t* v_cache,
                         const int32_t* topk_idx, float* out, float* splitk_buf,
                         int n_tokens, int pos_start, int n_kv, int top_k,
-                        int n_heads, int head_dim, hipStream_t stream);
+                        int n_heads, int head_dim, hipStream_t stream,
+                        const TreeFork& fork = {});
 
 // MoE Router: sigmoid(logits) [+ score bias] -> top-10 -> normalized * scale (3.16)
 void LaunchMoeRouteTopK(const float* logits, const float* bias, bool bias_on_logits,

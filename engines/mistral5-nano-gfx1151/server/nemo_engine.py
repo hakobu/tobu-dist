@@ -50,7 +50,7 @@ class NemoEngineClient:
         model_path: str,
         context_length: int = 262144,
         batch_size: int = 4096,
-        draft_depth: int = 2,
+        draft_depth: int = 3,
         fast_mode: bool = False,
         bf16_nonexp: bool = False,
         use_docker: bool = True,

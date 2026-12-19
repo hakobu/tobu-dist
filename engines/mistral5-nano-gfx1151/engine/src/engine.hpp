@@ -225,7 +225,7 @@ class NemoEngine {
                    float* out_moe, int n_tokens);
   void RunMqaDsaBlock(const DevLayer& l, const float* x, const BlockQ8_1* x_q8,
                       const PlanarActQ8* x_pq8, float* out,
-                      int n_tokens, int pos_start);
+                      int n_tokens, int pos_start, const TreeFork& fork = {});
   void RunGdpBlock(const DevLayer& l, const float* x, const BlockQ8_1* x_q8,
                    const PlanarActQ8* x_pq8, float* out,
                    int n_tokens, bool save_rb_slots, const TreeFork& fork = {});
@@ -234,17 +234,23 @@ class NemoEngine {
   void ForwardTrunkChunkDev(const int32_t* d_ids, int n_tokens, int pos_start,
                             bool compute_logits, int logits_token_idx,
                             bool save_rb_slots = false, bool embeds_ready = false,
-                            bool screen_logits = false, double screen_margin = 0.0);
+                            bool screen_logits = false, double screen_margin = 0.0,
+                            const TreeFork& fork = {});
   void ForwardTrunkChunk(const int32_t* ids_host, int n_tokens, int pos_start,
                          bool compute_logits, int logits_token_idx, bool save_rb_slots = false,
-                         bool screen_logits = false, double screen_margin = 0.0);
+                         bool screen_logits = false, double screen_margin = 0.0,
+                         const TreeFork& fork = {});
   void ForwardMtpBatch(const int32_t* next_ids_host, const float* h_prev_dev,
                        int n_tokens, int pos_start,
-                       float* h_next_dev, bool compute_draft_tok, int32_t* out_draft_tok_host);
+                       float* h_next_dev, bool compute_draft_tok, int32_t* out_draft_tok_host,
+                       const TreeFork& fork = {});
   void ForwardMtpStepDev(const int32_t* d_tok_in, const float* h_prev_dev, int pos,
                          float* h_next_dev, int32_t* d_tok_out);
   void ForwardMtpStep(int32_t tok, const float* h_prev_dev, int pos,
                       float* h_next_dev, int32_t* out_draft_tok_host);
+  DraftPair ProposeDraftOne(int step, int32_t tok, const float* h_in_dev, int pos, float* h_out_dev);
+  std::pair<DraftPair, DraftPair> ProposeDraftPair(int32_t t0, int32_t t1, const float* h0_dev, int pos,
+                                                   float* h_out_2_dev);
 
   void SaveGdpSlot(int slot);     // 0..3 zero-replay rollback ring
   void RestoreGdpSlot(int slot);
@@ -313,6 +319,9 @@ class NemoEngine {
   float*    d_moe_out_{nullptr};    // [B, 3072]
   float*    d_h_last_{nullptr};     // [3072]
   float*    d_h_mtp_{nullptr};      // [3072]
+  float*    d_h_mtp_pair_{nullptr}; // [2 * 3072] sibling draft hidden states for PlanTree2!
+  void*     d_draft_rank_tmp_{nullptr}; // [2 * 64 * 24 B] GPU top-2 ranker partials
+  DraftPair* d_draft_pairs_{nullptr};   // [2] GPU->host 16B draft pairs
   float*    d_concat_{nullptr};     // [6144]
   float*    d_logits_{nullptr};     // [vocab]
   float*    d_logits_batch_{nullptr};// [4 * vocab] for batched multi-column MTP lm_head!

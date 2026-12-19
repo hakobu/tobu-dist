@@ -1206,7 +1206,7 @@ def main():
     ap.add_argument("--port", type=int, default=8095)
     ap.add_argument("--context", type=int, default=262144, help="Max context tokens (e.g. 65536, 262144, 524288)")
     ap.add_argument("--batch", type=int, default=4096, help="Prefill chunk size (2048 or 4096)")
-    ap.add_argument("--draft", type=int, default=2, help="MTP draft depth (0..3, default 2)")
+    ap.add_argument("--draft", type=int, default=3, help="MTP draft depth (0..5, >=3 uses PlanTree2, default 3)")
     ap.add_argument("--fast", action="store_true", help="Enable validated T5_planar fast mode")
     ap.add_argument("--bf16-nonexp", action="store_true", help="Exact BF16 non-experts reference mode")
     ap.add_argument("--no-docker", action="store_true", help="Run tobu-nemochonk directly on host without Docker")

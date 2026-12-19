@@ -2700,6 +2700,21 @@ __global__ void k_kv_append(const float* __restrict__ k_in, const float* __restr
   }
 }
 
+__global__ void __launch_bounds__(256)
+k_kv_copy_row(uint16_t* __restrict__ k_cache,
+              uint16_t* __restrict__ v_cache,
+              uint16_t* __restrict__ idx_k_cache,
+              int dst_pos, int src_pos, int head_dim, int idx_dim) {
+  int j = static_cast<int>(blockIdx.x) * 256 + threadIdx.x;
+  if (j < head_dim) {
+    k_cache[static_cast<size_t>(dst_pos) * head_dim + j] = k_cache[static_cast<size_t>(src_pos) * head_dim + j];
+    v_cache[static_cast<size_t>(dst_pos) * head_dim + j] = v_cache[static_cast<size_t>(src_pos) * head_dim + j];
+  }
+  if (j < idx_dim) {
+    idx_k_cache[static_cast<size_t>(dst_pos) * idx_dim + j] = idx_k_cache[static_cast<size_t>(src_pos) * idx_dim + j];
+  }
+}
+
 // ---------- Vectorized Wave32-per-Key DSA Lightning Indexer (idx_dim=128, n_heads=4) ----------
 // 1 wave32 per key ik, 4 waves (4 keys) per workgroup -> 100% coalesced 64-bit K loads, shared across all 4 Q heads!
 __global__ void __launch_bounds__(128)
@@ -2775,6 +2790,60 @@ k_lightning_indexer_w32_slice(const float* __restrict__ idx_q,
     if (dot > 0.0f) total += dot * (w_tok[h] * w_scale);
   }
   if (lane == 0) scores[static_cast<size_t>(t) * k_len + kl] = total;
+}
+
+// Multi-token Wave32-per-Key DSA Lightning Indexer (NT=1..8): loads idx_k_cache ONCE across all NT tokens
+// and applies exact TreeFork ancestor masking! (100% bit-exact vs k_lightning_indexer_w32_slice)
+template <int NT>
+__global__ void __launch_bounds__(128)
+k_lightning_indexer_w32_slice_mc(const float* __restrict__ idx_q,
+                                 const uint16_t* __restrict__ idx_k_cache,
+                                 const float* __restrict__ idx_w,
+                                 float* __restrict__ scores,
+                                 int pos_start, int k_beg, int k_len,
+                                 int n_heads, int idx_dim, float w_scale,
+                                 TreeFork fork) {
+  int wave = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+  int kl   = static_cast<int>(blockIdx.x) * 4 + wave;
+  if (kl >= k_len) return;
+  int ik = k_beg + kl;
+
+  // Early exit if key is strictly beyond ALL NT tokens
+  if (ik > pos_start + (NT - 1)) {
+    if (lane == 0) {
+#pragma unroll
+      for (int t = 0; t < NT; ++t) {
+        scores[static_cast<size_t>(t) * k_len + kl] = -INFINITY;
+      }
+    }
+    return;
+  }
+
+  const uint2 k4u = reinterpret_cast<const uint2*>(idx_k_cache + static_cast<size_t>(ik) * idx_dim)[lane];
+  float k0 = d_f16_to_f32(k4u.x & 0xFFFFu);
+  float k1 = d_f16_to_f32(k4u.x >> 16);
+  float k2 = d_f16_to_f32(k4u.y & 0xFFFFu);
+  float k3 = d_f16_to_f32(k4u.y >> 16);
+
+#pragma unroll
+  for (int t = 0; t < NT; ++t) {
+    int q_pos = pos_start + t;
+    if (ik > q_pos || (fork.branched && ik >= pos_start && !fork.IsAncestor(ik - pos_start, t))) {
+      if (lane == 0) scores[static_cast<size_t>(t) * k_len + kl] = -INFINITY;
+      continue;
+    }
+    const float* q_tok = idx_q + static_cast<size_t>(t) * n_heads * idx_dim;
+    const float* w_tok = idx_w + static_cast<size_t>(t) * n_heads;
+    float total = 0.0f;
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+      float4 q4 = reinterpret_cast<const float4*>(q_tok + h * idx_dim)[lane];
+      float dot = warp_reduce_sum32(q4.x * k0 + q4.y * k1 + q4.z * k2 + q4.w * k3);
+      if (dot > 0.0f) total += dot * (w_tok[h] * w_scale);
+    }
+    if (lane == 0) scores[static_cast<size_t>(t) * k_len + kl] = total;
+  }
 }
 
 // ---------- FP16 WMMA DSA Lightning Indexer for Prefill (16 query tokens x 64 keys per block!) ----------
@@ -3172,12 +3241,19 @@ k_topk_select_row(const float* __restrict__ scores,
 
 // Fast-path when all causal keys in a query tile fit within top_k (pos_start + qt <= top_k)
 __global__ void __launch_bounds__(256)
-k_topk_fill_all_causal(int32_t* __restrict__ out_ids, int pos_start, int top_k) {
+k_topk_fill_all_causal(int32_t* __restrict__ out_ids, int pos_start, int top_k, TreeFork fork) {
   int t = blockIdx.x;
   int q_pos = pos_start + t;
   int32_t* dst = out_ids + static_cast<size_t>(t) * top_k;
   for (int j = threadIdx.x; j < top_k; j += 256) {
-    dst[j] = (j <= q_pos) ? j : -1;
+    if (!fork.branched) {
+      dst[j] = (j <= q_pos) ? j : -1;
+    } else if (j < pos_start) {
+      dst[j] = j;
+    } else {
+      int key = fork.Key(t, j - pos_start);
+      dst[j] = (key < 0) ? -1 : (pos_start + key);
+    }
   }
 }
 
@@ -3388,7 +3464,8 @@ k_mqa_attn_8h(const float* __restrict__ q,
               const int32_t* __restrict__ topk_idx,
               float* __restrict__ out,
               float* __restrict__ splitk_buf,
-              int pos_start, int n_kv, int top_k, int n_heads, int n_splits) {
+              int pos_start, int n_kv, int top_k, int n_heads, int n_splits,
+              TreeFork fork) {
   constexpr int D = 256;
   constexpr int H_BLK = 8;
   int hg    = blockIdx.x;  // 0..1 (8 Q heads each -> 16 Q heads total)
@@ -3426,6 +3503,7 @@ k_mqa_attn_8h(const float* __restrict__ q,
   for (int step = s_beg; step < s_end; ++step) {
     int ik = idx_row ? idx_row[step] : step;
     if (ik < 0 || ik > q_pos) continue;
+    if (!idx_row && fork.branched && ik >= pos_start && !fork.IsAncestor(ik - pos_start, t)) continue;
 
     float k_val = d_f16_to_f32(k_cache[static_cast<size_t>(ik) * D + tid]);
 #pragma unroll
@@ -7259,6 +7337,13 @@ void LaunchKvAppend(const float* k_in, const float* v_in, const float* idx_k_in,
                      n_tokens, pos_start, head_dim, idx_dim);
 }
 
+void LaunchKvCopyRow(uint16_t* k_cache, uint16_t* v_cache, uint16_t* idx_k_cache,
+                     int dst_pos, int src_pos, int head_dim, int idx_dim, hipStream_t stream) {
+  int mdim = (head_dim > idx_dim) ? head_dim : idx_dim;
+  hipLaunchKernelGGL(k_kv_copy_row, dim3((mdim + 255) / 256), dim3(256), 0, stream,
+                     k_cache, v_cache, idx_k_cache, dst_pos, src_pos, head_dim, idx_dim);
+}
+
 void LaunchLightningIndexer(const float* idx_q, const uint16_t* idx_k_cache, const float* idx_w,
                             float* scores, int n_tokens, int pos_start, int n_kv,
                             int n_heads, int idx_dim, float w_scale, hipStream_t stream) {
@@ -7281,7 +7366,8 @@ void LaunchTopKSelect(const float* scores, int32_t* out_idx,
 void LaunchStreamingDsaTopK(const float* idx_q, const uint16_t* idx_k_cache, const float* idx_w,
                             const DsaStreamScratch& sc, int32_t* out_topk,
                             int n_tokens, int pos_start, int n_kv, int top_k,
-                            int n_heads, int idx_dim, float w_scale, hipStream_t stream) {
+                            int n_heads, int idx_dim, float w_scale, hipStream_t stream,
+                            const TreeFork& fork) {
   for (int q0 = 0; q0 < n_tokens; q0 += DsaStreamScratch::kQBlk) {
     int qt = std::min(DsaStreamScratch::kQBlk, n_tokens - q0);
     int q_pos_start = pos_start + q0;
@@ -7290,7 +7376,7 @@ void LaunchStreamingDsaTopK(const float* idx_q, const uint16_t* idx_k_cache, con
 
     if (tile_n_kv <= top_k) {
       hipLaunchKernelGGL(k_topk_fill_all_causal, dim3(qt), dim3(256), 0, stream,
-                         dst_topk, q_pos_start, top_k);
+                         dst_topk, q_pos_start, top_k, fork);
       continue;
     }
 
@@ -7314,10 +7400,22 @@ void LaunchStreamingDsaTopK(const float* idx_q, const uint16_t* idx_k_cache, con
       int k_len = std::min(k_step, tile_n_kv - k_beg);
       bool is_last = (k_beg + k_len >= tile_n_kv);
 
-      if (qt >= 16 && n_heads == 4 && idx_dim == 128) {
+      if (qt >= 16 && n_heads == 4 && idx_dim == 128 && !fork.branched) {
         dim3 grid((k_len + 63) / 64, (qt + 15) / 16);
         hipLaunchKernelGGL(k_lightning_indexer_wmma_slice, grid, dim3(128), 0, stream,
                            q_ptr, idx_k_cache, w_ptr, sc.scores, qt, q_pos_start, k_beg, k_len, w_scale);
+      } else if (qt >= 1 && qt <= kTreeMaxRows && n_heads == 4 && idx_dim == 128) {
+        dim3 grid((k_len + 3) / 4);
+        switch (qt) {
+          case 1: hipLaunchKernelGGL((k_lightning_indexer_w32_slice_mc<1>), grid, dim3(128), 0, stream, q_ptr, idx_k_cache, w_ptr, sc.scores, q_pos_start, k_beg, k_len, n_heads, idx_dim, w_scale, fork); break;
+          case 2: hipLaunchKernelGGL((k_lightning_indexer_w32_slice_mc<2>), grid, dim3(128), 0, stream, q_ptr, idx_k_cache, w_ptr, sc.scores, q_pos_start, k_beg, k_len, n_heads, idx_dim, w_scale, fork); break;
+          case 3: hipLaunchKernelGGL((k_lightning_indexer_w32_slice_mc<3>), grid, dim3(128), 0, stream, q_ptr, idx_k_cache, w_ptr, sc.scores, q_pos_start, k_beg, k_len, n_heads, idx_dim, w_scale, fork); break;
+          case 4: hipLaunchKernelGGL((k_lightning_indexer_w32_slice_mc<4>), grid, dim3(128), 0, stream, q_ptr, idx_k_cache, w_ptr, sc.scores, q_pos_start, k_beg, k_len, n_heads, idx_dim, w_scale, fork); break;
+          case 5: hipLaunchKernelGGL((k_lightning_indexer_w32_slice_mc<5>), grid, dim3(128), 0, stream, q_ptr, idx_k_cache, w_ptr, sc.scores, q_pos_start, k_beg, k_len, n_heads, idx_dim, w_scale, fork); break;
+          case 6: hipLaunchKernelGGL((k_lightning_indexer_w32_slice_mc<6>), grid, dim3(128), 0, stream, q_ptr, idx_k_cache, w_ptr, sc.scores, q_pos_start, k_beg, k_len, n_heads, idx_dim, w_scale, fork); break;
+          case 7: hipLaunchKernelGGL((k_lightning_indexer_w32_slice_mc<7>), grid, dim3(128), 0, stream, q_ptr, idx_k_cache, w_ptr, sc.scores, q_pos_start, k_beg, k_len, n_heads, idx_dim, w_scale, fork); break;
+          case 8: hipLaunchKernelGGL((k_lightning_indexer_w32_slice_mc<8>), grid, dim3(128), 0, stream, q_ptr, idx_k_cache, w_ptr, sc.scores, q_pos_start, k_beg, k_len, n_heads, idx_dim, w_scale, fork); break;
+        }
       } else {
         hipLaunchKernelGGL(k_lightning_indexer_w32_slice, dim3((k_len + 3) / 4, qt), dim3(128), 0, stream,
                            q_ptr, idx_k_cache, w_ptr, sc.scores, q_pos_start, k_beg, k_len, n_heads, idx_dim, w_scale);
@@ -7340,8 +7438,9 @@ void LaunchStreamingDsaTopK(const float* idx_q, const uint16_t* idx_k_cache, con
 void LaunchMqaAttention(const float* q, const uint16_t* k_cache, const uint16_t* v_cache,
                         const int32_t* topk_idx, float* out, float* splitk_buf,
                         int n_tokens, int pos_start, int n_kv, int top_k,
-                        int n_heads, int head_dim, hipStream_t stream) {
-  if (n_tokens > kTreeMaxRows && n_heads == 16 && head_dim == 256) {
+                        int n_heads, int head_dim, hipStream_t stream,
+                        const TreeFork& fork) {
+  if (n_tokens > kTreeMaxRows && n_heads == 16 && head_dim == 256 && !fork.branched) {
     static const bool use_gather = []() {
       const char* v = std::getenv("TOBU_NEMO_MQA_GATHER");
       return !(v != nullptr && std::strcmp(v, "0") == 0);
@@ -7360,7 +7459,7 @@ void LaunchMqaAttention(const float* q, const uint16_t* k_cache, const uint16_t*
   int n_hg = n_heads / 8;  // 2 head-groups of 8 Q heads each
   hipLaunchKernelGGL(k_mqa_attn_8h, dim3(n_hg, n_splits, n_tokens), dim3(head_dim), 0, stream,
                      q, k_cache, v_cache, topk_idx, out, splitk_buf,
-                     pos_start, n_kv, top_k, n_heads, n_splits);
+                     pos_start, n_kv, top_k, n_heads, n_splits, fork);
   if (n_splits > 1) {
     hipLaunchKernelGGL(k_mqa_splitk_reduce, dim3(n_heads, n_tokens), dim3(head_dim), 0, stream,
                        splitk_buf, out, n_heads, n_splits);
@@ -7908,6 +8007,67 @@ __device__ __forceinline__ float d_score_planar_iq4_row_stream(
   return warp_reduce_sum32(acc);
 }
 
+template <int NT>
+__device__ __forceinline__ void d_score_planar_iq4_row_stream_mc(
+    const uint8_t* __restrict__ W,
+    const uint16_t* __restrict__ Wsc,
+    int stride,
+    const int8_t* __restrict__ X,
+    const float* __restrict__ Xsc,
+    int row, int M, int K,
+    float (&out_scores)[NT]) {
+  int lane = threadIdx.x & 31;
+  int nb   = K >> 5;
+  const uint16_t* wsc_g = Wsc + static_cast<size_t>(row >> 5) * nb * 32 + d_slot_of(row & 31);
+  float acc[NT];
+#pragma unroll
+  for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+  const auto wr = d_buf_rsrc(W, static_cast<uint32_t>(static_cast<size_t>(M) * stride));
+  const uint32_t row_off = static_cast<uint32_t>(static_cast<size_t>(row) * stride);
+#else
+  const uint8_t* w_row = W + static_cast<size_t>(row) * stride;
+#endif
+  for (int b = lane; b < nb; b += 32) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+    auto raw = __builtin_amdgcn_raw_buffer_load_b128(wr, row_off + static_cast<uint32_t>(b << 4), 0, 6);
+    uint4 wq = __builtin_bit_cast(uint4, raw);
+#else
+    uint4 wq = *reinterpret_cast<const uint4*>(w_row + (b << 4));
+#endif
+    int wlo0 = d_iq4nl_i8(wq.x & 0x0F0F0F0Fu);
+    int wlo1 = d_iq4nl_i8(wq.y & 0x0F0F0F0Fu);
+    int wlo2 = d_iq4nl_i8(wq.z & 0x0F0F0F0Fu);
+    int wlo3 = d_iq4nl_i8(wq.w & 0x0F0F0F0Fu);
+    int whi0 = d_iq4nl_i8((wq.x >> 4) & 0x0F0F0F0Fu);
+    int whi1 = d_iq4nl_i8((wq.y >> 4) & 0x0F0F0F0Fu);
+    int whi2 = d_iq4nl_i8((wq.z >> 4) & 0x0F0F0F0Fu);
+    int whi3 = d_iq4nl_i8((wq.w >> 4) & 0x0F0F0F0Fu);
+    float wd = d_bf16_to_f32(wsc_g[static_cast<size_t>(b) * 32]);
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+      const uint4* xp = reinterpret_cast<const uint4*>(X + static_cast<size_t>(t) * K + (b << 5));
+      uint4 x0 = xp[0];
+      uint4 x1 = xp[1];
+      int isum = 0;
+      isum = d_sdot4(wlo0, static_cast<int>(x0.x), isum);
+      isum = d_sdot4(wlo1, static_cast<int>(x0.y), isum);
+      isum = d_sdot4(wlo2, static_cast<int>(x0.z), isum);
+      isum = d_sdot4(wlo3, static_cast<int>(x0.w), isum);
+      isum = d_sdot4(whi0, static_cast<int>(x1.x), isum);
+      isum = d_sdot4(whi1, static_cast<int>(x1.y), isum);
+      isum = d_sdot4(whi2, static_cast<int>(x1.z), isum);
+      isum = d_sdot4(whi3, static_cast<int>(x1.w), isum);
+      acc[t] = fmaf(static_cast<float>(isum), wd * Xsc[static_cast<size_t>(t) * nb + b], acc[t]);
+    }
+  }
+#pragma unroll
+  for (int t = 0; t < NT; ++t) out_scores[t] = warp_reduce_sum32(acc[t]);
+}
+
+template <int NT>
 __global__ void __launch_bounds__(128)
 k_draft_head_prefix_iq4(const uint8_t* __restrict__ W,
                         const uint16_t* __restrict__ Wsc,
@@ -7920,10 +8080,15 @@ k_draft_head_prefix_iq4(const uint8_t* __restrict__ W,
   int lane = threadIdx.x & 31;
   int row  = static_cast<int>(blockIdx.x) * 4 + wave;
   if (row >= prefix) return;
-  float score = d_score_planar_iq4_row_stream(W, Wsc, stride, X, Xsc, row, M, K);
-  if (lane == 0) out[row] = score;
+  float sc[NT];
+  d_score_planar_iq4_row_stream_mc<NT>(W, Wsc, stride, X, Xsc, row, M, K, sc);
+  if (lane == 0) {
+#pragma unroll
+    for (int t = 0; t < NT; ++t) out[static_cast<size_t>(t) * M + row] = sc[t];
+  }
 }
 
+template <int NT>
 __global__ void __launch_bounds__(128)
 k_draft_head_bands_iq4(const uint8_t* __restrict__ W,
                        const uint16_t* __restrict__ Wsc,
@@ -7941,10 +8106,170 @@ k_draft_head_bands_iq4(const uint8_t* __restrict__ W,
   float peak = warp_reduce_max32(pv);
   uint64_t mask = __ballot(pv == peak);
   int sel = mask ? (__ffsll(static_cast<long long>(mask)) - 1) : 0;
-  if (first + lane < M && lane != sel) out[first + lane] = -INFINITY;
+  if (first + lane < M && lane != sel) {
+#pragma unroll
+    for (int t = 0; t < NT; ++t) out[static_cast<size_t>(t) * M + first + lane] = -INFINITY;
+  }
   int row = first + sel;
-  float score = d_score_planar_iq4_row_stream(W, Wsc, stride, X, Xsc, row, M, K);
-  if (lane == 0 && row < M) out[row] = score;
+  float sc[NT];
+  d_score_planar_iq4_row_stream_mc<NT>(W, Wsc, stride, X, Xsc, row, M, K, sc);
+  if (lane == 0 && row < M) {
+#pragma unroll
+    for (int t = 0; t < NT; ++t) out[static_cast<size_t>(t) * M + row] = sc[t];
+  }
+}
+
+// Fast 3-stage GPU top-2 + margin-filtered (-6.0) tempered confidence ranker for PlanTree2
+// (exact match to Crucible batch_forward.h:231 gather.margin=-6 + tree.h:33-61 RankDraft, Apache-2.0).
+struct DraftRankPartial {
+  float   m1;
+  float   m2;
+  float   mass;
+  int32_t id1;
+  int32_t id2;
+};
+
+__device__ __forceinline__ bool d_better_entry(float sa, int32_t ia, float sb, int32_t ib) {
+  return (sa > sb) || (sa == sb && ia < ib);
+}
+
+__device__ __forceinline__ void d_merge_top2(DraftRankPartial& a, const DraftRankPartial& b) {
+  if (b.id1 < 0) return;
+  if (a.id1 < 0) { a = b; return; }
+  float nm1, nm2;
+  int32_t nid1, nid2;
+  if (d_better_entry(a.m1, a.id1, b.m1, b.id1)) {
+    nm1 = a.m1; nid1 = a.id1;
+    if (b.id1 != nid1 && d_better_entry(b.m1, b.id1, a.m2, a.id2)) {
+      nm2 = b.m1; nid2 = b.id1;
+    } else {
+      nm2 = a.m2; nid2 = a.id2;
+    }
+  } else {
+    nm1 = b.m1; nid1 = b.id1;
+    if (a.id1 != nid1 && d_better_entry(a.m1, a.id1, b.m2, b.id2)) {
+      nm2 = a.m1; nid2 = a.id1;
+    } else {
+      nm2 = b.m2; nid2 = b.id2;
+    }
+  }
+  a.m1 = nm1; a.id1 = nid1;
+  a.m2 = nm2; a.id2 = nid2;
+}
+
+__global__ void __launch_bounds__(256)
+k_draft_rank_top2_s1(const float* __restrict__ logits,
+                     DraftRankPartial* __restrict__ partials,
+                     int vocab) {
+  const int row = static_cast<int>(blockIdx.y);
+  const int blk = static_cast<int>(blockIdx.x);
+  const int tid = threadIdx.x;
+  const int nblks = static_cast<int>(gridDim.x);
+  const int chunk = (vocab + nblks - 1) / nblks;
+  const int beg = blk * chunk;
+  const int end = min(vocab, beg + chunk);
+  const float* src = logits + static_cast<size_t>(row) * vocab;
+
+  DraftRankPartial p{-INFINITY, -INFINITY, 0.0f, -1, -1};
+  for (int i = beg + tid; i < end; i += 256) {
+    float v = src[i];
+    if (!isfinite(v)) continue;
+    if (p.id1 < 0 || d_better_entry(v, i, p.m1, p.id1)) {
+      p.m2 = p.m1; p.id2 = p.id1;
+      p.m1 = v;    p.id1 = i;
+    } else if (p.id2 < 0 || d_better_entry(v, i, p.m2, p.id2)) {
+      p.m2 = v; p.id2 = i;
+    }
+  }
+
+  __shared__ DraftRankPartial sh[256];
+  sh[tid] = p;
+  d_local_sync();
+  for (int s = 128; s > 0; s >>= 1) {
+    if (tid < s) d_merge_top2(sh[tid], sh[tid + s]);
+    d_local_sync();
+  }
+  if (tid == 0) partials[row * nblks + blk] = sh[0];
+}
+
+__global__ void __launch_bounds__(64)
+k_draft_rank_top2_s2(DraftRankPartial* __restrict__ partials, int nblks) {
+  const int row = static_cast<int>(blockIdx.x);
+  const int tid = threadIdx.x;
+  __shared__ DraftRankPartial sh[64];
+  sh[tid] = (tid < nblks) ? partials[row * nblks + tid] : DraftRankPartial{-INFINITY, -INFINITY, 0.0f, -1, -1};
+  d_local_sync();
+  for (int s = 32; s > 0; s >>= 1) {
+    if (tid < s) d_merge_top2(sh[tid], sh[tid + s]);
+    d_local_sync();
+  }
+  if (tid == 0) {
+    sh[0].mass = 0.0f;
+    partials[row * nblks + 0] = sh[0];
+  }
+}
+
+__global__ void __launch_bounds__(256)
+k_draft_rank_mass(const float* __restrict__ logits,
+                  DraftRankPartial* __restrict__ partials,
+                  int nblks, int vocab, float beta) {
+  const int row = static_cast<int>(blockIdx.y);
+  const int blk = static_cast<int>(blockIdx.x);
+  const int tid = threadIdx.x;
+  const float best = partials[row * nblks + 0].m1;
+  if (!isfinite(best)) return;
+  const float cutoff = best - 6.0f;  // Crucible gather.margin = -6.0!
+  const int chunk = (vocab + nblks - 1) / nblks;
+  const int beg = blk * chunk;
+  const int end = min(vocab, beg + chunk);
+  const float* src = logits + static_cast<size_t>(row) * vocab;
+
+  float sum = 0.0f;
+  for (int i = beg + tid; i < end; i += 256) {
+    float v = src[i];
+    if (v >= cutoff) sum += __expf(beta * (v - best));
+  }
+  // Wave32 + block reduction
+  sum = warp_reduce_sum32(sum);
+  __shared__ float wsum[8];
+  if ((tid & 31) == 0) wsum[tid >> 5] = sum;
+  d_local_sync();
+  if (tid == 0) {
+    float tot = 0.0f;
+    for (int w = 0; w < 8; ++w) tot += wsum[w];
+    atomicAdd(&partials[row * nblks + 0].mass, tot);
+  }
+}
+
+__global__ void __launch_bounds__(32)
+k_draft_rank_finalize(const DraftRankPartial* __restrict__ partials,
+                      DraftPair* __restrict__ out_pairs,
+                      int nblks, float beta) {
+  const int row = static_cast<int>(blockIdx.x);
+  if (threadIdx.x != 0) return;
+  const DraftRankPartial& r = partials[row * nblks + 0];
+  DraftPair dp{};
+  if (r.id1 >= 0 && r.mass > 0.0f && isfinite(r.m1)) {
+    dp.first = r.id1;
+    dp.second = (r.id2 >= 0 && r.m2 >= r.m1 - 6.0f) ? r.id2 : -1;
+    dp.primary = 1.0f / r.mass;
+    dp.alternate = (dp.second >= 0) ? (__expf(beta * (r.m2 - r.m1)) / r.mass) : 0.0f;
+  }
+  out_pairs[row] = dp;
+}
+
+void LaunchDraftRankTop2(const float* logits, void* tmp_partials_dev, DraftPair* out_pairs_dev,
+                         int n_rows, int vocab, float beta, hipStream_t stream) {
+  constexpr int kBlks = 64;
+  auto* partials = static_cast<DraftRankPartial*>(tmp_partials_dev);
+  hipLaunchKernelGGL(k_draft_rank_top2_s1, dim3(kBlks, n_rows), dim3(256), 0, stream,
+                     logits, partials, vocab);
+  hipLaunchKernelGGL(k_draft_rank_top2_s2, dim3(n_rows), dim3(64), 0, stream,
+                     partials, kBlks);
+  hipLaunchKernelGGL(k_draft_rank_mass, dim3(kBlks, n_rows), dim3(256), 0, stream,
+                     logits, partials, kBlks, vocab, beta);
+  hipLaunchKernelGGL(k_draft_rank_finalize, dim3(n_rows), dim3(32), 0, stream,
+                     partials, out_pairs_dev, kBlks, beta);
 }
 
 void LaunchLmHeadCauchyScreen(const PlanarQ8& exact_q8, const PlanarIq4Nl& coarse_q4,
@@ -8288,17 +8613,27 @@ void LaunchGemmBf16TileProductCompactOut(const uint16_t* x_panel, const uint16_t
 
 void LaunchDraftHeadPrefixBands(const PlanarIq4Nl& draft_q4, const PlanarActQ8& X,
                                 const float* prior_logits, float* out_logits,
-                                int M, int K, int prefix, hipStream_t stream) {
-  if (prior_logits == nullptr || prefix <= 0 || prefix >= M || ((M - prefix) & 127) != 0) {
-    LaunchLinearPlanarIq4(draft_q4, X, out_logits, M, 1, K, stream, false, 16.0f);
+                                int M, int K, int prefix, hipStream_t stream, int n_tokens) {
+  if (prior_logits == nullptr || prefix <= 0 || prefix >= M || ((M - prefix) & 127) != 0 ||
+      (n_tokens != 1 && n_tokens != 2)) {
+    LaunchLinearPlanarIq4(draft_q4, X, out_logits, M, n_tokens, K, stream, false, 16.0f);
     return;
   }
-  hipLaunchKernelGGL(k_draft_head_prefix_iq4, dim3((prefix + 3) / 4), dim3(128), 0, stream,
-                     draft_q4.w, draft_q4.sc, draft_q4.stride,
-                     X.i8, X.sc, out_logits, prefix, M, K);
-  hipLaunchKernelGGL(k_draft_head_bands_iq4, dim3((M - prefix) / 128), dim3(128), 0, stream,
-                     draft_q4.w, draft_q4.sc, draft_q4.stride,
-                     X.i8, X.sc, prior_logits, out_logits, prefix, M, K);
+  if (n_tokens == 2) {
+    hipLaunchKernelGGL((k_draft_head_prefix_iq4<2>), dim3((prefix + 3) / 4), dim3(128), 0, stream,
+                       draft_q4.w, draft_q4.sc, draft_q4.stride,
+                       X.i8, X.sc, out_logits, prefix, M, K);
+    hipLaunchKernelGGL((k_draft_head_bands_iq4<2>), dim3((M - prefix) / 128), dim3(128), 0, stream,
+                       draft_q4.w, draft_q4.sc, draft_q4.stride,
+                       X.i8, X.sc, prior_logits, out_logits, prefix, M, K);
+  } else {
+    hipLaunchKernelGGL((k_draft_head_prefix_iq4<1>), dim3((prefix + 3) / 4), dim3(128), 0, stream,
+                       draft_q4.w, draft_q4.sc, draft_q4.stride,
+                       X.i8, X.sc, out_logits, prefix, M, K);
+    hipLaunchKernelGGL((k_draft_head_bands_iq4<1>), dim3((M - prefix) / 128), dim3(128), 0, stream,
+                       draft_q4.w, draft_q4.sc, draft_q4.stride,
+                       X.i8, X.sc, prior_logits, out_logits, prefix, M, K);
+  }
 }
 
 }  // namespace tobu::nemo

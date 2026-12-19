@@ -190,7 +190,7 @@ int main(int argc, char** argv) {
     else if (a == "--dump-logits" && i + 1 < argc) dump_logits_path = argv[++i];
     else if (a == "--help" || a == "-h") {
       std::fprintf(stderr,
-                   "Usage: tobu-nemochonk --model <MXFP4.gguf> [--context 65536] [--draft 0..3] [--fast | --bf16-nonexp]\n"
+                   "Usage: tobu-nemochonk --model <MXFP4.gguf> [--context 65536] [--draft 0..5] [--fast | --bf16-nonexp]\n"
                    "                      [--ids <token_ids.txt> --n 32 --dump-logits <f32.bin>]\n");
       return 0;
     }

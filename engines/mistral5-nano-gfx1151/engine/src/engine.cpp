@@ -598,6 +598,9 @@ bool NemoEngine::Load(const std::string& gguf_path, const EngineOptions& opts, s
   d_moe_out_       = alloc_f(B * E);
   d_h_last_        = alloc_f(E);
   d_h_mtp_         = alloc_f(E);
+  d_h_mtp_pair_    = alloc_f(2 * E);
+  d_draft_rank_tmp_ = AllocTracked(owned_allocs_, 2 * 64 * 24);
+  d_draft_pairs_   = static_cast<DraftPair*>(AllocTracked(owned_allocs_, 2 * sizeof(DraftPair)));
   d_h_prev_chunk_  = alloc_f(B * E);
   d_concat_        = alloc_f(B * 2 * E);
   d_logits_        = alloc_f(cfg_.n_vocab);
@@ -1120,7 +1123,7 @@ void NemoEngine::RunGdpBlock(const DevLayer& l, const float* x, const BlockQ8_1*
 
 void NemoEngine::RunMqaDsaBlock(const DevLayer& l, const float* x, const BlockQ8_1* x_q8,
                                 const PlanarActQ8* x_pq8, float* out,
-                                int n_tokens, int pos_start) {
+                                int n_tokens, int pos_start, const TreeFork& fork) {
   const BlockQ8_1* xq = x_q8;
   const PlanarActQ8* xpq = x_pq8;
   {
@@ -1157,7 +1160,7 @@ void NemoEngine::RunMqaDsaBlock(const DevLayer& l, const float* x, const BlockQ8
   {
     ProfScope ps(this, ProfPhase::DSA_IDX_PROJ);
     // DSA indexer key projection + LayerNorm
-    RunLinear(l.idx_attn_k, x, xq, d_buf_a_, n_tokens);
+    RunLinear(l.idx_attn_k, x, xq, d_buf_a_, n_tokens, false, xpq);
     LaunchLayerNorm(d_buf_a_,
                     static_cast<const float*>(l.idx_k_norm.ptr),
                     static_cast<const float*>(l.idx_k_norm_b.ptr),
@@ -1178,7 +1181,7 @@ void NemoEngine::RunMqaDsaBlock(const DevLayer& l, const float* x, const BlockQ8
                       static_cast<const float*>(l.idx_q_norm_b.ptr),
                       d_buf_a_, n_tokens, cfg_.n_embd, cfg_.ln_eps, stream_);
       RunLinear(l.idx_attn_q_b, d_buf_a_, nullptr, d_idx_q_, n_tokens);
-      RunLinear(l.idx_proj, x, nullptr, d_idx_w_, n_tokens);
+      RunLinear(l.idx_proj, x, nullptr, d_idx_w_, n_tokens, false, xpq);
     }
 
     {
@@ -1186,7 +1189,7 @@ void NemoEngine::RunMqaDsaBlock(const DevLayer& l, const float* x, const BlockQ8
       float w_scale = 1.0f / std::sqrt(static_cast<float>(cfg_.indexer_n_head * cfg_.indexer_head_dim));
       LaunchStreamingDsaTopK(d_idx_q_, idx_k_[l.attn_idx], d_idx_w_,
                              dsa_sc_, d_idx_topk_, n_tokens, pos_start, n_kv, cfg_.indexer_top_k,
-                             cfg_.indexer_n_head, cfg_.indexer_head_dim, w_scale, stream_);
+                             cfg_.indexer_n_head, cfg_.indexer_head_dim, w_scale, stream_, fork);
     }
     topk_ptr = d_idx_topk_;
   }
@@ -1195,7 +1198,7 @@ void NemoEngine::RunMqaDsaBlock(const DevLayer& l, const float* x, const BlockQ8
     ProfScope ps(this, ProfPhase::MQA_ATTN);
     LaunchMqaAttention(d_q_, kv_k_[l.attn_idx], kv_v_[l.attn_idx], topk_ptr, d_buf_a_, d_mqa_splitk_,
                        n_tokens, pos_start, n_kv, cfg_.indexer_top_k,
-                       cfg_.n_head, cfg_.head_dim, stream_);
+                       cfg_.n_head, cfg_.head_dim, stream_, fork);
   }
   {
     ProfScope ps(this, ProfPhase::MQA_PROJ);
@@ -1465,7 +1468,8 @@ static bool UseHcBf16() {
 
 void NemoEngine::ForwardTrunkChunk(const int32_t* ids_host, int n_tokens, int pos_start,
                                    bool compute_logits, int logits_token_idx, bool save_rb_slots,
-                                   bool screen_logits, double screen_margin) {
+                                   bool screen_logits, double screen_margin,
+                                   const TreeFork& fork) {
   {
     ProfScope ps(this, ProfPhase::EMBED_HC);
     (void)hipMemcpyAsync(d_tok_ids_, ids_host, n_tokens * sizeof(int32_t), hipMemcpyHostToDevice, stream_);
@@ -1474,13 +1478,14 @@ void NemoEngine::ForwardTrunkChunk(const int32_t* ids_host, int n_tokens, int po
     LaunchInitStreams3(d_x_, d_streams_, n_tokens, cfg_.n_embd, stream_, UseHcBf16());
   }
   ForwardTrunkChunkDev(d_tok_ids_, n_tokens, pos_start, compute_logits, logits_token_idx,
-                       save_rb_slots, /*embeds_ready=*/true, screen_logits, screen_margin);
+                       save_rb_slots, /*embeds_ready=*/true, screen_logits, screen_margin, fork);
 }
 
 void NemoEngine::ForwardTrunkChunkDev(const int32_t* d_ids, int n_tokens, int pos_start,
                                       bool compute_logits, int logits_token_idx,
                                       bool save_rb_slots, bool embeds_ready,
-                                      bool screen_logits, double screen_margin) {
+                                      bool screen_logits, double screen_margin,
+                                      const TreeFork& fork) {
   if (n_tokens > kTreeMaxRows && !gdp_map_.Canonical()) {
     CanonicalizeGdpBank();
   }
@@ -1531,9 +1536,9 @@ void NemoEngine::ForwardTrunkChunkDev(const int32_t* d_ids, int n_tokens, int po
     }
 
     if (l.is_recr) {
-      RunGdpBlock(l, d_x_, q8_opt, hc_write_q8 ? &d_x_pq8_ : nullptr, d_cur_, n_tokens, save_rb_slots);
+      RunGdpBlock(l, d_x_, q8_opt, hc_write_q8 ? &d_x_pq8_ : nullptr, d_cur_, n_tokens, save_rb_slots, fork);
     } else {
-      RunMqaDsaBlock(l, d_x_, q8_opt, hc_write_q8 ? &d_x_pq8_ : nullptr, d_cur_, n_tokens, pos_start);
+      RunMqaDsaBlock(l, d_x_, q8_opt, hc_write_q8 ? &d_x_pq8_ : nullptr, d_cur_, n_tokens, pos_start, fork);
     }
 
     auto finish_layer_mix = [&](const void* mix_p, const void* write_p, const float* upd_p,
@@ -1647,7 +1652,8 @@ void NemoEngine::ForwardTrunkChunkDev(const int32_t* d_ids, int n_tokens, int po
 
 void NemoEngine::ForwardMtpBatch(const int32_t* next_ids_host, const float* h_prev_dev,
                                  int n_tokens, int pos_start,
-                                 float* h_next_dev, bool compute_draft_tok, int32_t* out_draft_tok_host) {
+                                 float* h_next_dev, bool compute_draft_tok, int32_t* out_draft_tok_host,
+                                 const TreeFork& fork) {
   ProfScope ps_mtp(this, ProfPhase::MTP_DRAFT);
   const auto& l = layers_[cfg_.n_layer];  // blk.40
   (void)hipMemcpyAsync(d_tok_ids_, next_ids_host, n_tokens * sizeof(int32_t), hipMemcpyHostToDevice, stream_);
@@ -1687,7 +1693,7 @@ void NemoEngine::ForwardMtpBatch(const int32_t* next_ids_host, const float* h_pr
   }
 
   // Attention residual (populates blk.40 KV + DSA indexer cache at pos_start .. pos_start + n_tokens - 1!)
-  RunMqaDsaBlock(l, d_cur_, nullptr, nullptr, d_buf_a_, n_tokens, pos_start);
+  RunMqaDsaBlock(l, d_cur_, nullptr, nullptr, d_buf_a_, n_tokens, pos_start, fork);
   (void)hipMemcpyAsync(d_shortcut_, d_x_, static_cast<size_t>(n_tokens) * cfg_.n_embd * sizeof(float),
                        hipMemcpyDeviceToDevice, stream_);
   LaunchAddInplace(d_shortcut_, d_buf_a_, n_tokens * cfg_.n_embd, stream_);  // residual = x + attn
@@ -1760,6 +1766,59 @@ void NemoEngine::ForwardMtpStepDev(const int32_t* d_tok_in, const float* h_prev_
 void NemoEngine::ForwardMtpStep(int32_t tok, const float* h_prev_dev, int pos,
                                 float* h_next_dev, int32_t* out_draft_tok_host) {
   ForwardMtpBatch(&tok, h_prev_dev, 1, pos, h_next_dev, true, out_draft_tok_host);
+}
+
+DraftPair NemoEngine::ProposeDraftOne(int step, int32_t tok, const float* h_in_dev, int pos, float* h_out_dev) {
+  ForwardMtpBatch(&tok, h_in_dev, 1, pos, h_out_dev, false, nullptr);
+  ProfScope ps_mtp(this, ProfPhase::MTP_DRAFT);
+  static const int draft_prefix = []() {
+    const char* v = std::getenv("TOBU_NEMO_DRAFT_PREFIX");
+    return (v && v[0]) ? std::atoi(v) : 32768;
+  }();
+  if (output_draft_q4_.piq4.w != nullptr && draft_prior_dev_ != nullptr && draft_prefix > 0) {
+    LaunchQuantizePlanarQ8(h_out_dev, d_x_pq8_, 1, static_cast<int>(cfg_.n_embd), stream_);
+    LaunchDraftHeadPrefixBands(output_draft_q4_.piq4, d_x_pq8_, draft_prior_dev_, d_logits_batch_,
+                               static_cast<int>(cfg_.n_vocab), static_cast<int>(cfg_.n_embd),
+                               draft_prefix, stream_, 1);
+  } else {
+    const DevTensor& draft_head = (output_draft_q4_.ptr != nullptr) ? output_draft_q4_ : output_;
+    RunLinear(draft_head, h_out_dev, nullptr, d_logits_batch_, 1);
+  }
+  const float beta = std::max(0.25f, 0.7f - 0.1f * static_cast<float>(step));
+  LaunchDraftRankTop2(d_logits_batch_, d_draft_rank_tmp_, d_draft_pairs_, 1, static_cast<int>(cfg_.n_vocab), beta, stream_);
+  DraftPair dp{};
+  (void)hipMemcpyAsync(&dp, d_draft_pairs_, sizeof(DraftPair), hipMemcpyDeviceToHost, stream_);
+  (void)hipStreamSynchronize(stream_);
+  return dp;
+}
+
+std::pair<DraftPair, DraftPair> NemoEngine::ProposeDraftPair(int32_t t0, int32_t t1, const float* h0_dev, int pos,
+                                                             float* h_out_2_dev) {
+  // Copy shared h0 into both rows of h_out_2_dev, then run batched m=2 sibling draft with TreeFork::Siblings()!
+  (void)hipMemcpyAsync(h_out_2_dev, h0_dev, cfg_.n_embd * sizeof(float), hipMemcpyDeviceToDevice, stream_);
+  (void)hipMemcpyAsync(h_out_2_dev + cfg_.n_embd, h0_dev, cfg_.n_embd * sizeof(float), hipMemcpyDeviceToDevice, stream_);
+  const int32_t pair_ids[2] = {t0, t1};
+  ForwardMtpBatch(pair_ids, h_out_2_dev, 2, pos, h_out_2_dev, false, nullptr, TreeFork::Siblings());
+  ProfScope ps_mtp(this, ProfPhase::MTP_DRAFT);
+  static const int draft_prefix = []() {
+    const char* v = std::getenv("TOBU_NEMO_DRAFT_PREFIX");
+    return (v && v[0]) ? std::atoi(v) : 32768;
+  }();
+  if (output_draft_q4_.piq4.w != nullptr && draft_prior_dev_ != nullptr && draft_prefix > 0) {
+    LaunchQuantizePlanarQ8(h_out_2_dev, d_x_pq8_, 2, static_cast<int>(cfg_.n_embd), stream_);
+    LaunchDraftHeadPrefixBands(output_draft_q4_.piq4, d_x_pq8_, draft_prior_dev_, d_logits_batch_,
+                               static_cast<int>(cfg_.n_vocab), static_cast<int>(cfg_.n_embd),
+                               draft_prefix, stream_, 2);
+  } else {
+    const DevTensor& draft_head = (output_draft_q4_.ptr != nullptr) ? output_draft_q4_ : output_;
+    RunLinear(draft_head, h_out_2_dev, nullptr, d_logits_batch_, 2);
+  }
+  const float beta = std::max(0.25f, 0.7f - 0.1f * 1.0f);
+  LaunchDraftRankTop2(d_logits_batch_, d_draft_rank_tmp_, d_draft_pairs_, 2, static_cast<int>(cfg_.n_vocab), beta, stream_);
+  DraftPair out[2]{};
+  (void)hipMemcpyAsync(out, d_draft_pairs_, 2 * sizeof(DraftPair), hipMemcpyDeviceToHost, stream_);
+  (void)hipStreamSynchronize(stream_);
+  return {out[0], out[1]};
 }
 
 void NemoEngine::SaveGdpSlot(int /*slot*/) {}
@@ -1866,6 +1925,106 @@ bool NemoEngine::CopyLogits(std::vector<float>& out) {
   return hipMemcpy(out.data(), d_logits_, cfg_.n_vocab * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess;
 }
 
+namespace {
+
+// Two-branch confidence-gated speculative tree planner (Portions adapted from Crucible tree.h, Apache-2.0).
+struct TreeWindow {
+  int32_t  tokens[kTreeMaxRows]{};
+  int      count = 1;
+  TreeFork fork{};
+  void Add(int parent, int32_t id) {
+    if (parent != count - 1) fork.branched = true;
+    fork.parent[count] = static_cast<int8_t>(parent);
+    tokens[count++] = id;
+  }
+  void Append(int32_t id) { Add(count - 1, id); }
+};
+
+template <class ProposeOne, class ProposePair>
+TreeWindow PlanTree2(int32_t root, ProposeOne propose_one, ProposePair propose_pair,
+                     int depth, int budget, bool allow_pair) {
+  TreeWindow w;
+  w.tokens[0] = root;
+  budget = std::min(budget, kTreeMaxRows);
+  depth  = std::min({depth, kTreeDepth, budget - 1});
+  if (depth < 1) return w;
+
+  const DraftPair a = propose_one(0, root);
+  constexpr float kFirst = 0.25f, kExtend = 0.45f, kExtra = 0.22f, kExtraWide = 0.28f, kAltDraft = 0.26f;
+  if (a.first < 0 || a.primary < kFirst) return w;
+  w.Append(a.first);
+
+  const bool want_b1 = (depth >= 2 && a.primary >= kExtend);
+  const bool want_b2 = (allow_pair && want_b1 && budget >= 5 && a.second >= 0 && a.alternate >= kAltDraft);
+  DraftPair b1{}, b2{};
+  if (want_b2) {
+    auto p = propose_pair(a.first, a.second);
+    b1 = p.first;
+    b2 = p.second;
+  } else if (want_b1) {
+    b1 = propose_one(1, a.first);
+  }
+
+  float path = a.primary * b1.primary;
+  if (b1.first < 0 || path < kExtra) {
+    if (w.count < budget && a.second >= 0 && a.alternate >= kFirst) {
+      const int alt_row = w.count;
+      w.Add(0, a.second);
+      if (w.count < budget && want_b2 && b2.first >= 0 && a.alternate * b2.primary >= kExtra) {
+        w.Add(alt_row, b2.first);
+      }
+    }
+    return w;
+  }
+  w.Append(b1.first);
+
+  const float p_alt1 = (a.second >= 0) ? a.alternate : 0.0f;
+  const float p_alt2 = (b1.second >= 0) ? (a.primary * b1.alternate) : 0.0f;
+  const float p_d2b  = (want_b2 && b2.first >= 0) ? (a.alternate * b2.primary) : 0.0f;
+  const float side   = std::max(p_alt1, p_alt2);
+
+  for (int j = 2; j < depth && path >= kExtend; ++j) {
+    const bool last = (w.count + 1 == budget);
+    if (last && path * 0.5f < side) break;
+    const float floor_p = (w.count >= 4) ? kExtraWide : kExtra;
+    const DraftPair next = propose_one(j, w.tokens[w.count - 1]);
+    path *= next.primary;
+    if (next.first < 0 || path < floor_p || (last && path < side)) break;
+    w.Append(next.first);
+  }
+
+  const int branch_cap = std::min(budget, depth > 3 ? budget : 6);
+  auto bar = [&]() { return (w.count >= 6) ? 0.34f : ((w.count >= 4) ? kExtraWide : kExtra); };
+  int alt1_row = -1;
+  auto try_alt1 = [&]() {
+    if (alt1_row < 0 && w.count < branch_cap && a.second >= 0 && p_alt1 >= bar()) {
+      alt1_row = w.count;
+      w.Add(0, a.second);
+    }
+  };
+  auto try_alt2 = [&]() {
+    if (w.count < branch_cap && b1.second >= 0 && p_alt2 >= bar()) w.Add(1, b1.second);
+  };
+  auto try_d2b = [&]() {
+    if (alt1_row >= 0 && w.count < branch_cap && want_b2 && b2.first >= 0 && p_d2b >= bar()) {
+      w.Add(alt1_row, b2.first);
+    }
+  };
+
+  if (p_alt1 >= p_alt2) {
+    try_alt1();
+    if (p_d2b >= p_alt2) { try_d2b(); try_alt2(); }
+    else { try_alt2(); try_d2b(); }
+  } else {
+    try_alt2();
+    try_alt1();
+    try_d2b();
+  }
+  return w;
+}
+
+}  // namespace
+
 StepStats NemoEngine::DecodeGreedy(int max_tokens, int draft_depth_override) {
   StepStats st;
   auto t0 = std::chrono::steady_clock::now();
@@ -1921,6 +2080,141 @@ StepStats NemoEngine::DecodeGreedy(int max_tokens, int draft_depth_override) {
       tokens_.push_back(first_tok);
       ++pos_;
       break;
+    }
+
+    // Confidence-gated 2-branch speculative tree (PlanTree2) when depth >= 3 (TOBU_NEMO_TREE=0 forces linear)!
+    static const bool use_tree = []() {
+      const char* v = std::getenv("TOBU_NEMO_TREE");
+      return !(v != nullptr && std::strcmp(v, "0") == 0);
+    }();
+    const int ctx_left = static_cast<int>(opts_.max_context) - pos_;
+    if (use_tree && depth >= 3 && rem >= 2 && ctx_left >= 2) {
+      bool paired_step1 = false;
+      auto propose_one = [&](int step, int32_t tok) -> DraftPair {
+        const float* h_in = (step == 0) ? d_h_last_
+                                        : ((step == 2 && paired_step1) ? d_h_mtp_pair_ : d_h_mtp_);
+        ++st.drafted;
+        ++total_drafted_;
+        return ProposeDraftOne(step, tok, h_in, pos_ - 1 + step, d_h_mtp_);
+      };
+      auto propose_pair = [&](int32_t t0, int32_t t1) -> std::pair<DraftPair, DraftPair> {
+        paired_step1 = true;
+        st.drafted += 2;
+        total_drafted_ += 2;
+        return ProposeDraftPair(t0, t1, d_h_mtp_, pos_, d_h_mtp_pair_);
+      };
+      const int budget = std::min({ctx_left, TreeRows(rem), kTreeMaxRows});
+      const bool allow_pair = (ctx_left >= 3);
+      TreeWindow w = PlanTree2(first_tok, propose_one, propose_pair, rem, budget, allow_pair);
+
+      if (w.count == 1) {
+        ForwardTrunkChunk(&first_tok, 1, pos_, true, 0, /*save_rb_slots=*/false, /*screen_logits=*/true, 0.0);
+        cached_next_tok = ArgmaxCurrentLogits();
+        has_cached_next = true;
+        draft_prior_dev_ = (last_lm_head_used_screen_ && head_sc_.rough != nullptr) ? head_sc_.rough : d_logits_;
+        tokens_.push_back(first_tok);
+        ++pos_;
+        continue;
+      }
+
+      // Batched trunk verification with exact TreeFork masking & zero-copy GDP snapshots!
+      (void)hipMemcpyAsync(d_verify_ids_, w.tokens, static_cast<size_t>(w.count) * sizeof(int32_t),
+                           hipMemcpyHostToDevice, stream_);
+      ForwardTrunkChunkDev(d_verify_ids_, w.count, pos_, false, 0, /*save_rb_slots=*/true,
+                           /*embeds_ready=*/false, false, 0.0, w.fork);
+      {
+        ProfScope ps_mc(this, ProfPhase::MEMCPY_OTHER);
+        (void)hipMemcpyAsync(d_h_prev_chunk_, d_x_,
+                             static_cast<size_t>(w.count) * cfg_.n_embd * sizeof(float),
+                             hipMemcpyDeviceToDevice, stream_);
+      }
+      int32_t preds[kTreeMaxRows] = {};
+      {
+        ProfScope ps_lh(this, ProfPhase::LM_HEAD);
+        RunLmHead(d_h_prev_chunk_, has_legacy_q8_1_ ? d_x_q8_ : nullptr, &d_x_pq8_, w.count, d_logits_batch_,
+                  /*use_screen=*/true, 0.0);
+        for (int k = 0; k < w.count; ++k) {
+          LaunchArgmax(d_logits_batch_ + static_cast<size_t>(k) * cfg_.n_vocab,
+                       d_argmax_vals_, d_argmax_ids_, d_argmax_ + k, cfg_.n_vocab, stream_);
+        }
+        (void)hipMemcpyAsync(preds, d_argmax_, static_cast<size_t>(w.count) * sizeof(int32_t),
+                             hipMemcpyDeviceToHost, stream_);
+        (void)hipStreamSynchronize(stream_);
+      }
+
+      // Exact greedy tree walk along w.fork (100% lossless vs AR d=0!)
+      int cur = 0;
+      int depth_acc = 0;
+      int8_t accepted_rows[kTreeMaxRows]{};
+      accepted_rows[0] = 0;
+      const int max_extra = max_tokens - static_cast<int>(st.tokens.size());
+      while (depth_acc < max_extra) {
+        int32_t pred = preds[cur];
+        int child = -1;
+        for (int r = cur + 1; r < w.count; ++r) {
+          if (w.fork.Parent(r) == cur && w.tokens[r] == pred) {
+            child = r;
+            break;
+          }
+        }
+        if (child < 0) break;
+        ++depth_acc;
+        accepted_rows[depth_acc] = static_cast<int8_t>(child);
+        ++st.accepted;
+        ++total_accepted_;
+        st.tokens.push_back(pred);
+        cur = child;
+        if (pred == cfg_.eos_token_id) {
+          st.stopped = true;
+          break;
+        }
+      }
+
+      cached_next_tok = preds[cur];
+      has_cached_next = !st.stopped;
+
+      // Compact off-spine KV/DSA rows and hidden states in topological order (src >= d always!)
+      int32_t committed_ids[kTreeMaxRows]{};
+      committed_ids[0] = w.tokens[0];
+      {
+        ProfScope ps_mc(this, ProfPhase::MEMCPY_OTHER);
+        (void)hipMemcpyAsync(d_h_last_, d_h_prev_chunk_ + static_cast<size_t>(cur) * cfg_.n_embd,
+                             cfg_.n_embd * sizeof(float), hipMemcpyDeviceToDevice, stream_);
+        (void)hipMemcpyAsync(d_logits_, d_logits_batch_ + static_cast<size_t>(cur) * cfg_.n_vocab,
+                             cfg_.n_vocab * sizeof(float), hipMemcpyDeviceToDevice, stream_);
+        for (int d = 1; d <= depth_acc; ++d) {
+          int src = static_cast<int>(accepted_rows[d]);
+          committed_ids[d] = w.tokens[src];
+          if (src != d) {
+            for (uint32_t il = 0; il < cfg_.n_layer; ++il) {
+              if (!layers_[il].is_recr) {
+                int ai = layers_[il].attn_idx;
+                LaunchKvCopyRow(kv_k_[ai], kv_v_[ai], idx_k_[ai], pos_ + d, pos_ + src,
+                                cfg_.head_dim, cfg_.indexer_head_dim, stream_);
+              }
+            }
+            (void)hipMemcpyAsync(d_h_prev_chunk_ + static_cast<size_t>(d) * cfg_.n_embd,
+                                 d_h_prev_chunk_ + static_cast<size_t>(src) * cfg_.n_embd,
+                                 cfg_.n_embd * sizeof(float), hipMemcpyDeviceToDevice, stream_);
+          }
+        }
+      }
+      draft_prior_dev_ = (last_lm_head_used_screen_ && head_sc_.rough != nullptr)
+                             ? (head_sc_.rough + static_cast<size_t>(cur) * cfg_.n_vocab)
+                             : d_logits_;
+
+      // Zero-copy GDP bank commit along w.fork!
+      gdp_map_.Commit(depth_acc + 1, cur, w.fork);
+
+      // Catch up blk.40 KV on the exact compacted accepted path
+      if (depth_acc > 0 && !st.stopped) {
+        ForwardMtpBatch(&committed_ids[1], d_h_prev_chunk_, depth_acc, pos_, nullptr, false, nullptr);
+      }
+
+      for (int d = 0; d <= depth_acc; ++d) tokens_.push_back(committed_ids[d]);
+      pos_ += depth_acc + 1;
+      if (st.stopped) break;
+      continue;
     }
 
     // 1) Zero-sync GPU-side drafting of `rem` tokens into d_verify_ids_[1..rem]!
@@ -1991,8 +2285,9 @@ StepStats NemoEngine::DecodeGreedy(int max_tokens, int draft_depth_override) {
       (void)hipMemcpyAsync(d_logits_, d_logits_batch_ + static_cast<size_t>(win) * cfg_.n_vocab,
                            cfg_.n_vocab * sizeof(float), hipMemcpyDeviceToDevice, stream_);
     }
-    draft_prior_dev_ = ((last_lm_head_used_screen_ && head_sc_.rough != nullptr) ? head_sc_.rough : d_logits_batch_) +
-                       static_cast<size_t>(win) * cfg_.n_vocab;
+    draft_prior_dev_ = (last_lm_head_used_screen_ && head_sc_.rough != nullptr)
+                           ? (head_sc_.rough + static_cast<size_t>(win) * cfg_.n_vocab)
+                           : d_logits_;
 
     // Zero-copy GDP bank commit (0 B hipMemcpy — simply swaps 14-byte slot map on host!)
     gdp_map_.Commit(committed, win);
@@ -2246,6 +2541,166 @@ StepStats NemoEngine::DecodeCycle(int max_tokens_left, int draft_depth_override,
     return st;
   }
 
+  // Confidence-gated 2-branch speculative tree (PlanTree2) when depth >= 3 (TOBU_NEMO_TREE=0 forces linear)!
+  static const bool use_tree = []() {
+    const char* v = std::getenv("TOBU_NEMO_TREE");
+    return !(v != nullptr && std::strcmp(v, "0") == 0);
+  }();
+  const int ctx_left = static_cast<int>(opts_.max_context) - pos_;
+  if (use_tree && depth >= 3 && rem >= 2 && ctx_left >= 2) {
+    bool paired_step1 = false;
+    auto propose_one = [&](int step, int32_t tok) -> DraftPair {
+      const float* h_in = (step == 0) ? d_h_last_
+                                      : ((step == 2 && paired_step1) ? d_h_mtp_pair_ : d_h_mtp_);
+      ++st.drafted;
+      ++total_drafted_;
+      return ProposeDraftOne(step, tok, h_in, pos_ - 1 + step, d_h_mtp_);
+    };
+    auto propose_pair = [&](int32_t t0, int32_t t1) -> std::pair<DraftPair, DraftPair> {
+      paired_step1 = true;
+      st.drafted += 2;
+      total_drafted_ += 2;
+      return ProposeDraftPair(t0, t1, d_h_mtp_, pos_, d_h_mtp_pair_);
+    };
+    const int budget = std::min({ctx_left, TreeRows(rem), kTreeMaxRows});
+    const bool allow_pair = (ctx_left >= 3);
+    TreeWindow w = PlanTree2(first_tok, propose_one, propose_pair, rem, budget, allow_pair);
+
+    if (w.count == 1) {
+      ForwardTrunkChunk(&first_tok, 1, pos_, true, 0, /*save_rb_slots=*/false, can_screen, screen_margin);
+      (void)hipStreamSynchronize(stream_);
+      draft_prior_dev_ = (last_lm_head_used_screen_ && head_sc_.rough != nullptr) ? head_sc_.rough : d_logits_;
+      tokens_.push_back(first_tok);
+      ++pos_;
+      has_prev_h_ = true;
+      st.elapsed_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+      return st;
+    }
+
+    (void)hipMemcpyAsync(d_verify_ids_, w.tokens, static_cast<size_t>(w.count) * sizeof(int32_t),
+                         hipMemcpyHostToDevice, stream_);
+    ForwardTrunkChunkDev(d_verify_ids_, w.count, pos_, false, 0, /*save_rb_slots=*/true,
+                         /*embeds_ready=*/false, false, 0.0, w.fork);
+    (void)hipMemcpyAsync(d_h_prev_chunk_, d_x_,
+                         static_cast<size_t>(w.count) * cfg_.n_embd * sizeof(float),
+                         hipMemcpyDeviceToDevice, stream_);
+    RunLmHead(d_h_prev_chunk_, has_legacy_q8_1_ ? d_x_q8_ : nullptr, &d_x_pq8_, w.count, d_logits_batch_,
+              can_screen, screen_margin);
+
+    int cur = 0;
+    int depth_acc = 0;
+    int8_t accepted_rows[kTreeMaxRows]{};
+    int32_t committed_ids[kTreeMaxRows]{};
+    accepted_rows[0] = 0;
+    committed_ids[0] = w.tokens[0];
+    int32_t next_cached = 0;
+    const int max_extra = max_tokens_left - 1;
+
+    if (greedy && !has_pen) {
+      int32_t preds[kTreeMaxRows] = {};
+      for (int k = 0; k < w.count; ++k) {
+        LaunchArgmax(d_logits_batch_ + static_cast<size_t>(k) * cfg_.n_vocab,
+                     d_argmax_vals_, d_argmax_ids_, d_argmax_ + k, cfg_.n_vocab, stream_);
+      }
+      (void)hipMemcpyAsync(preds, d_argmax_, static_cast<size_t>(w.count) * sizeof(int32_t),
+                           hipMemcpyDeviceToHost, stream_);
+      (void)hipStreamSynchronize(stream_);
+
+      while (depth_acc < max_extra) {
+        int32_t pred = preds[cur];
+        int child = -1;
+        for (int r = cur + 1; r < w.count; ++r) {
+          if (w.fork.Parent(r) == cur && w.tokens[r] == pred) { child = r; break; }
+        }
+        if (child < 0) break;
+        ++depth_acc;
+        accepted_rows[depth_acc] = static_cast<int8_t>(child);
+        committed_ids[depth_acc] = pred;
+        ++st.accepted;
+        ++total_accepted_;
+        st.tokens.push_back(pred);
+        cur = child;
+        if (pred == cfg_.eos_token_id) { st.stopped = true; break; }
+      }
+      next_cached = preds[cur];
+    } else {
+      // Exact tree walk for penalties and/or temperature/top-p/min-p sampling (provably identical distribution!)
+      host_logits_buf_.resize(static_cast<size_t>(w.count) * vocab);
+      (void)hipMemcpyAsync(host_logits_buf_.data(), d_logits_batch_,
+                           static_cast<size_t>(w.count) * vocab * sizeof(float),
+                           hipMemcpyDeviceToHost, stream_);
+      (void)hipStreamSynchronize(stream_);
+
+      while (true) {
+        float* lk = host_logits_buf_.data() + static_cast<size_t>(cur) * vocab;
+        if (has_pen) {
+          ApplyPenaltiesToSlice(lk, vocab, sp, tokens_, turn_gen_start_, committed_ids, depth_acc + 1);
+        }
+        int32_t draw = 0;
+        if (greedy) {
+          draw = ArgmaxCpu(lk, vocab);
+        } else {
+          int32_t am = 0;
+          BuildFilteredProbs(lk, vocab, sp, cands, am);
+          draw = SampleFromCands(cands, rng_);
+        }
+        int child = -1;
+        if (depth_acc < max_extra) {
+          for (int r = cur + 1; r < w.count; ++r) {
+            if (w.fork.Parent(r) == cur && w.tokens[r] == draw) { child = r; break; }
+          }
+        }
+        if (child < 0) {
+          next_cached = draw;
+          break;
+        }
+        ++depth_acc;
+        accepted_rows[depth_acc] = static_cast<int8_t>(child);
+        committed_ids[depth_acc] = draw;
+        ++st.accepted;
+        ++total_accepted_;
+        st.tokens.push_back(draw);
+        cur = child;
+        if (draw == cfg_.eos_token_id) { st.stopped = true; break; }
+      }
+    }
+
+    cached_sampled_tok_ = next_cached;
+    has_cached_sampled_ = !st.stopped;
+    (void)hipMemcpyAsync(d_h_last_, d_h_prev_chunk_ + static_cast<size_t>(cur) * cfg_.n_embd,
+                         cfg_.n_embd * sizeof(float), hipMemcpyDeviceToDevice, stream_);
+    (void)hipMemcpyAsync(d_logits_, d_logits_batch_ + static_cast<size_t>(cur) * cfg_.n_vocab,
+                         cfg_.n_vocab * sizeof(float), hipMemcpyDeviceToDevice, stream_);
+    for (int d = 1; d <= depth_acc; ++d) {
+      int src = static_cast<int>(accepted_rows[d]);
+      if (src != d) {
+        for (uint32_t il = 0; il < cfg_.n_layer; ++il) {
+          if (!layers_[il].is_recr) {
+            int ai = layers_[il].attn_idx;
+            LaunchKvCopyRow(kv_k_[ai], kv_v_[ai], idx_k_[ai], pos_ + d, pos_ + src,
+                            cfg_.head_dim, cfg_.indexer_head_dim, stream_);
+          }
+        }
+        (void)hipMemcpyAsync(d_h_prev_chunk_ + static_cast<size_t>(d) * cfg_.n_embd,
+                             d_h_prev_chunk_ + static_cast<size_t>(src) * cfg_.n_embd,
+                             cfg_.n_embd * sizeof(float), hipMemcpyDeviceToDevice, stream_);
+      }
+    }
+    draft_prior_dev_ = (last_lm_head_used_screen_ && head_sc_.rough != nullptr)
+                           ? (head_sc_.rough + static_cast<size_t>(cur) * cfg_.n_vocab)
+                           : d_logits_;
+    gdp_map_.Commit(depth_acc + 1, cur, w.fork);
+    if (depth_acc > 0 && !st.stopped) {
+      ForwardMtpBatch(&committed_ids[1], d_h_prev_chunk_, depth_acc, pos_, nullptr, false, nullptr);
+    }
+    (void)hipStreamSynchronize(stream_);
+    for (int d = 0; d <= depth_acc; ++d) tokens_.push_back(committed_ids[d]);
+    pos_ += depth_acc + 1;
+    has_prev_h_ = true;
+    st.elapsed_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    return st;
+  }
+
   // 1) Zero-sync GPU-side drafting of `rem` tokens into d_verify_ids_[1..rem]
   int nv = 1 + rem;
   (void)hipMemcpyAsync(d_verify_ids_, &first_tok, sizeof(int32_t), hipMemcpyHostToDevice, stream_);
@@ -2389,8 +2844,9 @@ StepStats NemoEngine::DecodeCycle(int max_tokens_left, int draft_depth_override,
                        cfg_.n_embd * sizeof(float), hipMemcpyDeviceToDevice, stream_);
   (void)hipMemcpyAsync(d_logits_, d_logits_batch_ + static_cast<size_t>(win) * cfg_.n_vocab,
                        cfg_.n_vocab * sizeof(float), hipMemcpyDeviceToDevice, stream_);
-  draft_prior_dev_ = ((last_lm_head_used_screen_ && head_sc_.rough != nullptr) ? head_sc_.rough : d_logits_batch_) +
-                     static_cast<size_t>(win) * cfg_.n_vocab;
+  draft_prior_dev_ = (last_lm_head_used_screen_ && head_sc_.rough != nullptr)
+                         ? (head_sc_.rough + static_cast<size_t>(win) * cfg_.n_vocab)
+                         : d_logits_;
 
   gdp_map_.Commit(committed, win);
   if (n_accept > 0 && !st.stopped) {
