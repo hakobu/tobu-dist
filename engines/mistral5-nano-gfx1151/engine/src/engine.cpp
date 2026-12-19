@@ -1382,6 +1382,14 @@ void NemoEngine::OverlayVisionEmbeddings(const int32_t* ids_host, int n_tokens, 
   LaunchScatterBf16RowsToF32(d_bf16_x_, d_vis_rows_, out_x_dev, n_vis_rows, static_cast<int>(E), stream_);
 }
 
+static bool UseHcBf16() {
+  static const bool enabled = []() {
+    const char* v = std::getenv("TOBU_NEMO_HC_BF16");
+    return !(v != nullptr && std::strcmp(v, "0") == 0);
+  }();
+  return enabled;
+}
+
 void NemoEngine::ForwardTrunkChunk(const int32_t* ids_host, int n_tokens, int pos_start,
                                    bool compute_logits, int logits_token_idx, bool save_rb_slots,
                                    bool screen_logits, double screen_margin) {
@@ -1390,7 +1398,7 @@ void NemoEngine::ForwardTrunkChunk(const int32_t* ids_host, int n_tokens, int po
     (void)hipMemcpyAsync(d_tok_ids_, ids_host, n_tokens * sizeof(int32_t), hipMemcpyHostToDevice, stream_);
     LaunchEmbedLookup(tok_embd_.ptr, tok_embd_.type, d_tok_ids_, d_x_, n_tokens, cfg_.n_embd, stream_);
     OverlayVisionEmbeddings(ids_host, n_tokens, d_x_);
-    LaunchInitStreams3(d_x_, d_streams_, n_tokens, cfg_.n_embd, stream_);
+    LaunchInitStreams3(d_x_, d_streams_, n_tokens, cfg_.n_embd, stream_, UseHcBf16());
   }
   ForwardTrunkChunkDev(d_tok_ids_, n_tokens, pos_start, compute_logits, logits_token_idx,
                        save_rb_slots, /*embeds_ready=*/true, screen_logits, screen_margin);
@@ -1400,10 +1408,14 @@ void NemoEngine::ForwardTrunkChunkDev(const int32_t* d_ids, int n_tokens, int po
                                       bool compute_logits, int logits_token_idx,
                                       bool save_rb_slots, bool embeds_ready,
                                       bool screen_logits, double screen_margin) {
+  const bool hc_bf16 = UseHcBf16();
+  const int m_pad = (n_tokens + 127) & ~127;
+  const bool hc_write_q8 = !(UseBf16DensePrefill() && n_tokens >= 128 &&
+                             static_cast<size_t>(m_pad) * cfg_.n_embd <= static_cast<size_t>(opts_.max_batch) * 12288);
   if (!embeds_ready) {
     ProfScope ps(this, ProfPhase::EMBED_HC);
     LaunchEmbedLookup(tok_embd_.ptr, tok_embd_.type, d_ids, d_x_, n_tokens, cfg_.n_embd, stream_);
-    LaunchInitStreams3(d_x_, d_streams_, n_tokens, cfg_.n_embd, stream_);
+    LaunchInitStreams3(d_x_, d_streams_, n_tokens, cfg_.n_embd, stream_, hc_bf16);
   }
 
   BlockQ8_1* q8_opt    = has_legacy_q8_1_ ? d_x_q8_ : nullptr;
@@ -1421,12 +1433,13 @@ void NemoEngine::ForwardTrunkChunkDev(const int32_t* d_ids, int n_tokens, int po
                                   static_cast<const float*>(l0.hc_moe_read.ptr),
                                   static_cast<const float*>(l0.ffn_pre_exp_norm.ptr),
                                   d_shortcut_, d_shortcut_pq8_, sc_q8_opt,
-                                  n_tokens, cfg_.n_embd, cfg_.rms_eps, stream_);
+                                  n_tokens, cfg_.n_embd, cfg_.rms_eps, stream_, hc_bf16, hc_write_q8);
     } else {
       LaunchHcReadRmsNormDualQ8(d_streams_,
                                 static_cast<const float*>(l0.hc_attn_read.ptr),
                                 static_cast<const float*>(l0.attn_norm.ptr),
-                                d_x_, d_x_pq8_, q8_opt, n_tokens, cfg_.n_embd, cfg_.rms_eps, stream_);
+                                d_x_, d_x_pq8_, q8_opt, n_tokens, cfg_.n_embd, cfg_.rms_eps, stream_,
+                                hc_bf16, hc_write_q8);
     }
   }
 
@@ -1442,12 +1455,13 @@ void NemoEngine::ForwardTrunkChunkDev(const int32_t* d_ids, int n_tokens, int po
     }
 
     if (l.is_recr) {
-      RunGdpBlock(l, d_x_, q8_opt, &d_x_pq8_, d_cur_, n_tokens, save_rb_slots);
+      RunGdpBlock(l, d_x_, q8_opt, hc_write_q8 ? &d_x_pq8_ : nullptr, d_cur_, n_tokens, save_rb_slots);
     } else {
-      RunMqaDsaBlock(l, d_x_, q8_opt, &d_x_pq8_, d_cur_, n_tokens, pos_start);
+      RunMqaDsaBlock(l, d_x_, q8_opt, hc_write_q8 ? &d_x_pq8_ : nullptr, d_cur_, n_tokens, pos_start);
     }
 
-    auto finish_layer_mix = [&](const void* mix_p, const void* write_p, const float* upd_p) {
+    auto finish_layer_mix = [&](const void* mix_p, const void* write_p, const float* upd_p,
+                                const float* upd_extra_p = nullptr) {
       ProfScope ps(this, ProfPhase::EMBED_HC);
       if (il + 1 < cfg_.n_layer) {
         const auto& nxt = layers_[il + 1];
@@ -1462,7 +1476,8 @@ void NemoEngine::ForwardTrunkChunkDev(const int32_t* d_ids, int n_tokens, int po
                                        static_cast<const float*>(nxt.hc_moe_read.ptr),
                                        static_cast<const float*>(nxt.ffn_pre_exp_norm.ptr),
                                        d_shortcut_, d_shortcut_pq8_, sc_q8_opt,
-                                       n_tokens, cfg_.n_embd, cfg_.rms_eps, stream_);
+                                       n_tokens, cfg_.n_embd, cfg_.rms_eps, stream_,
+                                       upd_extra_p, hc_bf16, hc_write_q8);
         } else {
           LaunchHcMixWriteReadDualQ8(d_streams_,
                                      static_cast<const float*>(mix_p),
@@ -1471,13 +1486,14 @@ void NemoEngine::ForwardTrunkChunkDev(const int32_t* d_ids, int n_tokens, int po
                                      static_cast<const float*>(nxt.hc_attn_read.ptr),
                                      static_cast<const float*>(nxt.attn_norm.ptr),
                                      d_x_, d_x_pq8_, q8_opt,
-                                     n_tokens, cfg_.n_embd, cfg_.rms_eps, stream_);
+                                     n_tokens, cfg_.n_embd, cfg_.rms_eps, stream_,
+                                     upd_extra_p, hc_bf16, hc_write_q8);
         }
       } else {
         LaunchHcMixWrite(d_streams_,
                          static_cast<const float*>(mix_p),
                          static_cast<const float*>(write_p),
-                         upd_p, n_tokens, cfg_.n_embd, stream_);
+                         upd_p, n_tokens, cfg_.n_embd, stream_, upd_extra_p, hc_bf16);
       }
     };
 
@@ -1491,19 +1507,22 @@ void NemoEngine::ForwardTrunkChunkDev(const int32_t* d_ids, int n_tokens, int po
                                    static_cast<const float*>(l.hc_ffn_read.ptr),
                                    static_cast<const float*>(l.ffn_norm.ptr),
                                    d_x_, d_x_pq8_, q8_opt,
-                                   n_tokens, cfg_.n_embd, cfg_.rms_eps, stream_);
+                                   n_tokens, cfg_.n_embd, cfg_.rms_eps, stream_,
+                                   nullptr, hc_bf16, hc_write_q8);
       }
+      const float* moe_extra = nullptr;
       if (l.has_moe) {
         if (do_overlap) {
-          RunSharedExpert(l, d_x_, q8_opt, &d_x_pq8_, d_buf_b_, n_tokens);
+          RunSharedExpert(l, d_x_, q8_opt, hc_write_q8 ? &d_x_pq8_ : nullptr, d_buf_b_, n_tokens);
           (void)hipStreamWaitEvent(stream_, ev_moe_done_, 0);
-          LaunchAddInplace(d_moe_out_, d_buf_b_, n_tokens * cfg_.n_embd, stream_);
+          moe_extra = d_buf_b_;
         } else {
-          RunMoeBlock(l, d_x_, q8_opt, &d_x_pq8_, d_shortcut_, sc_q8_opt, &d_shortcut_pq8_, d_moe_out_, n_tokens);
+          RunSharedExpert(l, d_x_, q8_opt, hc_write_q8 ? &d_x_pq8_ : nullptr, d_buf_b_, n_tokens);
+          RunRoutedMoe(l, d_shortcut_, sc_q8_opt, hc_write_q8 ? &d_shortcut_pq8_ : nullptr, d_moe_out_, n_tokens, stream_, true);
+          moe_extra = d_buf_b_;
         }
       } else {
         ProfScope ps(this, ProfPhase::DENSE_FFN);
-        const int m_pad = (n_tokens + 127) & ~127;
         if (UseBf16DensePrefill() && n_tokens >= 128 &&
             l.ffn_up.pq8.w != nullptr && l.ffn_down.pq8.w != nullptr &&
             (l.ffn_up.rows & 127) == 0 && (l.ffn_up.cols & 31) == 0 &&
@@ -1518,11 +1537,11 @@ void NemoEngine::ForwardTrunkChunkDev(const int32_t* d_ids, int n_tokens, int po
           LaunchGemmBf16TileProduct(d_bf16_x_, d_bf16_w_, d_moe_out_, n_tokens,
                                     l.ffn_down.rows, l.ffn_down.cols, false, cfg_.relu_clamp, stream_);
         } else {
-          RunLinear(l.ffn_up, d_x_, q8_opt, d_buf_a_, n_tokens, /*apply_act=*/true, &d_x_pq8_);
+          RunLinear(l.ffn_up, d_x_, q8_opt, d_buf_a_, n_tokens, /*apply_act=*/true, hc_write_q8 ? &d_x_pq8_ : nullptr);
           RunLinear(l.ffn_down, d_buf_a_, nullptr, d_moe_out_, n_tokens);
         }
       }
-      finish_layer_mix(l.hc_ffn_mix.ptr, l.hc_ffn_write.ptr, d_moe_out_);
+      finish_layer_mix(l.hc_ffn_mix.ptr, l.hc_ffn_write.ptr, d_moe_out_, moe_extra);
     } else {
       finish_layer_mix(l.hc_attn_mix.ptr, l.hc_attn_write.ptr, d_cur_);
     }
@@ -1534,7 +1553,8 @@ void NemoEngine::ForwardTrunkChunkDev(const int32_t* d_ids, int n_tokens, int po
     LaunchHcReadRmsNormDualQ8(d_streams_,
                               static_cast<const float*>(hc_head_read_.ptr),
                               static_cast<const float*>(output_norm_.ptr),
-                              d_x_, d_x_pq8_, q8_opt, n_tokens, cfg_.n_embd, cfg_.rms_eps, stream_);
+                              d_x_, d_x_pq8_, q8_opt, n_tokens, cfg_.n_embd, cfg_.rms_eps, stream_,
+                              hc_bf16, /*write_q8=*/true);
     (void)hipMemcpyAsync(d_h_last_, d_x_ + static_cast<size_t>(logits_token_idx) * cfg_.n_embd,
                          cfg_.n_embd * sizeof(float), hipMemcpyDeviceToDevice, stream_);
   }

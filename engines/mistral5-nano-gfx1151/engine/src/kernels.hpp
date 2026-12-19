@@ -103,20 +103,24 @@ void LaunchDraftHeadPrefixBands(const PlanarIq4Nl& draft_q4, const PlanarActQ8& 
 
 void LaunchHcReadRmsNormDualQ8(const float* streams, const float* w_read, const float* norm,
                                float* out_f32, const PlanarActQ8& out_pq8, BlockQ8_1* out_q8_opt,
-                               int n_tokens, int n_embd, float eps, hipStream_t stream);
+                               int n_tokens, int n_embd, float eps, hipStream_t stream,
+                               bool bf16_streams = false, bool write_q8 = true);
 
 void LaunchHcReadRmsNormDualPair(const float* streams,
                                  const float* w_read_a, const float* norm_a,
                                  float* out_a_f32, const PlanarActQ8& out_a_pq8, BlockQ8_1* out_a_q8_opt,
                                  const float* w_read_b, const float* norm_b,
                                  float* out_b_f32, const PlanarActQ8& out_b_pq8, BlockQ8_1* out_b_q8_opt,
-                                 int n_tokens, int n_embd, float eps, hipStream_t stream);
+                                 int n_tokens, int n_embd, float eps, hipStream_t stream,
+                                 bool bf16_streams = false, bool write_q8 = true);
 
 void LaunchHcMixWriteReadDualQ8(float* streams,
                                 const float* mix, const float* w_write, const float* update,
                                 const float* w_read, const float* norm,
                                 float* out_f32, const PlanarActQ8& out_pq8, BlockQ8_1* out_q8_opt,
-                                int n_tokens, int n_embd, float eps, hipStream_t stream);
+                                int n_tokens, int n_embd, float eps, hipStream_t stream,
+                                const float* update_extra = nullptr,
+                                bool bf16_streams = false, bool write_q8 = true);
 
 void LaunchHcMixWriteReadDualPair(float* streams,
                                   const float* mix, const float* w_write, const float* update,
@@ -124,7 +128,9 @@ void LaunchHcMixWriteReadDualPair(float* streams,
                                   float* out_a_f32, const PlanarActQ8& out_a_pq8, BlockQ8_1* out_a_q8_opt,
                                   const float* w_read_b, const float* norm_b,
                                   float* out_b_f32, const PlanarActQ8& out_b_pq8, BlockQ8_1* out_b_q8_opt,
-                                  int n_tokens, int n_embd, float eps, hipStream_t stream);
+                                  int n_tokens, int n_embd, float eps, hipStream_t stream,
+                                  const float* update_extra = nullptr,
+                                  bool bf16_streams = false, bool write_q8 = true);
 
 void LaunchLinearBf16PairHipblas(hipblasHandle_t blas,
                                  const uint16_t* Wa, const uint16_t* Wb,
@@ -139,9 +145,9 @@ void LaunchEmbedLookup(const void* embd, GgmlType type, const int32_t* token_ids
 void LaunchScatterBf16RowsToF32(const uint16_t* src_bf16, const int32_t* dst_rows,
                                 float* out_f32, int n_rows, int n_embd, hipStream_t stream);
 
-// Replicate x [n_tokens, n_embd] -> streams [n_tokens, 3, n_embd]
+// Replicate x [n_tokens, n_embd] -> streams [n_tokens, 3, n_embd] (FP32 or BF16)
 void LaunchInitStreams3(const float* x, float* streams, int n_tokens, int n_embd,
-                        hipStream_t stream);
+                        hipStream_t stream, bool bf16_streams = false);
 
 // Fused 3-stream HC read + RMSNorm: out[t, j] = RMSNorm(sum_r w[r]*streams[t, r, j], norm[j], eps)
 void LaunchHcReadRmsNorm(const float* streams, const float* w_read, const float* norm,
@@ -155,7 +161,8 @@ void LaunchHcReadRmsNormQ8_1(const float* streams, const float* w_read, const fl
 // Fused 3-stream HC mix + write (in-place on streams[t, 3, n_embd]):
 // new_s[r] = sum_c mix[r*3 + c] * s[c] + w_write[r] * update
 void LaunchHcMixWrite(float* streams, const float* mix, const float* w_write,
-                      const float* update, int n_tokens, int n_embd, hipStream_t stream);
+                      const float* update, int n_tokens, int n_embd, hipStream_t stream,
+                      const float* update_extra = nullptr, bool bf16_streams = false);
 
 // Standard RMSNorm / LayerNorm / Residual / Activation / Concat / Argmax
 void LaunchRmsNorm(const float* x, const float* w, float* out,

@@ -367,7 +367,8 @@ __global__ void k_scatter_bf16_rows_to_f32(const uint16_t* __restrict__ src_bf16
       d_bf16_to_f32(src_bf16[static_cast<size_t>(r) * n_embd + j]);
 }
 
-__global__ void k_init_streams3(const float* __restrict__ x, float* __restrict__ streams,
+template <bool BF16_STREAMS>
+__global__ void k_init_streams3(const float* __restrict__ x, void* __restrict__ streams_raw,
                                 int n_tokens, int n_embd) {
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   int total = n_tokens * n_embd;
@@ -375,10 +376,18 @@ __global__ void k_init_streams3(const float* __restrict__ x, float* __restrict__
   int t = idx / n_embd;
   int j = idx % n_embd;
   float v = x[idx];
-  float* dst = streams + static_cast<size_t>(t) * 3 * n_embd;
-  dst[j] = v;
-  dst[n_embd + j] = v;
-  dst[2 * n_embd + j] = v;
+  if constexpr (BF16_STREAMS) {
+    uint16_t bv = d_f32_to_bf16(v);
+    uint16_t* dst = static_cast<uint16_t*>(streams_raw) + static_cast<size_t>(t) * 3 * n_embd;
+    dst[j] = bv;
+    dst[n_embd + j] = bv;
+    dst[2 * n_embd + j] = bv;
+  } else {
+    float* dst = static_cast<float*>(streams_raw) + static_cast<size_t>(t) * 3 * n_embd;
+    dst[j] = v;
+    dst[n_embd + j] = v;
+    dst[2 * n_embd + j] = v;
+  }
 }
 
 // ---------- Fused 3-stream Hyper-Connections ----------
@@ -475,28 +484,43 @@ k_hc_read_rmsnorm_q8_1(const float* __restrict__ streams,
   }
 }
 
-__global__ void k_hc_mix_write(float* __restrict__ streams,
+template <bool BF16_STREAMS>
+__global__ void k_hc_mix_write(void* __restrict__ streams_raw,
                                const float* __restrict__ mix,
                                const float* __restrict__ w_write,
                                const float* __restrict__ update,
+                               const float* __restrict__ update_extra,
                                int n_tokens, int n_embd) {
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   int total = n_tokens * n_embd;
   if (idx >= total) return;
   int t = idx / n_embd;
   int j = idx % n_embd;
-  float* s0 = streams + static_cast<size_t>(t) * 3 * n_embd;
-  float* s1 = s0 + n_embd;
-  float* s2 = s1 + n_embd;
-  float x0 = s0[j], x1 = s1[j], x2 = s2[j];
-  float u = update[idx];
-  // ggml_mul_mat(mix{3,3}, streams{3, N}): row r of mix dots with [x0, x1, x2]
+  float x0, x1, x2;
+  if constexpr (BF16_STREAMS) {
+    uint16_t* s0 = static_cast<uint16_t*>(streams_raw) + static_cast<size_t>(t) * 3 * n_embd;
+    x0 = d_bf16_to_f32(s0[j]);
+    x1 = d_bf16_to_f32(s0[n_embd + j]);
+    x2 = d_bf16_to_f32(s0[2 * n_embd + j]);
+  } else {
+    float* s0 = static_cast<float*>(streams_raw) + static_cast<size_t>(t) * 3 * n_embd;
+    x0 = s0[j]; x1 = s0[n_embd + j]; x2 = s0[2 * n_embd + j];
+  }
+  float u = update[idx] + (update_extra ? update_extra[idx] : 0.0f);
   float y0 = mix[0] * x0 + mix[1] * x1 + mix[2] * x2 + w_write[0] * u;
   float y1 = mix[3] * x0 + mix[4] * x1 + mix[5] * x2 + w_write[1] * u;
   float y2 = mix[6] * x0 + mix[7] * x1 + mix[8] * x2 + w_write[2] * u;
-  s0[j] = y0;
-  s1[j] = y1;
-  s2[j] = y2;
+  if constexpr (BF16_STREAMS) {
+    uint16_t* s0 = static_cast<uint16_t*>(streams_raw) + static_cast<size_t>(t) * 3 * n_embd;
+    s0[j] = d_f32_to_bf16(y0);
+    s0[n_embd + j] = d_f32_to_bf16(y1);
+    s0[2 * n_embd + j] = d_f32_to_bf16(y2);
+  } else {
+    float* s0 = static_cast<float*>(streams_raw) + static_cast<size_t>(t) * 3 * n_embd;
+    s0[j] = y0;
+    s0[n_embd + j] = y1;
+    s0[2 * n_embd + j] = y2;
+  }
 }
 
 // ---------- RMSNorm / LayerNorm / Activation / Helpers ----------
@@ -4111,12 +4135,13 @@ k_quant_planar_q8(const float* __restrict__ x,
 }
 
 // Register-resident zero-LDS HC Read/MixWrite + RMSNorm + PlanarActQ8 (100% coalesced, 0 LDS sh_v!)
-template <bool DO_MIX, bool DO_PAIR>
+template <bool DO_MIX, bool DO_PAIR, bool BF16_STREAMS, bool WRITE_Q8>
 __global__ void __launch_bounds__(256)
-k_hc_fused_dual_q8(float* __restrict__ streams,
+k_hc_fused_dual_q8(void* __restrict__ streams_raw,
                    const float* __restrict__ mix,
                    const float* __restrict__ w_write,
                    const float* __restrict__ update,
+                   const float* __restrict__ update_extra,
                    const float* __restrict__ w_read_a,
                    const float* __restrict__ norm_a,
                    float* __restrict__ out_a_f32,
@@ -4136,10 +4161,12 @@ k_hc_fused_dual_q8(float* __restrict__ streams,
   int lane = tid & 31;
   int nb   = n_embd >> 5;  // <= 128 (16 blocks/wave)
 
-  float* s0 = streams + static_cast<size_t>(t) * 3 * n_embd;
-  float* s1 = s0 + n_embd;
-  float* s2 = s1 + n_embd;
+  using StreamT = std::conditional_t<BF16_STREAMS, uint16_t, float>;
+  StreamT* s0 = static_cast<StreamT*>(streams_raw) + static_cast<size_t>(t) * 3 * n_embd;
+  StreamT* s1 = s0 + n_embd;
+  StreamT* s2 = s1 + n_embd;
   const float* upd = DO_MIX ? (update + static_cast<size_t>(t) * n_embd) : nullptr;
+  const float* upd_ex = (DO_MIX && update_extra != nullptr) ? (update_extra + static_cast<size_t>(t) * n_embd) : nullptr;
 
   float m00 = 0, m01 = 0, m02 = 0, m10 = 0, m11 = 0, m12 = 0, m20 = 0, m21 = 0, m22 = 0;
   float ww0 = 0, ww1 = 0, ww2 = 0;
@@ -4160,23 +4187,36 @@ k_hc_fused_dual_q8(float* __restrict__ streams,
   float sum_a = 0.0f;
   float sum_b = 0.0f;
 
-  int n_iter = (nb + 7) >> 3;  // 16 for 4096
+  int n_iter = (nb + 7) >> 3;  // 12 for 3072, 16 for 4096
 #pragma unroll
   for (int i = 0; i < 16; ++i) {
     if (i < n_iter) {
       int b = wave + (i << 3);
       if (b < nb) {
         int j = (b << 5) + lane;
-        float x0 = s0[j], x1 = s1[j], x2 = s2[j];
+        float x0, x1, x2;
+        if constexpr (BF16_STREAMS) {
+          x0 = d_bf16_to_f32(s0[j]);
+          x1 = d_bf16_to_f32(s1[j]);
+          x2 = d_bf16_to_f32(s2[j]);
+        } else {
+          x0 = s0[j]; x1 = s1[j]; x2 = s2[j];
+        }
         if constexpr (DO_MIX) {
-          float u = upd[j];
+          float u = upd[j] + (upd_ex ? upd_ex[j] : 0.0f);
           float y0 = m00 * x0 + m01 * x1 + m02 * x2 + ww0 * u;
           float y1 = m10 * x0 + m11 * x1 + m12 * x2 + ww1 * u;
           float y2 = m20 * x0 + m21 * x1 + m22 * x2 + ww2 * u;
-          s0[j] = y0;
-          s1[j] = y1;
-          s2[j] = y2;
-          x0 = y0; x1 = y1; x2 = y2;
+          if constexpr (BF16_STREAMS) {
+            uint16_t b0 = d_f32_to_bf16(y0);
+            uint16_t b1 = d_f32_to_bf16(y1);
+            uint16_t b2 = d_f32_to_bf16(y2);
+            s0[j] = b0; s1[j] = b1; s2[j] = b2;
+            x0 = d_bf16_to_f32(b0); x1 = d_bf16_to_f32(b1); x2 = d_bf16_to_f32(b2);
+          } else {
+            s0[j] = y0; s1[j] = y1; s2[j] = y2;
+            x0 = y0; x1 = y1; x2 = y2;
+          }
         }
         float a = wa0 * x0 + wa1 * x1 + wa2 * x2;
         va[i] = a;
@@ -4198,7 +4238,7 @@ k_hc_fused_dual_q8(float* __restrict__ streams,
     float wsb = warp_reduce_sum32(sum_b);
     if (lane == 0) smem_b[wave] = wsb;
   }
-  __syncthreads();
+  d_local_sync();
   if (tid < 32) {
     float ta = warp_reduce_sum32((tid < 8) ? smem_a[tid] : 0.0f);
     if (tid == 0) smem_a[0] = rsqrtf(ta / static_cast<float>(n_embd) + eps);
@@ -4207,13 +4247,13 @@ k_hc_fused_dual_q8(float* __restrict__ streams,
       if (tid == 0) smem_b[0] = rsqrtf(tb / static_cast<float>(n_embd) + eps);
     }
   }
-  __syncthreads();
+  d_local_sync();
 
   float inv_a = smem_a[0];
   float*     da_f32 = out_a_f32 ? (out_a_f32 + static_cast<size_t>(t) * n_embd) : nullptr;
-  int8_t*    da_i8  = out_a_i8 + static_cast<size_t>(t) * n_embd;
-  float*     da_sc  = out_a_sc + static_cast<size_t>(t) * nb;
-  BlockQ8_1* da_q8  = out_a_q8 ? (out_a_q8 + static_cast<size_t>(t) * nb) : nullptr;
+  int8_t*    da_i8  = WRITE_Q8 ? (out_a_i8 + static_cast<size_t>(t) * n_embd) : nullptr;
+  float*     da_sc  = WRITE_Q8 ? (out_a_sc + static_cast<size_t>(t) * nb) : nullptr;
+  BlockQ8_1* da_q8  = (WRITE_Q8 && out_a_q8) ? (out_a_q8 + static_cast<size_t>(t) * nb) : nullptr;
 
   float inv_b = 0.0f;
   float*     db_f32 = nullptr;
@@ -4223,9 +4263,11 @@ k_hc_fused_dual_q8(float* __restrict__ streams,
   if constexpr (DO_PAIR) {
     inv_b  = smem_b[0];
     db_f32 = out_b_f32 ? (out_b_f32 + static_cast<size_t>(t) * n_embd) : nullptr;
-    db_i8  = out_b_i8 + static_cast<size_t>(t) * n_embd;
-    db_sc  = out_b_sc + static_cast<size_t>(t) * nb;
-    db_q8  = out_b_q8 ? (out_b_q8 + static_cast<size_t>(t) * nb) : nullptr;
+    if constexpr (WRITE_Q8) {
+      db_i8  = out_b_i8 + static_cast<size_t>(t) * n_embd;
+      db_sc  = out_b_sc + static_cast<size_t>(t) * nb;
+      db_q8  = out_b_q8 ? (out_b_q8 + static_cast<size_t>(t) * nb) : nullptr;
+    }
   }
 
 #pragma unroll
@@ -4237,38 +4279,42 @@ k_hc_fused_dual_q8(float* __restrict__ streams,
         {
           float val = va[i] * inv_a * norm_a[j];
           if (da_f32) da_f32[j] = val;
-          float amax = warp_reduce_max32(fabsf(val));
-          float d = amax / 127.0f;
-          float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
-          int qi = max(-127, min(127, __float2int_rn(val * id)));
-          da_i8[j] = static_cast<int8_t>(qi);
-          if (lane == 0) da_sc[b] = d;
-          if (da_q8 != nullptr) {
-            float sum_q = warp_reduce_sum32(static_cast<float>(qi));
-            BlockQ8_1* qb = da_q8 + b;
-            qb->qs[lane] = static_cast<int8_t>(qi);
-            if (lane == 0) {
-              qb->d = d_f32_to_f16(d);
-              qb->s = d_f32_to_f16(d * sum_q);
+          if constexpr (WRITE_Q8) {
+            float amax = warp_reduce_max32(fabsf(val));
+            float d = amax / 127.0f;
+            float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+            int qi = max(-127, min(127, __float2int_rn(val * id)));
+            da_i8[j] = static_cast<int8_t>(qi);
+            if (lane == 0) da_sc[b] = d;
+            if (da_q8 != nullptr) {
+              float sum_q = warp_reduce_sum32(static_cast<float>(qi));
+              BlockQ8_1* qb = da_q8 + b;
+              qb->qs[lane] = static_cast<int8_t>(qi);
+              if (lane == 0) {
+                qb->d = d_f32_to_f16(d);
+                qb->s = d_f32_to_f16(d * sum_q);
+              }
             }
           }
         }
         if constexpr (DO_PAIR) {
           float val = vb[i] * inv_b * norm_b[j];
           if (db_f32) db_f32[j] = val;
-          float amax = warp_reduce_max32(fabsf(val));
-          float d = amax / 127.0f;
-          float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
-          int qi = max(-127, min(127, __float2int_rn(val * id)));
-          db_i8[j] = static_cast<int8_t>(qi);
-          if (lane == 0) db_sc[b] = d;
-          if (db_q8 != nullptr) {
-            float sum_q = warp_reduce_sum32(static_cast<float>(qi));
-            BlockQ8_1* qb = db_q8 + b;
-            qb->qs[lane] = static_cast<int8_t>(qi);
-            if (lane == 0) {
-              qb->d = d_f32_to_f16(d);
-              qb->s = d_f32_to_f16(d * sum_q);
+          if constexpr (WRITE_Q8) {
+            float amax = warp_reduce_max32(fabsf(val));
+            float d = amax / 127.0f;
+            float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+            int qi = max(-127, min(127, __float2int_rn(val * id)));
+            db_i8[j] = static_cast<int8_t>(qi);
+            if (lane == 0) db_sc[b] = d;
+            if (db_q8 != nullptr) {
+              float sum_q = warp_reduce_sum32(static_cast<float>(qi));
+              BlockQ8_1* qb = db_q8 + b;
+              qb->qs[lane] = static_cast<int8_t>(qi);
+              if (lane == 0) {
+                qb->d = d_f32_to_f16(d);
+                qb->s = d_f32_to_f16(d * sum_q);
+              }
             }
           }
         }
@@ -5750,10 +5796,16 @@ void LaunchScatterBf16RowsToF32(const uint16_t* src_bf16, const int32_t* dst_row
                      src_bf16, dst_rows, out_f32, n_embd);
 }
 
-void LaunchInitStreams3(const float* x, float* streams, int n_tokens, int n_embd, hipStream_t stream) {
+void LaunchInitStreams3(const float* x, float* streams, int n_tokens, int n_embd,
+                        hipStream_t stream, bool bf16_streams) {
   int total = n_tokens * n_embd;
-  hipLaunchKernelGGL(k_init_streams3, dim3((total + 255) / 256), dim3(256), 0, stream,
-                     x, streams, n_tokens, n_embd);
+  if (bf16_streams) {
+    hipLaunchKernelGGL((k_init_streams3<true>), dim3((total + 255) / 256), dim3(256), 0, stream,
+                       x, streams, n_tokens, n_embd);
+  } else {
+    hipLaunchKernelGGL((k_init_streams3<false>), dim3((total + 255) / 256), dim3(256), 0, stream,
+                       x, streams, n_tokens, n_embd);
+  }
 }
 
 void LaunchHcReadRmsNorm(const float* streams, const float* w_read, const float* norm,
@@ -5775,10 +5827,16 @@ void LaunchHcReadRmsNormQ8_1(const float* streams, const float* w_read, const fl
 }
 
 void LaunchHcMixWrite(float* streams, const float* mix, const float* w_write,
-                      const float* update, int n_tokens, int n_embd, hipStream_t stream) {
+                      const float* update, int n_tokens, int n_embd, hipStream_t stream,
+                      const float* update_extra, bool bf16_streams) {
   int total = n_tokens * n_embd;
-  hipLaunchKernelGGL(k_hc_mix_write, dim3((total + 255) / 256), dim3(256), 0, stream,
-                     streams, mix, w_write, update, n_tokens, n_embd);
+  if (bf16_streams) {
+    hipLaunchKernelGGL((k_hc_mix_write<true>), dim3((total + 255) / 256), dim3(256), 0, stream,
+                       streams, mix, w_write, update, update_extra, n_tokens, n_embd);
+  } else {
+    hipLaunchKernelGGL((k_hc_mix_write<false>), dim3((total + 255) / 256), dim3(256), 0, stream,
+                       streams, mix, w_write, update, update_extra, n_tokens, n_embd);
+  }
 }
 
 void LaunchRmsNorm(const float* x, const float* w, float* out,
@@ -6264,13 +6322,53 @@ void LaunchQuantizePlanarQ8(const float* x, const PlanarActQ8& out, int n_tokens
                      x, out.i8, out.sc, K);
 }
 
+template <bool DO_MIX, bool DO_PAIR>
+static void LaunchHcFusedDispatch(void* streams,
+                                  const float* mix, const float* w_write, const float* update,
+                                  const float* update_extra,
+                                  const float* w_read_a, const float* norm_a,
+                                  float* out_a_f32, const PlanarActQ8& out_a_pq8, BlockQ8_1* out_a_q8_opt,
+                                  const float* w_read_b, const float* norm_b,
+                                  float* out_b_f32, const PlanarActQ8* out_b_pq8, BlockQ8_1* out_b_q8_opt,
+                                  int n_tokens, int n_embd, float eps, hipStream_t stream,
+                                  bool bf16_streams, bool write_q8) {
+  int8_t* bi8 = out_b_pq8 ? out_b_pq8->i8 : nullptr;
+  float*  bsc = out_b_pq8 ? out_b_pq8->sc : nullptr;
+  if (bf16_streams) {
+    if (write_q8) {
+      hipLaunchKernelGGL((k_hc_fused_dual_q8<DO_MIX, DO_PAIR, true, true>), dim3(n_tokens), dim3(256), 0, stream,
+                         streams, mix, w_write, update, update_extra,
+                         w_read_a, norm_a, out_a_f32, out_a_pq8.i8, out_a_pq8.sc, out_a_q8_opt,
+                         w_read_b, norm_b, out_b_f32, bi8, bsc, out_b_q8_opt, n_embd, eps);
+    } else {
+      hipLaunchKernelGGL((k_hc_fused_dual_q8<DO_MIX, DO_PAIR, true, false>), dim3(n_tokens), dim3(256), 0, stream,
+                         streams, mix, w_write, update, update_extra,
+                         w_read_a, norm_a, out_a_f32, nullptr, nullptr, nullptr,
+                         w_read_b, norm_b, out_b_f32, nullptr, nullptr, nullptr, n_embd, eps);
+    }
+  } else {
+    if (write_q8) {
+      hipLaunchKernelGGL((k_hc_fused_dual_q8<DO_MIX, DO_PAIR, false, true>), dim3(n_tokens), dim3(256), 0, stream,
+                         streams, mix, w_write, update, update_extra,
+                         w_read_a, norm_a, out_a_f32, out_a_pq8.i8, out_a_pq8.sc, out_a_q8_opt,
+                         w_read_b, norm_b, out_b_f32, bi8, bsc, out_b_q8_opt, n_embd, eps);
+    } else {
+      hipLaunchKernelGGL((k_hc_fused_dual_q8<DO_MIX, DO_PAIR, false, false>), dim3(n_tokens), dim3(256), 0, stream,
+                         streams, mix, w_write, update, update_extra,
+                         w_read_a, norm_a, out_a_f32, nullptr, nullptr, nullptr,
+                         w_read_b, norm_b, out_b_f32, nullptr, nullptr, nullptr, n_embd, eps);
+    }
+  }
+}
+
 void LaunchHcReadRmsNormDualQ8(const float* streams, const float* w_read, const float* norm,
                                float* out_f32, const PlanarActQ8& out_pq8, BlockQ8_1* out_q8_opt,
-                               int n_tokens, int n_embd, float eps, hipStream_t stream) {
-  hipLaunchKernelGGL((k_hc_fused_dual_q8<false, false>), dim3(n_tokens), dim3(256), 0, stream,
-                     const_cast<float*>(streams), nullptr, nullptr, nullptr,
-                     w_read, norm, out_f32, out_pq8.i8, out_pq8.sc, out_q8_opt,
-                     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, n_embd, eps);
+                               int n_tokens, int n_embd, float eps, hipStream_t stream,
+                               bool bf16_streams, bool write_q8) {
+  LaunchHcFusedDispatch<false, false>(const_cast<float*>(streams), nullptr, nullptr, nullptr, nullptr,
+                                      w_read, norm, out_f32, out_pq8, out_q8_opt,
+                                      nullptr, nullptr, nullptr, nullptr, nullptr,
+                                      n_tokens, n_embd, eps, stream, bf16_streams, write_q8);
 }
 
 void LaunchHcReadRmsNormDualPair(const float* streams,
@@ -6278,23 +6376,24 @@ void LaunchHcReadRmsNormDualPair(const float* streams,
                                  float* out_a_f32, const PlanarActQ8& out_a_pq8, BlockQ8_1* out_a_q8_opt,
                                  const float* w_read_b, const float* norm_b,
                                  float* out_b_f32, const PlanarActQ8& out_b_pq8, BlockQ8_1* out_b_q8_opt,
-                                 int n_tokens, int n_embd, float eps, hipStream_t stream) {
-  hipLaunchKernelGGL((k_hc_fused_dual_q8<false, true>), dim3(n_tokens), dim3(256), 0, stream,
-                     const_cast<float*>(streams), nullptr, nullptr, nullptr,
-                     w_read_a, norm_a, out_a_f32, out_a_pq8.i8, out_a_pq8.sc, out_a_q8_opt,
-                     w_read_b, norm_b, out_b_f32, out_b_pq8.i8, out_b_pq8.sc, out_b_q8_opt,
-                     n_embd, eps);
+                                 int n_tokens, int n_embd, float eps, hipStream_t stream,
+                                 bool bf16_streams, bool write_q8) {
+  LaunchHcFusedDispatch<false, true>(const_cast<float*>(streams), nullptr, nullptr, nullptr, nullptr,
+                                     w_read_a, norm_a, out_a_f32, out_a_pq8, out_a_q8_opt,
+                                     w_read_b, norm_b, out_b_f32, &out_b_pq8, out_b_q8_opt,
+                                     n_tokens, n_embd, eps, stream, bf16_streams, write_q8);
 }
 
 void LaunchHcMixWriteReadDualQ8(float* streams,
                                 const float* mix, const float* w_write, const float* update,
                                 const float* w_read, const float* norm,
                                 float* out_f32, const PlanarActQ8& out_pq8, BlockQ8_1* out_q8_opt,
-                                int n_tokens, int n_embd, float eps, hipStream_t stream) {
-  hipLaunchKernelGGL((k_hc_fused_dual_q8<true, false>), dim3(n_tokens), dim3(256), 0, stream,
-                     streams, mix, w_write, update,
-                     w_read, norm, out_f32, out_pq8.i8, out_pq8.sc, out_q8_opt,
-                     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, n_embd, eps);
+                                int n_tokens, int n_embd, float eps, hipStream_t stream,
+                                const float* update_extra, bool bf16_streams, bool write_q8) {
+  LaunchHcFusedDispatch<true, false>(streams, mix, w_write, update, update_extra,
+                                     w_read, norm, out_f32, out_pq8, out_q8_opt,
+                                     nullptr, nullptr, nullptr, nullptr, nullptr,
+                                     n_tokens, n_embd, eps, stream, bf16_streams, write_q8);
 }
 
 void LaunchHcMixWriteReadDualPair(float* streams,
@@ -6303,12 +6402,12 @@ void LaunchHcMixWriteReadDualPair(float* streams,
                                   float* out_a_f32, const PlanarActQ8& out_a_pq8, BlockQ8_1* out_a_q8_opt,
                                   const float* w_read_b, const float* norm_b,
                                   float* out_b_f32, const PlanarActQ8& out_b_pq8, BlockQ8_1* out_b_q8_opt,
-                                  int n_tokens, int n_embd, float eps, hipStream_t stream) {
-  hipLaunchKernelGGL((k_hc_fused_dual_q8<true, true>), dim3(n_tokens), dim3(256), 0, stream,
-                     streams, mix, w_write, update,
-                     w_read_a, norm_a, out_a_f32, out_a_pq8.i8, out_a_pq8.sc, out_a_q8_opt,
-                     w_read_b, norm_b, out_b_f32, out_b_pq8.i8, out_b_pq8.sc, out_b_q8_opt,
-                     n_embd, eps);
+                                  int n_tokens, int n_embd, float eps, hipStream_t stream,
+                                  const float* update_extra, bool bf16_streams, bool write_q8) {
+  LaunchHcFusedDispatch<true, true>(streams, mix, w_write, update, update_extra,
+                                    w_read_a, norm_a, out_a_f32, out_a_pq8, out_a_q8_opt,
+                                    w_read_b, norm_b, out_b_f32, &out_b_pq8, out_b_q8_opt,
+                                    n_tokens, n_embd, eps, stream, bf16_streams, write_q8);
 }
 
 void LaunchLinearBf16PairHipblas(hipblasHandle_t blas,
