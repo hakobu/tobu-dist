@@ -104,7 +104,7 @@ enum class QuantMode : int {
 
 struct EngineOptions {
   uint32_t  max_context{65536};
-  uint32_t  max_batch{2048};     // prefill chunk rows (4096 for max prefill throughput)
+  uint32_t  max_batch{4096};     // prefill chunk rows (4096 amortizes 45 GB MoE weights 2x vs 2048)
   int       draft_depth{1};      // 0 = no MTP, 1..3 = built-in MTP
   bool      q8_non_experts{true}; // default legacy toggle (sets all groups to Q8_0 unless overridden)
   bool      fast_mode{false};    // --fast / TOBU_NEMO_FAST=1: validated T5_planar (IQ4 GDP K/V/Q + IQ4 head+rescore1024)

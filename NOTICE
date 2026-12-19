@@ -19,3 +19,6 @@ This product includes software from the following MIT-licensed projects (see THI
 DFlash2 design references (no source code copied):
 - z-lab/dflash (https://github.com/z-lab/dflash), MIT, Copyright (c) 2026 Z Lab
 - mikealanni/gufo (commit 499cd1a8), MIT, Copyright (c) 2026 gufo contributors
+
+Portions of the Mistral 5 Nano and Qwen4 gfx1151 kernel/scheduling optimizations are adapted from:
+- Crucible (https://github.com/jaedync/crucible-strix-halo), Apache-2.0, Copyright (c) 2026 Crucible contributors

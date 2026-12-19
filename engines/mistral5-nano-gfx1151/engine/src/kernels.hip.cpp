@@ -1,4 +1,5 @@
 // tobu-nemochonk: Fused HIP kernels for Mistral 5 Nano on AMD Strix Halo (gfx1151).
+// Portions adapted from Crucible (jaedync/crucible-strix-halo), Apache-2.0.
 #include "kernels.hpp"
 
 #include <hip/hip_fp16.h>
@@ -2829,6 +2830,7 @@ __global__ void k_moe_count(const int32_t* __restrict__ ids, int32_t* __restrict
   if (i < n_pairs) atomicAdd(&exp_cnt[ids[i]], 1);
 }
 
+template <int BN>
 __global__ void __launch_bounds__(512)
 k_moe_prefix_tiles(const int32_t* __restrict__ exp_cnt,
                    int32_t* __restrict__ exp_off,
@@ -2846,7 +2848,7 @@ k_moe_prefix_tiles(const int32_t* __restrict__ exp_cnt,
 
   int c = (e < n_experts) ? exp_cnt[e] : 0;
   sh_cnt[e] = c;
-  sh_ntiles[e] = (c + 63) >> 6;  // BN = 64 tokens per N-tile!
+  sh_ntiles[e] = (c + BN - 1) / BN;
   __syncthreads();
 
   if (e == 0) {
@@ -2868,10 +2870,10 @@ k_moe_prefix_tiles(const int32_t* __restrict__ exp_cnt,
     int nt = sh_ntiles[e];
     int tb = sh_tbase[e];
     for (int t = 0; t < nt; ++t) {
-      int rem = c - t * 64;
+      int rem = c - t * BN;
       tile_exp[tb + t] = e;
-      tile_off[tb + t] = off + t * 64;
-      tile_cnt[tb + t] = (rem > 64) ? 64 : rem;
+      tile_off[tb + t] = off + t * BN;
+      tile_cnt[tb + t] = (rem > BN) ? BN : rem;
     }
   }
 }
@@ -4043,6 +4045,8 @@ k_moe_planar_down_reduce(const int8_t* __restrict__ h_i8,
 // Zero-Spill Double-Buffered Grouped-Expert Planar MXFP4 iu8 WMMA (EBM=256, BN=64, BK=64, 55 KB LDS)!
 // Prefetches ONLY 2 raw MXFP4 uint4s (8 VGPRs) + 1 X uint4 (4 VGPRs), decodes via v_perm_b32 in store(),
 // and for ACT=true writes coalesced linear PlanarActQ8 via permlanex16 + v_perm_b32 (0 F32 write, 0 quantize launch!)
+// Grouped-Expert Planar MXFP4 iu8 WMMA (EBM=128, BN=128, BK=64 -> 4 M-waves x 2 N-waves, 44 KB LDS, zero spill).
+// Handles up to 128 routes/expert in a single weight pass (avg 80 routes/expert at B=4096) with bit-identical contraction.
 template <bool ACT>
 __global__ void __launch_bounds__(256)
 k_moe_grouped_planar_mxfp4_wmma(const int8_t* __restrict__ x_i8,
@@ -4058,7 +4062,7 @@ k_moe_grouped_planar_mxfp4_wmma(const int8_t* __restrict__ x_i8,
                                 int8_t* __restrict__ out_i8,
                                 float* __restrict__ out_sc,
                                 int M, int K, float relu_clamp) {
-  constexpr int EBM = 256, BN = 64, EKS = 2, ERW = 5;
+  constexpr int EBM = 128, BN = 128, EKS = 2, ERW = 5;
   int tile_id = blockIdx.y;
   if (tile_id >= total_tiles[0]) return;
 
@@ -4067,56 +4071,62 @@ k_moe_grouped_planar_mxfp4_wmma(const int8_t* __restrict__ x_i8,
   __shared__ float Xsc[2][EKS][BN];
   __shared__ alignas(16) float Wsf[2][EBM / 32][EKS][32];
 
-  int tid  = threadIdx.x;
-  int lane = tid & 31;
-  int sub  = lane & 15;
-  int par  = lane >> 4;
-  int wave = tid >> 5;  // 0..7 -> 32 M-rows/wave
+  int tid    = threadIdx.x;
+  int lane   = tid & 31;
+  int sub    = lane & 15;
+  int par    = lane >> 4;
+  int wave   = tid >> 5;   // 0..7
+  int wave_m = wave & 3;   // 0..3 -> 32 M-rows/wave
+  int wave_n = wave >> 2;  // 0..1 -> 64 N-tokens/wave
 
-  int exp_id = tile_exp[tile_id];
-  int t_off  = tile_off[tile_id];
-  int t_cnt  = tile_cnt[tile_id];
-  int nt     = (t_cnt + 15) >> 4;  // 1..4
-  int rb     = blockIdx.x * EBM;
-  int row0   = rb + wave * 32;
-  int kbs    = K >> 5;
-  int stages = kbs >> 1;
+  int exp_id  = tile_exp[tile_id];
+  int t_off   = tile_off[tile_id];
+  int t_cnt   = tile_cnt[tile_id];
+  int n0      = wave_n * 64;
+  int t_cnt_w = max(0, min(64, t_cnt - n0));
+  int nt_w    = (t_cnt_w + 15) >> 4;  // 0..4
+  int rb      = blockIdx.x * EBM;
+  int row0    = rb + wave_m * 32;
+  int kbs     = K >> 5;
+  int stages  = kbs >> 1;
 
   size_t ebase = static_cast<size_t>(exp_id) * M + rb;
 
-  // 256 threads load 64 * 4 = 256 uint4s of X (1 uint4/thread, 100% coalesced!)
-  int xr    = tid >> 2;  // 0..63
-  int xpart = tid & 3;   // 0..3
-  const int8_t* xsrc = x_i8 + static_cast<size_t>(t_off + min(xr, t_cnt - 1)) * K + xpart * 16;
-  int sr    = tid & 63;
-  int sk    = tid >> 6;  // 0..1 for tid < 128
-  const float* xssrc = x_sc + static_cast<size_t>(t_off + min(sr, t_cnt - 1)) * kbs + (tid < 128 ? sk : 0);
-
-  // 256 threads load 256 * 2 = 512 raw MXFP4 uint4s of W (2 uint4s/thread, 100% coalesced!)
-  const uint8_t* wsrc[2];
-  int wr[2], wk[2];
+  // 256 threads load 128 * 4 = 512 uint4s of X (2 uint4s/thread, 100% coalesced)
+  const int8_t* xsrc[2];
+  int xr[2], xpart[2];
 #pragma unroll
   for (int j = 0; j < 2; ++j) {
-    int idx = tid + 256 * j;
-    wr[j]   = idx >> 1;
-    wk[j]   = idx & 1;
-    wsrc[j] = w_exps + (ebase + wr[j]) * stride + wk[j] * 16;
+    int idx  = tid + 256 * j;
+    xr[j]    = idx >> 2;   // 0..127
+    xpart[j] = idx & 3;    // 0..3
+    xsrc[j]  = x_i8 + static_cast<size_t>(t_off + min(xr[j], t_cnt - 1)) * K + xpart[j] * 16;
   }
-  const uint8_t* ssrc = w_sc + ((static_cast<size_t>(exp_id) * (M >> 5) + (rb >> 5) + wave) * kbs) * 32 + lane;
+  // 256 threads load 128 * 2 = 256 floats of Xsc (1 float/thread)
+  int sr = tid & 127;  // 0..127
+  int sk = tid >> 7;   // 0..1
+  const float* xssrc = x_sc + static_cast<size_t>(t_off + min(sr, t_cnt - 1)) * kbs + sk;
 
-  uint4 pre_x, pre_w[2];
+  // 256 threads load 128 * 2 = 256 raw MXFP4 uint4s of W (1 uint4/thread, 100% coalesced)
+  int wr = tid >> 1;  // 0..127
+  int wk = tid & 1;   // 0..1
+  const uint8_t* wsrc = w_exps + (ebase + wr) * stride + wk * 16;
+
+  // 256 threads load 4 * 2 * 32 = 256 UE8M0 scale bytes (1 byte/thread)
+  const uint8_t* ssrc = w_sc + ((static_cast<size_t>(exp_id) * (M >> 5) + (rb >> 5) + wave_m) * kbs + wave_n) * 32 + lane;
+
+  uint4 pre_x[2], pre_w;
   float pre_xs;
-  uint8_t pre_s[2];
+  uint8_t pre_s;
 
   auto fetch = [&](int st) {
-    pre_x = *reinterpret_cast<const uint4*>(xsrc + static_cast<size_t>(st) * 64);
-    if (tid < 128) pre_xs = xssrc[st * 2];
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
-      pre_w[j] = *reinterpret_cast<const uint4*>(wsrc[j] + static_cast<size_t>(st) * 32);
+      pre_x[j] = *reinterpret_cast<const uint4*>(xsrc[j] + static_cast<size_t>(st) * 64);
     }
-    pre_s[0] = ssrc[(st * 2 + 0) * 32];
-    pre_s[1] = ssrc[(st * 2 + 1) * 32];
+    pre_xs = xssrc[st * 2];
+    pre_w  = *reinterpret_cast<const uint4*>(wsrc + static_cast<size_t>(st) * 32);
+    pre_s  = ssrc[(st * 2) * 32];
   };
   auto dec_lo = [](const uint4& q) {
     return make_uint4(static_cast<uint32_t>(d_e2m1_i8(q.x & 0x0F0F0F0Fu)),
@@ -4131,15 +4141,14 @@ k_moe_grouped_planar_mxfp4_wmma(const int8_t* __restrict__ x_i8,
                       static_cast<uint32_t>(d_e2m1_i8((q.w >> 4) & 0x0F0F0F0Fu)));
   };
   auto store = [&](int b) {
-    Xs[b][xr][xpart] = pre_x;
-    if (tid < 128) Xsc[b][sk][sr] = pre_xs;
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
-      Ws[b][wr[j]][wk[j] * 2 + 0] = dec_lo(pre_w[j]);
-      Ws[b][wr[j]][wk[j] * 2 + 1] = dec_hi(pre_w[j]);
+      Xs[b][xr[j]][xpart[j]] = pre_x[j];
     }
-    Wsf[b][wave][0][lane] = d_e8m0_to_fp32_half(pre_s[0]);
-    Wsf[b][wave][1][lane] = d_e8m0_to_fp32_half(pre_s[1]);
+    Xsc[b][sk][sr] = pre_xs;
+    Ws[b][wr][wk * 2 + 0] = dec_lo(pre_w);
+    Ws[b][wr][wk * 2 + 1] = dec_hi(pre_w);
+    Wsf[b][wave_m][wave_n][lane] = d_e8m0_to_fp32_half(pre_s);
   };
 
   f32x8_t acc[4][2];
@@ -4157,38 +4166,40 @@ k_moe_grouped_planar_mxfp4_wmma(const int8_t* __restrict__ x_i8,
     int b = st & 1;
     if (st + 1 < stages) fetch(st + 1);
 
+    if (nt_w > 0) {
 #pragma unroll
-    for (int k = 0; k < EKS; ++k) {
-      i32x4_t a[2][2];
-      f32x8_t rs[2];
+      for (int k = 0; k < EKS; ++k) {
+        i32x4_t a[2][2];
+        f32x8_t rs[2];
 #pragma unroll
-      for (int i = 0; i < 2; ++i) {
-        uint4 u0 = Ws[b][wave * 32 + 16 * i + sub][k * 2 + 0];
-        uint4 u1 = Ws[b][wave * 32 + 16 * i + sub][k * 2 + 1];
-        a[i][0] = {static_cast<int>(u0.x), static_cast<int>(u0.y), static_cast<int>(u0.z), static_cast<int>(u0.w)};
-        a[i][1] = {static_cast<int>(u1.x), static_cast<int>(u1.y), static_cast<int>(u1.z), static_cast<int>(u1.w)};
-        float4 r0 = *reinterpret_cast<const float4*>(&Wsf[b][wave][k][par * 16 + 8 * i]);
-        float4 r1 = *reinterpret_cast<const float4*>(&Wsf[b][wave][k][par * 16 + 8 * i + 4]);
-        rs[i] = {r0.x, r0.y, r0.z, r0.w, r1.x, r1.y, r1.z, r1.w};
-      }
+        for (int i = 0; i < 2; ++i) {
+          uint4 u0 = Ws[b][wave_m * 32 + 16 * i + sub][k * 2 + 0];
+          uint4 u1 = Ws[b][wave_m * 32 + 16 * i + sub][k * 2 + 1];
+          a[i][0] = {static_cast<int>(u0.x), static_cast<int>(u0.y), static_cast<int>(u0.z), static_cast<int>(u0.w)};
+          a[i][1] = {static_cast<int>(u1.x), static_cast<int>(u1.y), static_cast<int>(u1.z), static_cast<int>(u1.w)};
+          float4 r0 = *reinterpret_cast<const float4*>(&Wsf[b][wave_m][k][par * 16 + 8 * i]);
+          float4 r1 = *reinterpret_cast<const float4*>(&Wsf[b][wave_m][k][par * 16 + 8 * i + 4]);
+          rs[i] = {r0.x, r0.y, r0.z, r0.w, r1.x, r1.y, r1.z, r1.w};
+        }
 #pragma unroll
-      for (int t = 0; t < 4; ++t) {
-        if (t < nt) {
-          int cl = t * 16 + sub;
-          uint4 x0u = Xs[b][cl][k * 2 + 0];
-          uint4 x1u = Xs[b][cl][k * 2 + 1];
-          i32x4_t x0 = {static_cast<int>(x0u.x), static_cast<int>(x0u.y), static_cast<int>(x0u.z), static_cast<int>(x0u.w)};
-          i32x4_t x1 = {static_cast<int>(x1u.x), static_cast<int>(x1u.y), static_cast<int>(x1u.z), static_cast<int>(x1u.w)};
-          float xs = Xsc[b][k][cl];
-          i32x8_t z = {0, 0, 0, 0, 0, 0, 0, 0};
-          i32x8_t c0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a[0][0], true, x0, z, false);
-          c0         = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a[0][1], true, x1, c0, false);
-          i32x8_t c1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a[1][0], true, x0, z, false);
-          c1         = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a[1][1], true, x1, c1, false);
+        for (int t = 0; t < 4; ++t) {
+          if (t < nt_w) {
+            int cl = n0 + t * 16 + sub;
+            uint4 x0u = Xs[b][cl][k * 2 + 0];
+            uint4 x1u = Xs[b][cl][k * 2 + 1];
+            i32x4_t x0 = {static_cast<int>(x0u.x), static_cast<int>(x0u.y), static_cast<int>(x0u.z), static_cast<int>(x0u.w)};
+            i32x4_t x1 = {static_cast<int>(x1u.x), static_cast<int>(x1u.y), static_cast<int>(x1u.z), static_cast<int>(x1u.w)};
+            float xs = Xsc[b][k][cl];
+            i32x8_t z = {0, 0, 0, 0, 0, 0, 0, 0};
+            i32x8_t c0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a[0][0], true, x0, z, false);
+            c0         = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a[0][1], true, x1, c0, false);
+            i32x8_t c1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a[1][0], true, x0, z, false);
+            c1         = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a[1][1], true, x1, c1, false);
 #pragma unroll
-          for (int l = 0; l < 8; ++l) {
-            acc[t][0][l] += static_cast<float>(c0[l]) * (rs[0][l] * xs);
-            acc[t][1][l] += static_cast<float>(c1[l]) * (rs[1][l] * xs);
+            for (int l = 0; l < 8; ++l) {
+              acc[t][0][l] += static_cast<float>(c0[l]) * (rs[0][l] * xs);
+              acc[t][1][l] += static_cast<float>(c1[l]) * (rs[1][l] * xs);
+            }
           }
         }
       }
@@ -4198,14 +4209,16 @@ k_moe_grouped_planar_mxfp4_wmma(const int8_t* __restrict__ x_i8,
     __syncthreads();
   }
 
+  if (nt_w == 0) return;
+
   if constexpr (ACT) {
     // Fused ACT + PlanarActQ8 requantization with coalesced 16B linear uint4 stores via permlanex16 + v_perm_b32!
     int nb_out = M >> 5;
     int b_idx  = row0 >> 5;
 #pragma unroll
     for (int t = 0; t < 4; ++t) {
-      if (t < nt) {
-        int cl = t * 16 + sub;
+      if (t < nt_w) {
+        int cl = n0 + t * 16 + sub;
         float top = 0.0f;
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
@@ -4246,8 +4259,8 @@ k_moe_grouped_planar_mxfp4_wmma(const int8_t* __restrict__ x_i8,
   } else {
 #pragma unroll
     for (int t = 0; t < 4; ++t) {
-      if (t < nt) {
-        int cl = t * 16 + sub;
+      if (t < nt_w) {
+        int cl = n0 + t * 16 + sub;
         if (cl < t_cnt) {
           float* dst = out_f32 + static_cast<size_t>(t_off + cl) * M;
 #pragma unroll
@@ -4711,7 +4724,7 @@ void LaunchMoeGroupedPrepare(const int32_t* ids, const BlockQ8_1* lat_q8,
   (void)hipMemsetAsync(sc.exp_cnt, 0, static_cast<size_t>(n_experts) * sizeof(int32_t), stream);
   hipLaunchKernelGGL(k_moe_count, dim3((n_pairs + 255) / 256), dim3(256), 0, stream,
                      ids, sc.exp_cnt, n_pairs);
-  hipLaunchKernelGGL(k_moe_prefix_tiles, dim3(1), dim3(512), 0, stream,
+  hipLaunchKernelGGL((k_moe_prefix_tiles<64>), dim3(1), dim3(512), 0, stream,
                      sc.exp_cnt, sc.exp_off, sc.exp_cur,
                      sc.tile_exp, sc.tile_off, sc.tile_cnt, sc.total_tiles, n_experts);
   hipLaunchKernelGGL(k_moe_scatter_lat_q8, dim3(n_pairs), dim3(32), 0, stream,
@@ -4918,7 +4931,7 @@ void LaunchMoeGroupedPreparePlanar(const int32_t* ids, const PlanarActQ8& lat,
   (void)hipMemsetAsync(sc.exp_cnt, 0, static_cast<size_t>(n_experts) * sizeof(int32_t), stream);
   hipLaunchKernelGGL(k_moe_count, dim3((n_pairs + 255) / 256), dim3(256), 0, stream,
                      ids, sc.exp_cnt, n_pairs);
-  hipLaunchKernelGGL(k_moe_prefix_tiles, dim3(1), dim3(512), 0, stream,
+  hipLaunchKernelGGL((k_moe_prefix_tiles<128>), dim3(1), dim3(512), 0, stream,
                      sc.exp_cnt, sc.exp_off, sc.exp_cur,
                      sc.tile_exp, sc.tile_off, sc.tile_cnt, sc.total_tiles, n_experts);
   hipLaunchKernelGGL(k_moe_scatter_planar_lat, dim3(n_pairs), dim3(32), 0, stream,
@@ -4932,8 +4945,8 @@ void LaunchMoeGroupedPlanarMxfp4Wmma(const PlanarActQ8& x_sorted, const PlanarMx
                                      int n_tokens, int k_used, int n_experts,
                                      int M, int K, bool apply_act, float relu_clamp,
                                      hipStream_t stream) {
-  int max_tiles = (n_tokens * k_used + 63) / 64 + n_experts;
-  dim3 grid((M + 255) / 256, max_tiles);
+  int max_tiles = (n_tokens * k_used + 127) / 128 + n_experts;
+  dim3 grid((M + 127) / 128, max_tiles);
   if (apply_act && out_sorted_pq8 != nullptr) {
     hipLaunchKernelGGL((k_moe_grouped_planar_mxfp4_wmma<true>), grid, dim3(256), 0, stream,
                        x_sorted.i8, x_sorted.sc, w_exps.w, w_exps.sc, w_exps.stride,
