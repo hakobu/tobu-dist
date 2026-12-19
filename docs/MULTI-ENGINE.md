@@ -257,8 +257,8 @@ DeepSeek-V4.1-Flash-1214 runs tensor-parallel (TP2) across two Strix Halo boxes 
 ## Implementation status (v0.10.0)
 
 Done:
-- `engines/registry.json`, four manifests: qwen4 (`available`, default), mistral5-nano (`available`, release binary
-  pin still a `TODO-final` placeholder until the v0.10.0 asset is built), qwen38 (`source-only`), DS41 (`coming-soon`);
+- `engines/registry.json`, four manifests: qwen4 (`available`, default), mistral5-nano (`available`, reproducible
+  release binary pinned), qwen38 (`source-only`), DS41 (`coming-soon`);
   qwen4 presets `default` (the v0.9.0 serve defaults, moved out of `serve.sh`), `fast` and `low-mem`; mistral5-nano
   presets `default` and `fast`.
 - `scripts/engines.py` (list/resolve/shell/validate, `validate --release` fails on TODO placeholders),

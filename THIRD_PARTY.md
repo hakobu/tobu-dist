@@ -62,7 +62,7 @@ naming its origin; tobu's changes inside upstream files are marked `tobu`.
 
 | what | where | origin | license |
 |---|---|---|---|
-| Portions of the `gfx1151` prefill/decode kernel optimizations of `tobu-mistral5-nano` (marked `Portions adapted from Crucible` at each place) | `engines/mistral5-nano-gfx1151/engine/src/kernels.hip.cpp`, `kernels.hpp` | **Crucible** (<https://github.com/jaedync/crucible-strix-halo>), commit TODO-final (the commit the adaptations were taken from), modified by hakobu GmbH for the NemoChonk-Nano architecture | Apache-2.0, Copyright 2026 jaedync. License text identical to `LICENSE`; upstream NOTICE in `third_party/crucible/NOTICE` |
+| Portions of the `gfx1151` prefill/decode kernel optimizations of `tobu-mistral5-nano` (marked `Portions adapted from Crucible` at each place) | `engines/mistral5-nano-gfx1151/engine/src/kernels.hip.cpp`, `kernels.hpp` | **Crucible** (<https://github.com/jaedync/crucible-strix-halo>), tag `v0.49.0`, commit `6ba3a5246520aad8269f58202a041bceb212e949`, modified by hakobu GmbH for the NemoChonk-Nano architecture | Apache-2.0, Copyright 2026 jaedync. License text identical to `LICENSE`; upstream NOTICE in `third_party/crucible/NOTICE` |
 | Gateway design (forward unchanged, rewrite only the model id, readiness marking) | `server/gateway.py` | crucible-kiln gateway, design only, no code copied | Apache-2.0 (tobu code) |
 
 Clean-room note: some Flash-Next prefill techniques (paired IQ gate/up and register-resident IQ4_NL down) were chosen

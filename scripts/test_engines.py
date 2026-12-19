@@ -38,7 +38,7 @@ V090_FILES = [
 ]
 V090_HF = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad"
 V0100_Q4_BIN = "235246e4c94977ef7f2a47787c272abc1826739cf78e3735f225df7a1474f6be"
-V0100_NANO_BIN = ""   # TODO-final: sha256 of the published tobu-mistral5-nano (placeholder in the manifest until then)
+V0100_NANO_BIN = "fc4869be7f6e96a38d27ad5f3c5d31d959d4c261c38b450153d3af0432cb3451"
 V0100_NANO_HF = "https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF/resolve/5b23cecc099385045e5a93341377e3996b42a536"
 V0100_NANO_FILES = [
     "NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf 52fdf74c8b99e85edf99ba063331668c2001119cc6b1c3d505ac723499928115",
@@ -98,6 +98,10 @@ def main() -> int:
         check("validate --release rejects TODO placeholders", any("placeholder" in e for e in rel_errs), str(rel_errs))
     else:
         check("mistral5-nano binary pin is final", pending == "0" and SHA_OK(nano_rel["sha256"]), str(nano_rel))
+        nurl = bash_eval(["mistral5-nano"], 'echo "$ED_BIN_URL|$ED_BIN_SIZE"')
+        check("mistral5-nano release URL + size",
+              nurl == "https://github.com/hakobu/tobu-dist/releases/download/v0.10.0/tobu-mistral5-nano|2545592", nurl)
+        check("validate --release passes", not E.validate(release=True), str(E.validate(release=True)))
 
     for _, m in E.entries():
         if m["status"] == "coming-soon":

@@ -18,7 +18,7 @@
     "commit": "6ba3a5246520aad8269f58202a041bceb212e949"
   },
   "hardware": "AMD Ryzen AI Max+ 395, Radeon 8060S (gfx1151), 128 GB unified memory, ROCm 10.1 (tobu-build:gfx1151, ICU 74)",
-  "power_profile": "halo1: 120 W / high-power profile (measured power1_average 69-138 W across decode/prefill); halo2 cross-check: ~85 W default profile",
+  "power_profile": "box1: 120 W / high-power profile (measured power1_average 69-138 W across decode/prefill); box2 cross-check: ~85 W default profile",
   "model": {
     "main": "NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
     "main_sha256": "52fdf74c8b99e85edf99ba063331668c2001119cc6b1c3d505ac723499928115",
@@ -27,7 +27,7 @@
     "non_expert_quant": "exact Q8_0 (default; --bf16-nonexp optional)",
     "speculative_default": "built-in MTP PlanTree2 (--draft 3, provably lossless greedy + exact tree sampling)"
   },
-  "progression_halo1_120w": [
+  "progression_box1_120w": [
     {
       "stage": "pre-Crucible baseline",
       "commit": "2928509",
@@ -61,7 +61,7 @@
       "notes": "Reproducible binary fc4869be; PlanTree2 d=3, zero-LDS vec8 MQA, single-kernel fused GDP + zero-copy GdpBankMap, COLS=2 streaming GEMVs, 32K+7K IQ4 draft head"
     }
   ],
-  "halo1_120w_reproducible_binary": {
+  "box1_120w_reproducible_binary": {
     "speculative_invariance": "28/28 bit-exact greedy SHA-256 across d=0, d=2, d=3 (DecodeGreedy & DecodeCycle), and d=5",
     "synthetic_suites": [
       {"suite": "short-64", "n": 64,    "ngen": 160, "draft": 0, "cycle": false, "pf_tps": 283.8,  "tg_tps": 38.98, "tok_per_cycle": 1.00, "accepted": 0,   "drafted": 0,   "mean_w": 69.3,  "sha": "f26c0664135cd69a", "exact": true},
@@ -96,8 +96,8 @@
       {"suite": "long_4k",  "ngen": 160, "draft": 3, "pf_tps": 2241.8, "tg_tps": 61.15, "tok_per_cycle": 2.22, "accepted": 88, "drafted": 183, "mean_w": 114.6, "sha": "a110922b79badfb2", "exact": true}
     ]
   },
-  "halo2_85w_d3_verification": {
-    "power_profile": "~85 W default profile (halo2)",
+  "box2_85w_d3_verification": {
+    "power_profile": "~85 W default profile (box2)",
     "all_exact": true,
     "short_64_d3_tg_tps": 77.43,
     "short_64_d3_tok_per_cycle": 2.81,

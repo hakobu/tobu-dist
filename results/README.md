@@ -1,5 +1,19 @@
 # Where every number in the README comes from
 
+## Mistral 5 Nano edition (`results/2026-12-mistral5-nano/`)
+
+Machine: **Bosgame M5 (AMD Ryzen AI Max+ 395, Radeon 8060S / `gfx1151`, 128 GB unified memory)** in the **120 W power
+profile** ("box1"; cross-check on a second box, "box2", in the ~85 W default profile). Model:
+`ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF` @ `5b23cecc…`, `MXFP4`, exact Q8_0 non-experts, greedy, single request,
+reproducible release binary `tobu-mistral5-nano` sha256 `fc4869be7f6e96a38d27ad5f3c5d31d959d4c261c38b450153d3af0432cb3451`.
+
+| README value | file | prompt & settings |
+|---|---|---|
+| Prefill **2,422 / 2,353 / 2,250 tok/s** (4K / 16K / 32K tokens) | `2026-12-mistral5-nano/nano-v0100-box1-120w-receipt.json` (`progression_box1_120w`, final stage; `box1_120w_reproducible_binary.synthetic_suites`) | `pf-4k`, `pf-16k`, `pf-32k`, 120 W |
+| Decode **77.1 tok/s** short, **69.4 / 62.1 / 64.3 tok/s** after 4K / 16K / 32K | same file, `draft: 3` rows | `short-64` (64-token prompt, 160 out), `pf-*` (160 / 64 / 160 out), default `--draft 3`, greedy, 28/28 SHA-256 identical across `d=0/2/3/5` |
+| Second box, 85 W: decode 77.4 tok/s short, prefill 2,171 tok/s at 4K | same file, `box2_85w_d3_verification` | ~85 W default profile |
+| llama.cpp baseline: `pp4096` **544.77 tok/s**, `tg128` **34.21 tok/s** → tobu **4.4×** prefill (2,422 / 544.77), **2.3×** decode (77.1 / 34.21) | measured by the engine developer on box1 (120 W) with llama.cpp `b13450`, Vulkan backend, `llama-bench -p 4096 -n 128`, same GGUF file; reported in the engine development log, raw `llama-bench` output not committed | single request, same box, same model file |
+
 ## Qwen4-35B-A3B edition (`results/2026-12-qwen4-35b-a3b/`)
 
 Machine for all runs: **one AMD Strix Halo (Ryzen AI Max+ 395, Radeon 8060S / `gfx1151`, 128 GB unified memory)** at

@@ -1,9 +1,9 @@
-<!-- DRAFT for the GitHub release body of v0.10.0. Every "TODO-final" must be replaced before publishing.
+<!-- GitHub release body of v0.10.0.
      Speed only: no quality claims. Every number: 120 W profile, Bosgame M5 / Strix Halo 128 GB. -->
 
 # tobu `v0.10.0`: Mistral 5 Nano joins Qwen4, two engines, one port
 
-## Mistral 5 Nano on one Strix Halo box: 2,416 tok/s prefill (TODO-final), plus Qwen4 at 3,701 tok/s
+## Mistral 5 Nano on one Strix Halo box: 2,422 tok/s prefill, 77 tok/s decode, 4.4× / 2.3× llama.cpp
 
 One AMD Ryzen AI Max+ 395 mini PC (**Bosgame M5, 128 GB unified memory, 120 W profile**), single request.
 `v0.10.0` adds a second edition with its own engine, a registry to install either or both, and a gateway that serves
@@ -11,24 +11,27 @@ all of them on one port.
 
 | 120 W profile, Bosgame M5 / Strix Halo 128 GB | **Mistral 5 Nano** (`tobu-mistral5-nano`, MXFP4) | **Qwen4-35B-A3B** (`tobu-q4-35b`, `UD-Q4_K_XL`) |
 |---|---:|---:|
-| Prefill, 4K prompt | **2,416 tok/s** (TODO-final) | **3,701 tok/s** |
-| Prefill, 16K prompt | **2,352 tok/s** (TODO-final) | — |
-| Prefill, 32K prompt | **2,257 tok/s** (TODO-final) | **3,425 tok/s** (36K tokens) |
-| Decode, single request | **TODO-final** tok/s | up to **199.9 tok/s** (JSON extraction), **157.8 tok/s** (code) |
+| Prefill, 4K prompt | **2,422 tok/s** (llama.cpp: 545) | **3,701 tok/s** |
+| Prefill, 16K prompt | **2,353 tok/s** | — |
+| Prefill, 32K prompt | **2,250 tok/s** | **3,425 tok/s** (36K tokens) |
+| Decode, single request | **77.1 tok/s** short, **69.4** after 4K, **62.1** after 16K, **64.3** after 32K (llama.cpp: 34.2) | up to **199.9 tok/s** (JSON extraction), **157.8 tok/s** (code) |
 
 Qwen4 binary is the `v0.9.3` binary, unchanged in this release. Prefill: `exact`, `chunk=4096` + MTP
 (`q4-v093-prefill-receipt.json`). Decode: greedy, DFlash2 + MTP, 120 W section of `q4-fast-preset-receipt.json`
-(measured on `v0.9.1`; decode unchanged in `v0.9.3`). vs llama.cpp on the same box: TODO-final (only with a measured receipt).
+(measured on `v0.9.1`; decode unchanged in `v0.9.3`). Mistral 5 Nano: exact Q8_0 non-experts, default `--draft 3` (MTP + 2-branch tree), greedy output bit-identical to plain decoding
+(SHA-256 over `d=0/2/3/5`). llama.cpp: `b13450`, Vulkan (its fastest backend here), same GGUF, `llama-bench` `pp4096` / `tg128`,
+same box. Receipt: `results/2026-12-mistral5-nano/nano-v0100-box1-120w-receipt.json`. Same binary on a second box in the 85 W profile: same decode speed (77.4 tok/s short), 2,171 tok/s prefill at 4K.
 
 ### How (Mistral 5 Nano)
 
 - **New standalone engine** `tobu-mistral5-nano` (C++20/HIP for `gfx1151`), its own OpenAI + Anthropic server,
-  built-in MTP drafting (depth 2), optional Pixtral vision, RAM prefix cache.
+  built-in MTP drafting (depth 3, confidence-gated 2-branch tree), optional Pixtral vision, RAM prefix cache.
 - **Prefill:** native `gfx1151` BF16 WMMA MoE (E2M1 → BF16 in 8 ops, 16–24 KB LDS), single-kernel fused scan for the
   recurrent layers, 128-key gather attention (FP16 WMMA, FP32 PV) for MQA prefill, zero-VRAM expand-to-BF16 dense
   GEMM tiles, fused MoE add, B=4096 prefill batches.
-- **Decode:** lossless 32K+band draft LM head for MTP (+5.4 to +7.7 % MTP decode, TODO-final with receipt),
-  lossless Q4 LM-head screen with exact rescore.
+- **Decode:** MTP depth 3 with a confidence-gated 2-branch draft tree verified in one pass (up to 8 rows), grouped
+  expert dedup, one fused kernel per recurrent layer with zero-copy state rollback, vectorized MQA decode, lossless
+  draft LM head and Q4 LM-head screen with exact rescore. 56 → 77 tok/s on the same day, output unchanged.
 - Portions of the kernel work are adapted from **[Crucible](https://github.com/jaedync/crucible-strix-halo)**
   by jaedync (Apache-2.0). Thank you. Attribution in `NOTICE`, `THIRD_PARTY.md` and `third_party/crucible/NOTICE`.
 
@@ -71,6 +74,6 @@ the pinned repository). Qwen4 weights: Apache-2.0. Weights are downloaded from H
 ### Release assets
 
 ```text
-TODO-final  tobu-mistral5-nano
+fc4869be7f6e96a38d27ad5f3c5d31d959d4c261c38b450153d3af0432cb3451  tobu-mistral5-nano   (2,545,592 bytes, reproducible)
 235246e4c94977ef7f2a47787c272abc1826739cf78e3735f225df7a1474f6be  tobu-q4-35b   (same bytes as v0.9.3)
 ```
