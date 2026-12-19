@@ -528,15 +528,16 @@ bool NemoEngine::Load(const std::string& gguf_path, const EngineOptions& opts, s
   // Release the 56 GiB model GGUF mmap before scratch / mmproj allocation.
   gf.Close();
 
-  // Allocate GDP recurrent states (32 layers * 24 * 64 * 128 F32 = 24 MiB!) + 4-slot zero-replay rollback ring
+  // Allocate GDP recurrent states (32 layers * 24 * 64 * 128 F32 = 24 MiB!) + zero-copy 8-row/10-hist bank
   gdp_layer_elems_  = static_cast<size_t>(cfg_.ssm_n_group) * cfg_.ssm_v_head_dim * cfg_.ssm_state_size;
   conv_layer_elems_ = static_cast<size_t>(cfg_.ssm_conv_kernel - 1) * cfg_.GdpChannels();
   gdp_state_.resize(gdp_cnt);
   gdp_conv_.resize(gdp_cnt);
   float* gdp_base  = static_cast<float*>(AllocTracked(owned_allocs_, gdp_cnt * gdp_layer_elems_ * sizeof(float), true));
   float* conv_base = static_cast<float*>(AllocTracked(owned_allocs_, gdp_cnt * conv_layer_elems_ * sizeof(float), true));
-  rb_gdp_all_      = static_cast<float*>(AllocTracked(owned_allocs_, kRollbackSlots * gdp_cnt * gdp_layer_elems_ * sizeof(float), true));
-  rb_conv_all_     = static_cast<float*>(AllocTracked(owned_allocs_, kRollbackSlots * gdp_cnt * conv_layer_elems_ * sizeof(float), true));
+  rb_gdp_all_      = static_cast<float*>(AllocTracked(owned_allocs_, static_cast<size_t>(kGdpWindowRows) * gdp_cnt * gdp_layer_elems_ * sizeof(float), true));
+  rb_conv_all_     = static_cast<float*>(AllocTracked(owned_allocs_, static_cast<size_t>(kGdpWindowRows + 2) * gdp_cnt * cfg_.GdpChannels() * sizeof(float), true));
+  gdp_map_.Reset();
   if (!gdp_base || !conv_base || !rb_gdp_all_ || !rb_conv_all_) {
     if (err) *err = "OOM allocating GDP states";
     return false;
@@ -567,7 +568,7 @@ bool NemoEngine::Load(const std::string& gguf_path, const EngineOptions& opts, s
   auto alloc_f = [&](size_t n) { return static_cast<float*>(AllocTracked(owned_allocs_, n * sizeof(float))); };
   d_tok_ids_       = static_cast<int32_t*>(AllocTracked(owned_allocs_, B * sizeof(int32_t)));
   d_vis_rows_      = static_cast<int32_t*>(AllocTracked(owned_allocs_, B * sizeof(int32_t)));
-  d_verify_ids_    = static_cast<int32_t*>(AllocTracked(owned_allocs_, 4 * sizeof(int32_t)));
+  d_verify_ids_    = static_cast<int32_t*>(AllocTracked(owned_allocs_, kTreeMaxRows * sizeof(int32_t)));
   d_streams_       = alloc_f(B * 3 * E);
   d_x_             = alloc_f(B * E);
   d_shortcut_      = alloc_f(B * E);
@@ -600,15 +601,15 @@ bool NemoEngine::Load(const std::string& gguf_path, const EngineOptions& opts, s
   d_h_prev_chunk_  = alloc_f(B * E);
   d_concat_        = alloc_f(B * 2 * E);
   d_logits_        = alloc_f(cfg_.n_vocab);
-  d_logits_batch_  = alloc_f(4 * cfg_.n_vocab);
+  d_logits_batch_  = alloc_f(static_cast<size_t>(kTreeMaxRows) * cfg_.n_vocab);
   if (opts_.head_rescore_k > 0) {
-    d_head_topk_   = static_cast<int32_t*>(AllocTracked(owned_allocs_, 4 * static_cast<size_t>(opts_.head_rescore_k) * sizeof(int32_t)));
+    d_head_topk_   = static_cast<int32_t*>(AllocTracked(owned_allocs_, static_cast<size_t>(kTreeMaxRows) * static_cast<size_t>(opts_.head_rescore_k) * sizeof(int32_t)));
   }
   if (opts_.head_screen && output_.pq8.w != nullptr && output_draft_q4_.piq4.w != nullptr) {
     head_sc_.radius = alloc_f(cfg_.n_vocab);
-    head_sc_.rough  = alloc_f(4 * static_cast<size_t>(cfg_.n_vocab));
-    head_sc_.peaks  = alloc_f(4 * HeadScreenScratch::kSeeds);
-    head_sc_.cutoff = static_cast<float2*>(AllocTracked(owned_allocs_, 4 * sizeof(float2)));
+    head_sc_.rough  = alloc_f(static_cast<size_t>(kTreeMaxRows) * static_cast<size_t>(cfg_.n_vocab));
+    head_sc_.peaks  = alloc_f(static_cast<size_t>(kTreeMaxRows) * HeadScreenScratch::kSeeds);
+    head_sc_.cutoff = static_cast<float2*>(AllocTracked(owned_allocs_, static_cast<size_t>(kTreeMaxRows) * sizeof(float2)));
     if (head_sc_.radius && head_sc_.rough && head_sc_.peaks && head_sc_.cutoff) {
       LaunchHeadScreenBuildRadius(output_.pq8, output_draft_q4_.piq4, head_sc_.radius,
                                   static_cast<int>(cfg_.n_vocab), static_cast<int>(cfg_.n_embd), stream_);
@@ -619,8 +620,8 @@ bool NemoEngine::Load(const std::string& gguf_path, const EngineOptions& opts, s
   }
   d_argmax_vals_   = alloc_f(64);
   d_argmax_ids_    = static_cast<int32_t*>(AllocTracked(owned_allocs_, 64 * sizeof(int32_t)));
-  d_argmax_        = static_cast<int32_t*>(AllocTracked(owned_allocs_, 4 * sizeof(int32_t)));
-  d_mqa_splitk_    = alloc_f(4 * cfg_.n_head * 32 * (cfg_.head_dim + 2));
+  d_argmax_        = static_cast<int32_t*>(AllocTracked(owned_allocs_, static_cast<size_t>(kTreeMaxRows) * sizeof(int32_t)));
+  d_mqa_splitk_    = alloc_f(static_cast<size_t>(kTreeMaxRows) * cfg_.n_head * 32 * (cfg_.head_dim + 2));
   const size_t max_q_cols = std::max<size_t>(12288, cfg_.n_expert_used * 4096);
   d_x_q8_          = static_cast<BlockQ8_1*>(AllocTracked(owned_allocs_, B * (max_q_cols / 32) * sizeof(BlockQ8_1)));
   d_shortcut_q8_   = static_cast<BlockQ8_1*>(AllocTracked(owned_allocs_, B * (E / 32) * sizeof(BlockQ8_1)));
@@ -695,6 +696,7 @@ void NemoEngine::Reset() {
     (void)hipMemsetAsync(gdp_state_[0], 0, gdp_state_.size() * gdp_layer_elems_ * sizeof(float), stream_);
     (void)hipMemsetAsync(gdp_conv_[0],  0, gdp_conv_.size() * conv_layer_elems_ * sizeof(float), stream_);
   }
+  gdp_map_.Reset();
   pos_ = 0;
   tokens_.clear();
   turn_gen_start_ = 0;
@@ -783,7 +785,7 @@ void NemoEngine::RunLinear(const DevTensor& w, const float* x_f32, const BlockQ8
 void NemoEngine::RunLmHead(const float* h_f32, const BlockQ8_1* h_q8, const PlanarActQ8* h_pq8,
                            int n_tokens, float* out_logits, bool use_screen, double screen_margin) {
   if (use_screen && head_sc_.radius != nullptr && output_.pq8.w != nullptr &&
-      output_draft_q4_.piq4.w != nullptr && n_tokens >= 1 && n_tokens <= 4) {
+      output_draft_q4_.piq4.w != nullptr && n_tokens >= 1 && n_tokens <= kTreeMaxRows) {
     PlanarActQ8 pq = d_x_pq8_;
     if (h_pq8 != nullptr) {
       pq = *h_pq8;
@@ -910,14 +912,26 @@ void NemoEngine::ProfDump(const char* tag, int mode, int n_tok, double wall_ms,
   std::fflush(stderr);
 }
 
+void NemoEngine::CanonicalizeGdpBank() {
+  if (gdp_state_.empty() || gdp_map_.Canonical()) return;
+  LaunchGdpCanonicalize(gdp_conv_[0], gdp_state_[0], rb_conv_all_, rb_gdp_all_,
+                        static_cast<int>(gdp_state_.size()), gdp_layer_elems_,
+                        static_cast<int>(cfg_.GdpChannels()), gdp_map_, stream_);
+  gdp_map_.Reset();
+}
+
 void NemoEngine::RunGdpBlock(const DevLayer& l, const float* x, const BlockQ8_1* x_q8,
-                             const PlanarActQ8* x_pq8, float* out, int n_tokens, bool save_rb_slots) {
+                             const PlanarActQ8* x_pq8, float* out, int n_tokens,
+                             bool save_rb_slots, const TreeFork& fork) {
   static const bool use_gdp_8lane = []() {
     const char* v = std::getenv("TOBU_NEMO_GDP_8LANE");
     return !(v != nullptr && std::strcmp(v, "0") == 0);
   }();
-  const bool can_fused_gdp = (n_tokens > 4 && !save_rb_slots &&
+  const bool can_fused_gdp = (n_tokens > kTreeMaxRows && !save_rb_slots &&
                               cfg_.ssm_state_size == 128 && cfg_.ssm_v_head_dim == 64 && cfg_.ssm_householder == 3);
+  const bool can_fused_decode = (n_tokens >= 1 && n_tokens <= kTreeMaxRows &&
+                                 cfg_.ssm_state_size == 128 && cfg_.ssm_v_head_dim == 64 &&
+                                 cfg_.ssm_householder == 3 && cfg_.ssm_conv_kernel == 4);
   bool compact_qkv_bf16 = false;
   {
     ProfScope ps(this, ProfPhase::GDP_PROJ);
@@ -942,7 +956,7 @@ void NemoEngine::RunGdpBlock(const DevLayer& l, const float* x, const BlockQ8_1*
                    (l.wk.type == GgmlType::IQ4_NL && !l.wk.piq4.w) ||
                    (l.wv.type == GgmlType::IQ4_NL && !l.wv.piq4.w) ||
                    (l.wg.type == GgmlType::IQ4_NL && !l.wg.piq4.w) ||
-                   (n_tokens <= 4 && (l.wq.type == GgmlType::Q6_K || l.wk.type == GgmlType::Q6_K ||
+                   (n_tokens <= kTreeMaxRows && (l.wq.type == GgmlType::Q6_K || l.wk.type == GgmlType::Q6_K ||
                                       l.wv.type == GgmlType::Q6_K || l.wg.type == GgmlType::Q6_K)));
     if (any_q8 && xq == nullptr) {
       LaunchQuantizeQ8_1(x, d_x_q8_, n_tokens, cfg_.n_embd, stream_);
@@ -975,7 +989,7 @@ void NemoEngine::RunGdpBlock(const DevLayer& l, const float* x, const BlockQ8_1*
       RunLinear(l.wv,        x, xq, d_v_,     n_tokens, false, xpq, xbp);
       RunLinear(l.wg,        x, xq, d_gate_,  n_tokens, false, xpq, xbp);
     }
-    if (n_tokens > 4 && l.ssm_alpha.type == GgmlType::BF16 && l.ssm_beta.type == GgmlType::BF16) {
+    if (n_tokens > kTreeMaxRows && l.ssm_alpha.type == GgmlType::BF16 && l.ssm_beta.type == GgmlType::BF16) {
       LaunchLinearBf16PairHipblas(blas_,
                                    static_cast<const uint16_t*>(l.ssm_alpha.ptr),
                                    static_cast<const uint16_t*>(l.ssm_beta.ptr),
@@ -987,6 +1001,31 @@ void NemoEngine::RunGdpBlock(const DevLayer& l, const float* x, const BlockQ8_1*
       RunLinear(l.ssm_alpha, x, xq, d_alpha_, n_tokens, false, xpq);
       RunLinear(l.ssm_beta,  x, xq, d_beta_,  n_tokens, false, xpq);
     }
+  }
+
+  if (can_fused_decode) {
+    const bool wo_uses_pq8 = (l.wo.pq8.w != nullptr || l.wo.piq4.w != nullptr);
+    {
+      ProfScope ps(this, ProfPhase::GDP_STEP);
+      LaunchGdpFusedDecode(d_q_, d_k_, d_v_, d_gate_, d_alpha_, d_beta_,
+                           static_cast<const float*>(l.ssm_conv1d.ptr),
+                           static_cast<const float*>(l.ssm_a.ptr),
+                           static_cast<const float*>(l.ssm_dt_b.ptr),
+                           static_cast<const float*>(l.ssm_norm.ptr),
+                           cfg_.ssm_decay_min, cfg_.rms_eps,
+                           gdp_conv_[0], gdp_state_[0],
+                           rb_conv_all_, rb_gdp_all_,
+                           l.gdp_idx, static_cast<int>(gdp_state_.size()),
+                           gdp_map_, fork, (save_rb_slots && n_tokens > 1),
+                           wo_uses_pq8 ? nullptr : d_buf_a_,
+                           wo_uses_pq8 ? &d_x_pq8_ : nullptr,
+                           n_tokens, cfg_.ssm_n_group, stream_);
+    }
+    {
+      ProfScope ps(this, ProfPhase::GDP_PROJ);
+      RunLinear(l.wo, d_buf_a_, nullptr, out, n_tokens, false, wo_uses_pq8 ? &d_x_pq8_ : nullptr);
+    }
+    return;
   }
 
   float* rb_conv_ptr  = nullptr;
@@ -1098,7 +1137,7 @@ void NemoEngine::RunMqaDsaBlock(const DevLayer& l, const float* x, const BlockQ8
       xpq = &d_x_pq8_;
     }
     if (xq == nullptr &&
-        ((l.wq.type == GgmlType::IQ4_NL && l.wq.piq4.w == nullptr) || (n_tokens <= 4 && l.wq.type == GgmlType::Q6_K))) {
+        ((l.wq.type == GgmlType::IQ4_NL && l.wq.piq4.w == nullptr) || (n_tokens <= kTreeMaxRows && l.wq.type == GgmlType::Q6_K))) {
       LaunchQuantizeQ8_1(x, d_x_q8_, n_tokens, cfg_.n_embd, stream_);
       xq = d_x_q8_;
     }
@@ -1442,6 +1481,9 @@ void NemoEngine::ForwardTrunkChunkDev(const int32_t* d_ids, int n_tokens, int po
                                       bool compute_logits, int logits_token_idx,
                                       bool save_rb_slots, bool embeds_ready,
                                       bool screen_logits, double screen_margin) {
+  if (n_tokens > kTreeMaxRows && !gdp_map_.Canonical()) {
+    CanonicalizeGdpBank();
+  }
   const bool hc_bf16 = UseHcBf16();
   const int m_pad = (n_tokens + 127) & ~127;
   const bool hc_write_q8 = !(UseBf16DensePrefill() && n_tokens >= 128 &&
@@ -1479,7 +1521,7 @@ void NemoEngine::ForwardTrunkChunkDev(const int32_t* d_ids, int n_tokens, int po
 
   for (uint32_t il = 0; il < cfg_.n_layer; ++il) {
     const auto& l = layers_[il];
-    bool do_overlap = opts_.overlap_moe && l.has_moe && (moe_stream_ != nullptr) && (n_tokens <= 4);
+    bool do_overlap = opts_.overlap_moe && l.has_moe && (moe_stream_ != nullptr) && (n_tokens <= kTreeMaxRows);
 
     if (do_overlap) {
       (void)hipEventRecord(ev_moe_start_, stream_);
@@ -1627,7 +1669,7 @@ void NemoEngine::ForwardMtpBatch(const int32_t* next_ids_host, const float* h_pr
     if (l.wk.pq8.w != nullptr) {
       LaunchQuantizePlanarQ8(d_cur_, d_x_pq8_, n_tokens, cfg_.n_embd, stream_);
       xpq = &d_x_pq8_;
-    } else if (l.wk.type == GgmlType::IQ4_NL || (n_tokens <= 4 && l.wk.type == GgmlType::Q6_K)) {
+    } else if (l.wk.type == GgmlType::IQ4_NL || (n_tokens <= kTreeMaxRows && l.wk.type == GgmlType::Q6_K)) {
       LaunchQuantizeQ8_1(d_cur_, d_x_q8_, n_tokens, cfg_.n_embd, stream_);
       xq = d_x_q8_;
     }
@@ -1720,27 +1762,8 @@ void NemoEngine::ForwardMtpStep(int32_t tok, const float* h_prev_dev, int pos,
   ForwardMtpBatch(&tok, h_prev_dev, 1, pos, h_next_dev, true, out_draft_tok_host);
 }
 
-void NemoEngine::SaveGdpSlot(int slot) {
-  if (gdp_state_.empty() || slot < 0 || slot >= kRollbackSlots) return;
-  size_t gdp_b  = gdp_state_.size() * gdp_layer_elems_ * sizeof(float);
-  size_t conv_b = gdp_conv_.size() * conv_layer_elems_ * sizeof(float);
-  (void)hipMemcpyAsync(rb_gdp_all_ + static_cast<size_t>(slot) * gdp_state_.size() * gdp_layer_elems_,
-                       gdp_state_[0], gdp_b, hipMemcpyDeviceToDevice, stream_);
-  (void)hipMemcpyAsync(rb_conv_all_ + static_cast<size_t>(slot) * gdp_conv_.size() * conv_layer_elems_,
-                       gdp_conv_[0], conv_b, hipMemcpyDeviceToDevice, stream_);
-}
-
-void NemoEngine::RestoreGdpSlot(int slot) {
-  if (gdp_state_.empty() || slot < 0 || slot >= kRollbackSlots) return;
-  size_t gdp_b  = gdp_state_.size() * gdp_layer_elems_ * sizeof(float);
-  size_t conv_b = gdp_conv_.size() * conv_layer_elems_ * sizeof(float);
-  (void)hipMemcpyAsync(gdp_state_[0],
-                       rb_gdp_all_ + static_cast<size_t>(slot) * gdp_state_.size() * gdp_layer_elems_,
-                       gdp_b, hipMemcpyDeviceToDevice, stream_);
-  (void)hipMemcpyAsync(gdp_conv_[0],
-                       rb_conv_all_ + static_cast<size_t>(slot) * gdp_conv_.size() * conv_layer_elems_,
-                       conv_b, hipMemcpyDeviceToDevice, stream_);
-}
+void NemoEngine::SaveGdpSlot(int /*slot*/) {}
+void NemoEngine::RestoreGdpSlot(int /*slot*/) {}
 
 bool NemoEngine::SyncPrompt(const std::vector<int32_t>& ids, double* out_us) {
   auto t0 = std::chrono::steady_clock::now();
@@ -1856,7 +1879,7 @@ StepStats NemoEngine::DecodeGreedy(int max_tokens, int draft_depth_override) {
 
   int depth = (draft_depth_override >= 0) ? draft_depth_override : opts_.draft_depth;
   if (!HasMtp()) depth = 0;
-  depth = std::max(0, std::min(3, depth));
+  depth = std::max(0, std::min(kTreeDepth, depth));
 
   bool has_cached_next = false;
   int32_t cached_next_tok = 0;
@@ -1922,8 +1945,8 @@ StepStats NemoEngine::DecodeGreedy(int max_tokens, int draft_depth_override) {
     }
 
     // 3) Single multi-column lm_head call over ALL `nv` tokens + ONE single D2H sync for draft IDs & preds!
-    int32_t verify_ids[4] = {0, 0, 0, 0};
-    int32_t preds[4] = {0, 0, 0, 0};
+    int32_t verify_ids[kTreeMaxRows] = {};
+    int32_t preds[kTreeMaxRows] = {};
     {
       ProfScope ps_lh(this, ProfPhase::LM_HEAD);
       RunLmHead(d_h_prev_chunk_, has_legacy_q8_1_ ? d_x_q8_ : nullptr, &d_x_pq8_, nv, d_logits_batch_,
@@ -1971,11 +1994,8 @@ StepStats NemoEngine::DecodeGreedy(int max_tokens, int draft_depth_override) {
     draft_prior_dev_ = ((last_lm_head_used_screen_ && head_sc_.rough != nullptr) ? head_sc_.rough : d_logits_batch_) +
                        static_cast<size_t>(win) * cfg_.n_vocab;
 
-    if (committed < nv) {
-      // ZERO-REPLAY rollback: simply copy post-token-`win` GDP+conv state from rollback ring (0.13 ms)!
-      ProfScope ps_rb(this, ProfPhase::MTP_ROLLBACK);
-      RestoreGdpSlot(win);
-    }
+    // Zero-copy GDP bank commit (0 B hipMemcpy — simply swaps 14-byte slot map on host!)
+    gdp_map_.Commit(committed, win);
 
     // Keep blk.40 KV exact for accepted positions using true trunk hidden states (attention-only, ~0.06 ms)
     if (n_accept > 0 && !st.stopped) {
@@ -2167,7 +2187,7 @@ StepStats NemoEngine::DecodeCycle(int max_tokens_left, int draft_depth_override,
 
   int depth = (draft_depth_override >= 0) ? draft_depth_override : opts_.draft_depth;
   if (!HasMtp()) depth = 0;
-  depth = std::max(0, std::min(3, depth));
+  depth = std::max(0, std::min(kTreeDepth, depth));
 
   bool greedy = (sp.temperature <= 1e-5f);
   bool has_pen = HasPenalties(sp);
@@ -2244,12 +2264,12 @@ StepStats NemoEngine::DecodeCycle(int max_tokens_left, int draft_depth_override,
   RunLmHead(d_h_prev_chunk_, has_legacy_q8_1_ ? d_x_q8_ : nullptr, &d_x_pq8_, nv, d_logits_batch_,
             can_screen, screen_margin);
 
-  int32_t verify_ids[4] = {0, 0, 0, 0};
+  int32_t verify_ids[kTreeMaxRows] = {};
   int32_t next_cached = 0;
   int n_accept = 0;
 
   if (greedy && !has_pen) {
-    int32_t preds[4] = {0, 0, 0, 0};
+    int32_t preds[kTreeMaxRows] = {};
     for (int k = 0; k < nv; ++k) {
       LaunchArgmax(d_logits_batch_ + static_cast<size_t>(k) * cfg_.n_vocab,
                    d_argmax_vals_, d_argmax_ids_, d_argmax_ + k, cfg_.n_vocab, stream_);
@@ -2372,9 +2392,7 @@ StepStats NemoEngine::DecodeCycle(int max_tokens_left, int draft_depth_override,
   draft_prior_dev_ = ((last_lm_head_used_screen_ && head_sc_.rough != nullptr) ? head_sc_.rough : d_logits_batch_) +
                      static_cast<size_t>(win) * cfg_.n_vocab;
 
-  if (committed < nv) {
-    RestoreGdpSlot(win);
-  }
+  gdp_map_.Commit(committed, win);
   if (n_accept > 0 && !st.stopped) {
     ForwardMtpBatch(&verify_ids[1], d_h_prev_chunk_, n_accept, pos_, nullptr, false, nullptr);
   }
@@ -2389,6 +2407,7 @@ StepStats NemoEngine::DecodeCycle(int max_tokens_left, int draft_depth_override,
 }
 
 size_t NemoEngine::SaveSnapshot(int slot_id) {
+  CanonicalizeGdpBank();
   SlotSnapshot snap;
   snap.pos = pos_;
   snap.tokens = tokens_;
@@ -2438,6 +2457,7 @@ bool NemoEngine::LoadSnapshot(int slot_id) {
   has_cached_sampled_ = false;
   draft_prior_dev_ = nullptr;
   last_lm_head_used_screen_ = false;
+  gdp_map_.Reset();
   if (!snap.gdp_bytes.empty()) {
     (void)hipMemcpy(gdp_state_[0], snap.gdp_bytes.data(), snap.gdp_bytes.size(), hipMemcpyHostToDevice);
   }

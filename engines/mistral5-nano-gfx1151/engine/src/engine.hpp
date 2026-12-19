@@ -228,7 +228,8 @@ class NemoEngine {
                       int n_tokens, int pos_start);
   void RunGdpBlock(const DevLayer& l, const float* x, const BlockQ8_1* x_q8,
                    const PlanarActQ8* x_pq8, float* out,
-                   int n_tokens, bool save_rb_slots);
+                   int n_tokens, bool save_rb_slots, const TreeFork& fork = {});
+  void CanonicalizeGdpBank();
   void OverlayVisionEmbeddings(const int32_t* ids_host, int n_tokens, float* out_x_dev);
   void ForwardTrunkChunkDev(const int32_t* d_ids, int n_tokens, int pos_start,
                             bool compute_logits, int logits_token_idx,
@@ -268,10 +269,10 @@ class NemoEngine {
   // 32 GDP layers: state[h=24, v=64, d=128] F32 + conv[3, C=16896] F32
   std::vector<float*> gdp_state_;
   std::vector<float*> gdp_conv_;
-  // 4-slot GDP/conv rollback ring for zero-replay MTP recovery (4 * 30.5 MiB = 122 MiB)
-  static constexpr int kRollbackSlots = 4;
+  // Zero-copy GDP/conv bank for MTP-1..5 & Tree2 (8 matrix slots + 10 conv history slots, 0 B commit!)
   float* rb_gdp_all_{nullptr};
   float* rb_conv_all_{nullptr};
+  GdpBankMap gdp_map_{};
   size_t gdp_layer_elems_{0};
   size_t conv_layer_elems_{0};
   // Saved trunk hidden state from previous token (for MTP blk.40 KV catch-up)

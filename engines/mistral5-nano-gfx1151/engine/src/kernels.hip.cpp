@@ -2334,6 +2334,334 @@ k_gdp_fused_prefill(const float* __restrict__ q_in,
   }
 }
 
+// ---------- Bit-Exact Single-Kernel Fused GDP Decode (n=1..8, Zero-Copy GdpBankMap, TreeFork-ready!) ----------
+// Portions adapted from Crucible (jaedync/crucible-strix-halo), Apache-2.0.
+// Collapses conv1d+SiLU + L2-norm + r=3 recurrence + gate+RMSNorm + PlanarActQ8 into 1 kernel/layer (3.1 KiB LDS)
+// and writes rollback snapshots directly into the zero-copy bank (0 B hipMemcpy on commit/rollback!).
+__device__ __forceinline__ float* d_gdp_bank_mat(float* live_mat_base, float* snap_mat_base,
+                                                 int layer, int n_gdp_layers, size_t mat_elems, int idx) {
+  if (idx == kGdpWindowRows) {
+    return live_mat_base + static_cast<size_t>(layer) * mat_elems;
+  }
+  return snap_mat_base + (static_cast<size_t>(idx) * n_gdp_layers + layer) * mat_elems;
+}
+
+__device__ __forceinline__ float* d_gdp_bank_hist(float* live_conv_base, float* snap_conv_base,
+                                                  int layer, int n_gdp_layers, int C, int idx) {
+  if (idx >= kGdpWindowRows + 2) {
+    return live_conv_base + (static_cast<size_t>(layer) * 3 + (idx - (kGdpWindowRows + 2))) * C;
+  }
+  return snap_conv_base + (static_cast<size_t>(idx) * n_gdp_layers + layer) * C;
+}
+
+template <bool SNAPSHOTS, bool TREE>
+__global__ void __launch_bounds__(512)
+k_gdp_fused_decode(const float* __restrict__ q_in,
+                   const float* __restrict__ k_in,
+                   const float* __restrict__ v_in,
+                   const float* __restrict__ gate,
+                   const float* __restrict__ alpha_raw,
+                   const float* __restrict__ beta_raw,
+                   const float* __restrict__ conv_w,
+                   const float* __restrict__ ssm_a,
+                   const float* __restrict__ ssm_dt_b,
+                   const float* __restrict__ ssm_norm,
+                   float decay_min, float eps,
+                   float* __restrict__ live_conv_base,
+                   float* __restrict__ live_mat_base,
+                   float* __restrict__ snap_conv_base,
+                   float* __restrict__ snap_mat_base,
+                   int gdp_layer, int n_gdp_layers,
+                   GdpBankMap map, TreeFork fork,
+                   float* __restrict__ out_f32,
+                   int8_t* __restrict__ out_pq8_i8,
+                   float* __restrict__ out_pq8_sc,
+                   int n_tokens, int h) {
+  constexpr int D = 128;
+  constexpr int V = 64;
+  constexpr int R = 3;
+
+  const int hi     = static_cast<int>(blockIdx.x);
+  const int tid    = threadIdx.x;       // 0..511
+  const int wave   = tid >> 5;          // 0..15
+  const int lane   = tid & 31;          // 0..31
+  const int v_base = wave * 4;          // 0..60
+  const int d_base = lane * 4;          // 0..124
+
+  const int dq = h * D;
+  const int dk = h * R * D;
+  const int dv = h * R * V;
+  const int C  = dq + dk + dv;
+  const size_t mat_elems = static_cast<size_t>(h) * V * D;
+  const size_t head_mat_off = static_cast<size_t>(hi) * V * D;
+
+  // Load initial S[64, 128] from mapped live matrix slot
+  const float* init_mat = d_gdp_bank_mat(live_mat_base, snap_mat_base, gdp_layer, n_gdp_layers, mat_elems, map.live_mat) + head_mat_off;
+  float s_reg[4][4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    float4 s4 = *reinterpret_cast<const float4*>(init_mat + (v_base + j) * D + d_base);
+    s_reg[j][0] = s4.x; s_reg[j][1] = s4.y; s_reg[j][2] = s4.z; s_reg[j][3] = s4.w;
+  }
+
+  // Q/K conv1d filter state (1 channel per thread for all 512 threads)
+  const float* src_qk;
+  int stride_qk, col_qk, c_qk;
+  if (tid < D) {
+    src_qk    = q_in;
+    stride_qk = dq;
+    col_qk    = hi * D + tid;
+    c_qk      = col_qk;
+  } else {
+    int rk    = (tid - D) >> 7;
+    int dc    = tid & 127;
+    src_qk    = k_in;
+    stride_qk = dk;
+    col_qk    = (rk * h + hi) * D + dc;
+    c_qk      = dq + col_qk;
+  }
+  const float wq0 = conv_w[c_qk * 4 + 0];
+  const float wq1 = conv_w[c_qk * 4 + 1];
+  const float wq2 = conv_w[c_qk * 4 + 2];
+  const float wq3 = conv_w[c_qk * 4 + 3];
+  const float* lh0 = d_gdp_bank_hist(live_conv_base, snap_conv_base, gdp_layer, n_gdp_layers, C, map.live_hist[0]);
+  const float* lh1 = d_gdp_bank_hist(live_conv_base, snap_conv_base, gdp_layer, n_gdp_layers, C, map.live_hist[1]);
+  const float* lh2 = d_gdp_bank_hist(live_conv_base, snap_conv_base, gdp_layer, n_gdp_layers, C, map.live_hist[2]);
+  float sq0 = lh0[c_qk];
+  float sq1 = lh1[c_qk];
+  float sq2 = lh2[c_qk];
+
+  // V conv1d filter state (192 channels = waves 0..5)
+  float wv0 = 0.0f, wv1 = 0.0f, wv2 = 0.0f, wv3 = 0.0f;
+  float sv0 = 0.0f, sv1 = 0.0f, sv2 = 0.0f;
+  int col_v = 0, c_v = 0;
+  if (tid < R * V) {
+    int rv = tid >> 6;
+    int vi = tid & 63;
+    col_v  = (rv * h + hi) * V + vi;
+    c_v    = dq + dk + col_v;
+    wv0 = conv_w[c_v * 4 + 0];
+    wv1 = conv_w[c_v * 4 + 1];
+    wv2 = conv_w[c_v * 4 + 2];
+    wv3 = conv_w[c_v * 4 + 3];
+    sv0 = lh0[c_v];
+    sv1 = lh1[c_v];
+    sv2 = lh2[c_v];
+  }
+
+  float norm0 = 0.0f, norm1 = 0.0f;
+  if (wave == 7) {
+    norm0 = ssm_norm[hi * V + lane];
+    norm1 = ssm_norm[hi * V + lane + 32];
+  }
+
+  const float a_val = ssm_a[hi];
+  const float dt_b  = ssm_dt_b[hi];
+  const float scale = rsqrtf(static_cast<float>(D));
+  const int qk_slot = tid >> 7;
+  const int qk_d    = tid & 127;
+
+  alignas(16) __shared__ float sh_qk[4][D];
+  alignas(16) __shared__ float sh_v[R][V];
+  alignas(16) __shared__ float sh_out[V];
+  __shared__ float sh_decay;
+  __shared__ float sh_beta[R];
+
+  for (int t = 0; t < n_tokens; ++t) {
+    // Tree branch reload: when parent != t - 1, reload S and conv history from parent's snapshot slot!
+    if constexpr (TREE) {
+      const int parent = fork.Parent(t);
+      if (t > 0 && parent != t - 1) {
+        const float* src_mat = d_gdp_bank_mat(live_mat_base, snap_mat_base, gdp_layer, n_gdp_layers,
+                                              mat_elems, map.PhysMat(parent)) + head_mat_off;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          float4 s4 = *reinterpret_cast<const float4*>(src_mat + (v_base + j) * D + d_base);
+          s_reg[j][0] = s4.x; s_reg[j][1] = s4.y; s_reg[j][2] = s4.z; s_reg[j][3] = s4.w;
+        }
+        int s0 = 0, s1 = 1, s2 = 2;
+        fork.HistorySlots(parent, s0, s1, s2);
+        const float* ph0 = d_gdp_bank_hist(live_conv_base, snap_conv_base, gdp_layer, n_gdp_layers, C, map.snap_hist[s0]);
+        const float* ph1 = d_gdp_bank_hist(live_conv_base, snap_conv_base, gdp_layer, n_gdp_layers, C, map.snap_hist[s1]);
+        const float* ph2 = d_gdp_bank_hist(live_conv_base, snap_conv_base, gdp_layer, n_gdp_layers, C, map.snap_hist[s2]);
+        sq0 = ph0[c_qk]; sq1 = ph1[c_qk]; sq2 = ph2[c_qk];
+        if (tid < R * V) {
+          sv0 = ph0[c_v]; sv1 = ph1[c_v]; sv2 = ph2[c_v];
+        }
+      }
+    }
+
+    // Step A: Conv1d + SiLU -> LDS, snapshot conv history, decay/beta -> LDS, gate SiLU -> regs
+    {
+      float x = src_qk[static_cast<size_t>(t) * stride_qk + col_qk];
+      float y = wq0 * sq0 + wq1 * sq1 + wq2 * sq2 + wq3 * x;
+      sh_qk[qk_slot][qk_d] = d_silu(y);
+      sq0 = sq1; sq1 = sq2; sq2 = x;
+      if constexpr (SNAPSHOTS) {
+        if (t == 0) {
+          d_gdp_bank_hist(live_conv_base, snap_conv_base, gdp_layer, n_gdp_layers, C, map.snap_hist[0])[c_qk] = sq0;
+          d_gdp_bank_hist(live_conv_base, snap_conv_base, gdp_layer, n_gdp_layers, C, map.snap_hist[1])[c_qk] = sq1;
+          d_gdp_bank_hist(live_conv_base, snap_conv_base, gdp_layer, n_gdp_layers, C, map.snap_hist[2])[c_qk] = sq2;
+        } else {
+          d_gdp_bank_hist(live_conv_base, snap_conv_base, gdp_layer, n_gdp_layers, C, map.snap_hist[t + 2])[c_qk] = sq2;
+        }
+      }
+    }
+    if (tid < R * V) {
+      const int rv = tid >> 6;
+      const int vi = tid & 63;
+      float x = v_in[static_cast<size_t>(t) * dv + col_v];
+      float y = wv0 * sv0 + wv1 * sv1 + wv2 * sv2 + wv3 * x;
+      sh_v[rv][vi] = d_silu(y);
+      sv0 = sv1; sv1 = sv2; sv2 = x;
+      if constexpr (SNAPSHOTS) {
+        if (t == 0) {
+          d_gdp_bank_hist(live_conv_base, snap_conv_base, gdp_layer, n_gdp_layers, C, map.snap_hist[0])[c_v] = sv0;
+          d_gdp_bank_hist(live_conv_base, snap_conv_base, gdp_layer, n_gdp_layers, C, map.snap_hist[1])[c_v] = sv1;
+          d_gdp_bank_hist(live_conv_base, snap_conv_base, gdp_layer, n_gdp_layers, C, map.snap_hist[2])[c_v] = sv2;
+        } else {
+          d_gdp_bank_hist(live_conv_base, snap_conv_base, gdp_layer, n_gdp_layers, C, map.snap_hist[t + 2])[c_v] = sv2;
+        }
+      }
+    }
+    if (wave == 6 && lane == 0) {
+      float raw_a  = alpha_raw[static_cast<size_t>(t) * h + hi];
+      float g = d_softplus(raw_a + dt_b) * a_val;
+      if (decay_min < 0.0f) g = fmaxf(decay_min, fminf(0.0f, g));
+      sh_decay   = __expf(g);
+      sh_beta[0] = 1.0f / (1.0f + __expf(-beta_raw[static_cast<size_t>(t) * (h * R) + 0 * h + hi]));
+      sh_beta[1] = 1.0f / (1.0f + __expf(-beta_raw[static_cast<size_t>(t) * (h * R) + 1 * h + hi]));
+      sh_beta[2] = 1.0f / (1.0f + __expf(-beta_raw[static_cast<size_t>(t) * (h * R) + 2 * h + hi]));
+    }
+    float gate0 = 0.0f, gate1 = 0.0f;
+    if (wave == 7) {
+      size_t gbase = (static_cast<size_t>(t) * h + hi) * V;
+      gate0 = d_silu(gate[gbase + lane]);
+      gate1 = d_silu(gate[gbase + lane + 32]);
+    }
+    d_local_sync();
+
+    // Step B: Parallel L2-norm of Q, K0, K1, K2 across waves 0..3 (exact k_gdp_step_r3 order)
+    if (wave < 4) {
+      float4 q4 = *reinterpret_cast<const float4*>(&sh_qk[wave][d_base]);
+      float sq  = q4.x * q4.x + q4.y * q4.y + q4.z * q4.z + q4.w * q4.w;
+      float inv = rsqrtf(warp_reduce_sum32(sq) + 1e-6f);
+      *reinterpret_cast<float4*>(&sh_qk[wave][d_base]) =
+          make_float4(q4.x * inv, q4.y * inv, q4.z * inv, q4.w * inv);
+    }
+    d_local_sync();
+
+    // Step C: Exact r=3 Householder recurrence across all 16 waves
+    const float decay = sh_decay;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      s_reg[j][0] *= decay; s_reg[j][1] *= decay; s_reg[j][2] *= decay; s_reg[j][3] *= decay;
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      float4 k4 = *reinterpret_cast<const float4*>(&sh_qk[1 + r][d_base]);
+      float beta = sh_beta[r];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        float dot = s_reg[j][0] * k4.x + s_reg[j][1] * k4.y + s_reg[j][2] * k4.z + s_reg[j][3] * k4.w;
+        dot = warp_reduce_sum32(dot);
+        float delta = (sh_v[r][v_base + j] - dot) * beta;
+        s_reg[j][0] += delta * k4.x;
+        s_reg[j][1] += delta * k4.y;
+        s_reg[j][2] += delta * k4.z;
+        s_reg[j][3] += delta * k4.w;
+      }
+    }
+    {
+      float4 q4 = *reinterpret_cast<const float4*>(&sh_qk[0][d_base]);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        float dot = s_reg[j][0] * q4.x + s_reg[j][1] * q4.y + s_reg[j][2] * q4.z + s_reg[j][3] * q4.w;
+        dot = warp_reduce_sum32(dot);
+        if (lane == 0) sh_out[v_base + j] = dot * scale;
+      }
+    }
+    // Store recurrent matrix snapshot (or final in-place state)
+    if (SNAPSHOTS || t + 1 == n_tokens) {
+      int dst_idx = SNAPSHOTS ? map.PhysMat(t) : static_cast<int>(map.live_mat);
+      float* dst_mat = d_gdp_bank_mat(live_mat_base, snap_mat_base, gdp_layer, n_gdp_layers,
+                                      mat_elems, dst_idx) + head_mat_off;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        *reinterpret_cast<float4*>(dst_mat + (v_base + j) * D + d_base) =
+            make_float4(s_reg[j][0], s_reg[j][1], s_reg[j][2], s_reg[j][3]);
+      }
+    }
+    d_local_sync();
+
+    // Step D: Output Gate + Per-Head RMSNorm + direct fused PlanarActQ8 for l.wo
+    if (wave == 7) {
+      float x0 = sh_out[lane]      * gate0;
+      float x1 = sh_out[lane + 32] * gate1;
+      float ss = warp_reduce_sum32(x0 * x0 + x1 * x1);
+      float inv = rsqrtf(ss / static_cast<float>(V) + eps);
+      float y0 = x0 * inv * norm0;
+      float y1 = x1 * inv * norm1;
+      size_t base = (static_cast<size_t>(t) * h + hi) * V;
+      if (out_f32 != nullptr) {
+        out_f32[base + lane]      = y0;
+        out_f32[base + lane + 32] = y1;
+      }
+      if (out_pq8_i8 != nullptr) {
+        float amax0 = warp_reduce_max32(fabsf(y0));
+        float d0    = amax0 / 127.0f;
+        float id0   = (d0 > 0.0f) ? (1.0f / d0) : 0.0f;
+        int   q0    = max(-127, min(127, __float2int_rn(y0 * id0)));
+        out_pq8_i8[base + lane] = static_cast<int8_t>(q0);
+
+        float amax1 = warp_reduce_max32(fabsf(y1));
+        float d1    = amax1 / 127.0f;
+        float id1   = (d1 > 0.0f) ? (1.0f / d1) : 0.0f;
+        int   q1    = max(-127, min(127, __float2int_rn(y1 * id1)));
+        out_pq8_i8[base + lane + 32] = static_cast<int8_t>(q1);
+
+        if (lane == 0) {
+          size_t sc_base = (static_cast<size_t>(t) * h + hi) * 2;
+          out_pq8_sc[sc_base + 0] = d0;
+          out_pq8_sc[sc_base + 1] = d1;
+        }
+      }
+    }
+  }
+
+  if constexpr (!SNAPSHOTS) {
+    float* dh0 = d_gdp_bank_hist(live_conv_base, snap_conv_base, gdp_layer, n_gdp_layers, C, map.live_hist[0]);
+    float* dh1 = d_gdp_bank_hist(live_conv_base, snap_conv_base, gdp_layer, n_gdp_layers, C, map.live_hist[1]);
+    float* dh2 = d_gdp_bank_hist(live_conv_base, snap_conv_base, gdp_layer, n_gdp_layers, C, map.live_hist[2]);
+    dh0[c_qk] = sq0; dh1[c_qk] = sq1; dh2[c_qk] = sq2;
+    if (tid < R * V) {
+      dh0[c_v] = sv0; dh1[c_v] = sv1; dh2[c_v] = sv2;
+    }
+  }
+}
+
+__global__ void __launch_bounds__(256)
+k_gdp_canonicalize_conv(float* __restrict__ live_conv_base,
+                        const float* __restrict__ snap_conv_base,
+                        int n_gdp_layers, int C, GdpBankMap map) {
+  int c = static_cast<int>(blockIdx.x) * 256 + threadIdx.x;
+  int layer = static_cast<int>(blockIdx.y);
+  if (c >= C || layer >= n_gdp_layers) return;
+  auto src_ptr = [&](int idx) -> const float* {
+    if (idx >= kGdpWindowRows + 2) {
+      return live_conv_base + (static_cast<size_t>(layer) * 3 + (idx - (kGdpWindowRows + 2))) * C;
+    }
+    return snap_conv_base + (static_cast<size_t>(idx) * n_gdp_layers + layer) * C;
+  };
+  float v0 = src_ptr(map.live_hist[0])[c];
+  float v1 = src_ptr(map.live_hist[1])[c];
+  float v2 = src_ptr(map.live_hist[2])[c];
+  float* dst = live_conv_base + static_cast<size_t>(layer) * 3 * C;
+  dst[0 * C + c] = v0;
+  dst[1 * C + c] = v1;
+  dst[2 * C + c] = v2;
+}
+
 // ---------- GDP Output Gate + Per-Head RMSNorm * ssm_norm ----------
 __global__ void k_gdp_gate_rmsnorm(const float* __restrict__ gdp_out,
                                    const float* __restrict__ gate,
@@ -6869,6 +7197,59 @@ void LaunchGdpFusedPrefill8Lane(const void* q_in, const void* k_in, const void* 
   }
 }
 
+void LaunchGdpFusedDecode(const float* q_in, const float* k_in, const float* v_in,
+                          const float* gate, const float* alpha_raw, const float* beta_raw,
+                          const float* conv_w, const float* ssm_a, const float* ssm_dt_b,
+                          const float* ssm_norm, float decay_min, float eps,
+                          float* live_conv_base, float* live_mat_base,
+                          float* snap_conv_base, float* snap_mat_base,
+                          int gdp_layer, int n_gdp_layers,
+                          const GdpBankMap& map, const TreeFork& fork,
+                          bool snapshots,
+                          float* out_f32, const PlanarActQ8* out_pq8,
+                          int n_tokens, int h, hipStream_t stream) {
+  int8_t* oi8 = out_pq8 ? out_pq8->i8 : nullptr;
+  float*  osc = out_pq8 ? out_pq8->sc : nullptr;
+  if (snapshots) {
+    if (fork.branched) {
+      hipLaunchKernelGGL((k_gdp_fused_decode<true, true>), dim3(h), dim3(512), 0, stream,
+                         q_in, k_in, v_in, gate, alpha_raw, beta_raw,
+                         conv_w, ssm_a, ssm_dt_b, ssm_norm, decay_min, eps,
+                         live_conv_base, live_mat_base, snap_conv_base, snap_mat_base,
+                         gdp_layer, n_gdp_layers, map, fork, out_f32, oi8, osc, n_tokens, h);
+    } else {
+      hipLaunchKernelGGL((k_gdp_fused_decode<true, false>), dim3(h), dim3(512), 0, stream,
+                         q_in, k_in, v_in, gate, alpha_raw, beta_raw,
+                         conv_w, ssm_a, ssm_dt_b, ssm_norm, decay_min, eps,
+                         live_conv_base, live_mat_base, snap_conv_base, snap_mat_base,
+                         gdp_layer, n_gdp_layers, map, fork, out_f32, oi8, osc, n_tokens, h);
+    }
+  } else {
+    hipLaunchKernelGGL((k_gdp_fused_decode<false, false>), dim3(h), dim3(512), 0, stream,
+                       q_in, k_in, v_in, gate, alpha_raw, beta_raw,
+                       conv_w, ssm_a, ssm_dt_b, ssm_norm, decay_min, eps,
+                       live_conv_base, live_mat_base, snap_conv_base, snap_mat_base,
+                       gdp_layer, n_gdp_layers, map, fork, out_f32, oi8, osc, n_tokens, h);
+  }
+}
+
+void LaunchGdpCanonicalize(float* live_conv_base, float* live_mat_base,
+                           const float* snap_conv_base, const float* snap_mat_base,
+                           int n_gdp_layers, size_t gdp_layer_elems, int C,
+                           const GdpBankMap& map, hipStream_t stream) {
+  if (map.live_mat != kGdpWindowRows) {
+    const size_t total_bytes = static_cast<size_t>(n_gdp_layers) * gdp_layer_elems * sizeof(float);
+    const float* src = snap_mat_base + static_cast<size_t>(map.live_mat) * n_gdp_layers * gdp_layer_elems;
+    (void)hipMemcpyAsync(live_mat_base, src, total_bytes, hipMemcpyDeviceToDevice, stream);
+  }
+  if (map.live_hist[0] != kGdpWindowRows + 2 ||
+      map.live_hist[1] != kGdpWindowRows + 3 ||
+      map.live_hist[2] != kGdpWindowRows + 4) {
+    hipLaunchKernelGGL(k_gdp_canonicalize_conv, dim3((C + 255) / 256, n_gdp_layers), dim3(256), 0, stream,
+                       live_conv_base, snap_conv_base, n_gdp_layers, C, map);
+  }
+}
+
 void LaunchKvAppend(const float* k_in, const float* v_in, const float* idx_k_in,
                     uint16_t* k_cache, uint16_t* v_cache, uint16_t* idx_k_cache,
                     int n_tokens, int pos_start, int head_dim, int idx_dim, hipStream_t stream) {
@@ -6960,7 +7341,7 @@ void LaunchMqaAttention(const float* q, const uint16_t* k_cache, const uint16_t*
                         const int32_t* topk_idx, float* out, float* splitk_buf,
                         int n_tokens, int pos_start, int n_kv, int top_k,
                         int n_heads, int head_dim, hipStream_t stream) {
-  if (n_tokens > 4 && n_heads == 16 && head_dim == 256) {
+  if (n_tokens > kTreeMaxRows && n_heads == 16 && head_dim == 256) {
     static const bool use_gather = []() {
       const char* v = std::getenv("TOBU_NEMO_MQA_GATHER");
       return !(v != nullptr && std::strcmp(v, "0") == 0);
@@ -6975,7 +7356,7 @@ void LaunchMqaAttention(const float* q, const uint16_t* k_cache, const uint16_t*
     return;
   }
   int n_attend = (topk_idx != nullptr) ? top_k : n_kv;
-  int n_splits = (n_tokens <= 4 && n_attend >= 256 && splitk_buf != nullptr) ? 32 : 1;
+  int n_splits = (n_tokens <= kTreeMaxRows && n_attend >= 256 && splitk_buf != nullptr) ? 32 : 1;
   int n_hg = n_heads / 8;  // 2 head-groups of 8 Q heads each
   hipLaunchKernelGGL(k_mqa_attn_8h, dim3(n_hg, n_splits, n_tokens), dim3(head_dim), 0, stream,
                      q, k_cache, v_cache, topk_idx, out, splitk_buf,

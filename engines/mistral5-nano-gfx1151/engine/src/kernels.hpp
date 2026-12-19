@@ -259,6 +259,106 @@ void LaunchGdpFusedPrefill8Lane(const void* q_in, const void* k_in, const void* 
                                 float* out_f32, uint16_t* out_bf16_panel,
                                 int n_tokens, int h, hipStream_t stream);
 
+// Rooted speculative verification tree & zero-copy GDP bank indirection (kTreeMaxRows=8;
+// Portions adapted from Crucible jaedync/crucible-strix-halo, Apache-2.0).
+inline constexpr int kTreeDepth     = 5;
+inline constexpr int kTreeMaxRows   = 8;
+inline constexpr int kGdpWindowRows = 8;
+
+struct TreeFork {
+  int8_t parent[kTreeMaxRows] = {-1, 0, 1, 2, 3, 4, 5, 6};
+  bool branched = false;
+
+  __host__ __device__ int Parent(int row) const {
+    return (row >= 0 && row < kTreeMaxRows) ? static_cast<int>(parent[row]) : -1;
+  }
+  __host__ __device__ int Depth(int row) const {
+    if (!branched) return row;
+    int d = 0;
+    for (int cur = row; cur >= 0 && d < kTreeMaxRows; cur = Parent(cur)) {
+      if (Parent(cur) < 0) break;
+      ++d;
+    }
+    return d;
+  }
+  __host__ __device__ bool IsAncestor(int cand, int row) const {
+    if (cand < 0 || cand > row) return false;
+    if (!branched) return true;
+    int cur = row;
+    for (int step = 0; step < kTreeMaxRows && cur >= cand; ++step) {
+      if (cur == cand) return true;
+      cur = Parent(cur);
+    }
+    return false;
+  }
+  __host__ __device__ void HistorySlots(int u, int& h0, int& h1, int& h2) const {
+    h2 = u + 2;
+    const int p1 = Parent(u);
+    h1 = (p1 >= 0) ? (p1 + 2) : 1;
+    const int p2 = (p1 >= 0) ? Parent(p1) : -1;
+    h0 = (p2 >= 0) ? (p2 + 2) : ((p1 >= 0) ? 1 : 0);
+  }
+};
+
+struct GdpBankMap {
+  int8_t live_mat = kGdpWindowRows;
+  int8_t live_hist[3] = {kGdpWindowRows + 2, kGdpWindowRows + 3, kGdpWindowRows + 4};
+  int8_t snap_hist[kGdpWindowRows + 2] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+  uint8_t pad[2] = {};
+
+  __host__ __device__ bool Canonical() const {
+    return live_mat == kGdpWindowRows &&
+           live_hist[0] == kGdpWindowRows + 2 &&
+           live_hist[1] == kGdpWindowRows + 3 &&
+           live_hist[2] == kGdpWindowRows + 4;
+  }
+  __host__ __device__ int PhysMat(int t) const { return (t == live_mat) ? kGdpWindowRows : t; }
+  void Reset() {
+    live_mat = kGdpWindowRows;
+    live_hist[0] = kGdpWindowRows + 2;
+    live_hist[1] = kGdpWindowRows + 3;
+    live_hist[2] = kGdpWindowRows + 4;
+    for (int i = 0; i < kGdpWindowRows + 2; ++i) snap_hist[i] = static_cast<int8_t>(i);
+  }
+  void Commit(int kept, int last = -1, TreeFork fork = {}) {
+    const int row = (last < 0) ? (kept - 1) : last;
+    if (row < 0 || row >= kGdpWindowRows) return;
+    live_mat = static_cast<int8_t>(PhysMat(row));
+    int s0 = 0, s1 = 1, s2 = 2;
+    fork.HistorySlots(row, s0, s1, s2);
+    const int8_t h0 = snap_hist[s0];
+    const int8_t h1 = snap_hist[s1];
+    const int8_t h2 = snap_hist[s2];
+    live_hist[0] = h0;
+    live_hist[1] = h1;
+    live_hist[2] = h2;
+    int k = 0;
+    for (int i = 0; i < kGdpWindowRows + 5; ++i) {
+      if (i != h0 && i != h1 && i != h2) snap_hist[k++] = static_cast<int8_t>(i);
+    }
+  }
+};
+
+// Bit-exact single-kernel Fused GDP Decode (n=1..8, zero-copy GdpBankMap, optional TreeFork reload,
+// direct PlanarActQ8 wo output; Portions adapted from Crucible jaedync/crucible-strix-halo, Apache-2.0).
+void LaunchGdpFusedDecode(const float* q_in, const float* k_in, const float* v_in,
+                          const float* gate, const float* alpha_raw, const float* beta_raw,
+                          const float* conv_w, const float* ssm_a, const float* ssm_dt_b,
+                          const float* ssm_norm, float decay_min, float eps,
+                          float* live_conv_base, float* live_mat_base,
+                          float* snap_conv_base, float* snap_mat_base,
+                          int gdp_layer, int n_gdp_layers,
+                          const GdpBankMap& map, const TreeFork& fork,
+                          bool snapshots,
+                          float* out_f32, const PlanarActQ8* out_pq8,
+                          int n_tokens, int h, hipStream_t stream);
+
+// Canonicalize mapped GDP bank back to canonical live slots (called only before prefill/snapshot if !Canonical()).
+void LaunchGdpCanonicalize(float* live_conv_base, float* live_mat_base,
+                           const float* snap_conv_base, const float* snap_mat_base,
+                           int n_gdp_layers, size_t gdp_layer_elems, int C,
+                           const GdpBankMap& map, hipStream_t stream);
+
 // MQA + DSA KV/Indexer cache append (FP16 storage)
 void LaunchKvAppend(const float* k_in, const float* v_in, const float* idx_k_in,
                     uint16_t* k_cache, uint16_t* v_cache, uint16_t* idx_k_cache,
