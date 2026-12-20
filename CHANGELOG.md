@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.10.2 — Mistral 5 Nano (`tobu-mistral5-nano`): load no longer keeps the whole GGUF in RAM (2026-12-20)
+
+Bug fix for weight loading; kernels, decode and output are unchanged. `tobu-q4-35b` stays on `v0.10.1`.
+
+- **Problem:** every weight tensor was uploaded with `hipMemcpy` straight from the read-only GGUF `mmap`. ROCm registers that pageable range as a userptr and keeps the pages resident, so during load the whole file (~56 GB) stayed in RAM next to the GPU copy (~60 GB GTT). On a 128 GB box with ~16 GB of other memory residents free memory reached 0 and the load hung (busy-wait in `rocr::core::BusyWaitSignal::WaitRelaxed`, GPU idle).
+- **Fix:** tensor ranges of at least 1 MiB inside the GGUF mapping are copied through a 256 MiB pinned host buffer (CPU `memcpy` mmap -> buffer, `hipMemcpy` buffer -> device), then `madvise(MADV_DONTNEED)` releases the uploaded file pages. Small tensors keep the plain `hipMemcpy`; if `hipHostMalloc` fails the loader falls back to it.
+- **Measured** (same loader change on the development engine; the load path is identical): resident file pages stay ~0 during load; on the box above the engine is ready in 32 s (the second box, unpatched, needs 68 s). Greedy output bit-identical to the unpatched engine (temperature 0, 200 tokens incl. reasoning, same md5).
+- **Binary:** reproducible, two clean builds in `tobu-build:gfx1151` byte-identical (`sha256: 19876f68c800127256cce008d9d4bf9b54518a14b000d4974e44dd34162573ab`, `2,546,856` bytes). The same container rebuilds the unchanged `v0.10.0` sources to the published `fc4869be…`. Details in [`docs/RELEASE-NOTES-v0.10.2.md`](docs/RELEASE-NOTES-v0.10.2.md).
+
 ## v0.10.1 — Qwen4-35B-A3B (`tobu-q4-35b`): bit-exact decode +0.8 to +4.1 %, opt-in `--fast` prefill about +3 % (2026-12-19)
 
 Adapted key `gfx1151` decode and prefill optimizations from Crucible (`jaedync/crucible-strix-halo`, `v0.49.0`, commit `6ba3a5246520aad8269f58202a041bceb212e949`, Apache-2.0, attributed in `THIRD_PARTY.md`, `NOTICE` and file headers) for `tobu-q4-35b` (`mistral5-nano` unchanged). Headline from one clean back-to-back A/B on `box1` (120 W profile) against `v0.9.3`: default decode **+0.8 % to +4.1 %** with 9/9 bit-identical output, `--fast` prefill **about +3 %** (+1.3 % at `100k`). Default prefill is unchanged (within ±0.5 %).

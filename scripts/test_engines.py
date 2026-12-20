@@ -38,7 +38,7 @@ V090_FILES = [
 ]
 V090_HF = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad"
 V0101_Q4_BIN = "30fcf77afee87aec0d6e4a79ed9e3d05d2a8d26b9259b9b036a5084b971c43b5"
-V0100_NANO_BIN = "fc4869be7f6e96a38d27ad5f3c5d31d959d4c261c38b450153d3af0432cb3451"
+V0102_NANO_BIN = "19876f68c800127256cce008d9d4bf9b54518a14b000d4974e44dd34162573ab"
 V0100_NANO_HF = "https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF/resolve/5b23cecc099385045e5a93341377e3996b42a536"
 V0100_NANO_FILES = [
     "NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf 52fdf74c8b99e85edf99ba063331668c2001119cc6b1c3d505ac723499928115",
@@ -86,7 +86,7 @@ def main() -> int:
     check("mistral5-nano files without vision", nfiles_novis == V0100_NANO_FILES[:1], str(nfiles_novis))
     ngot = bash_eval(["mistral5-nano"], 'echo "$ED_HF_BASE|$ED_BIN_SHA256|$ED_TAG|$ED_BIN|$ED_RUNTIME|$ED_SERVER_SCRIPT"')
     check("mistral5-nano HF base, binary pin, tag, runtime",
-          ngot == f"{V0100_NANO_HF}|{V0100_NANO_BIN}|v0.10.0|tobu-mistral5-nano|edition-server|engines/mistral5-nano-gfx1151/server/nemo_server.py", ngot)
+          ngot == f"{V0100_NANO_HF}|{V0102_NANO_BIN}|v0.10.2|tobu-mistral5-nano|edition-server|engines/mistral5-nano-gfx1151/server/nemo_server.py", ngot)
     q4url = bash_eval(["qwen4-35b-a3b"], 'echo "$ED_BIN_PENDING|$ED_BIN_URL|$ED_BIN_SIZE"')
     check("qwen4 binary is final (no placeholder), v0.10.1 URL + size",
           q4url == "0|https://github.com/hakobu/tobu-dist/releases/download/v0.10.1/tobu-q4-35b|104436848", q4url)
@@ -100,7 +100,7 @@ def main() -> int:
         check("mistral5-nano binary pin is final", pending == "0" and SHA_OK(nano_rel["sha256"]), str(nano_rel))
         nurl = bash_eval(["mistral5-nano"], 'echo "$ED_BIN_URL|$ED_BIN_SIZE"')
         check("mistral5-nano release URL + size",
-              nurl == "https://github.com/hakobu/tobu-dist/releases/download/v0.10.0/tobu-mistral5-nano|2545592", nurl)
+              nurl == "https://github.com/hakobu/tobu-dist/releases/download/v0.10.2/tobu-mistral5-nano|2546856", nurl)
         check("validate --release passes", not E.validate(release=True), str(E.validate(release=True)))
 
     for _, m in E.entries():

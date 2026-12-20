@@ -10,6 +10,10 @@
 
 #include "kernels.hpp"
 
+#include <sys/mman.h>
+#include <unistd.h>
+#include <cstdint>
+
 namespace tobu::nemo {
 
 namespace {
@@ -210,6 +214,43 @@ bool NemoEngine::Load(const std::string& gguf_path, const EngineOptions& opts, s
     return stage_bf16;
   };
 
+  // Drop mmap'd GGUF pages right after each upload, so peak RAM is about the GPU copy alone
+  // instead of GPU copy + whole file (load stalled on a node with other residents, 20.12.2026).
+  // Only ranges inside the read-only private file mapping; a later read just refaults from the file.
+  const uintptr_t map_lo = reinterpret_cast<uintptr_t>(gf.Base());
+  const uintptr_t map_hi = map_lo + gf.FileSize();
+  const long sc_page = sysconf(_SC_PAGESIZE);
+  const uintptr_t page = static_cast<uintptr_t>(sc_page > 0 ? sc_page : 4096);
+  // Pinned bounce buffer: HIP never sees the mmap pages, so MADV_DONTNEED really frees them.
+  struct Bounce {
+    void* p = nullptr;
+    bool failed = false;  // hipHostMalloc failed once: do not retry for every tensor
+    ~Bounce() { if (p) (void)hipHostFree(p); }
+  } bounce;
+  constexpr size_t kBounce = size_t(256) << 20;
+  auto copy_from_map = [&](void* dst, const void* src, size_t n) -> hipError_t {
+    const uintptr_t s = reinterpret_cast<uintptr_t>(src);
+    if (!(map_lo && s >= map_lo && s + n <= map_hi) || n < (size_t(1) << 20)) {
+      return hipMemcpy(dst, src, n, hipMemcpyHostToDevice);
+    }
+    if (bounce.failed) return hipMemcpy(dst, src, n, hipMemcpyHostToDevice);
+    if (!bounce.p && hipHostMalloc(&bounce.p, kBounce, hipHostMallocDefault) != hipSuccess) {
+      bounce.p = nullptr;
+      bounce.failed = true;
+      (void)hipGetLastError();
+      return hipMemcpy(dst, src, n, hipMemcpyHostToDevice);
+    }
+    for (size_t off = 0; off < n; off += kBounce) {
+      const size_t len = std::min(kBounce, n - off);
+      std::memcpy(bounce.p, static_cast<const uint8_t*>(src) + off, len);
+      hipError_t e = hipMemcpy(static_cast<uint8_t*>(dst) + off, bounce.p, len, hipMemcpyHostToDevice);
+      if (e != hipSuccess) return e;
+      const uintptr_t a = (s + off + page - 1) & ~(page - 1), b = (s + off + len) & ~(page - 1);
+      if (b > a) (void)madvise(reinterpret_cast<void*>(a), b - a, MADV_DONTNEED);
+    }
+    return hipSuccess;
+  };
+
   auto upload = [&](const TensorView& tv, DevTensor& dst, QuantMode qmode, bool force_f32 = false) -> bool {
     if (tv.empty()) return true;
     dst.cols = static_cast<int>(tv.cols());
@@ -243,7 +284,7 @@ bool NemoEngine::Load(const std::string& gguf_path, const EngineOptions& opts, s
       size_t dst_bytes = static_cast<size_t>(tv.rows()) * tv.cols() * sizeof(uint16_t);
       uint16_t* tmp = ensure_stage(src_bytes);
       if (!tmp) return false;
-      if (hipMemcpy(tmp, tv.data, src_bytes, hipMemcpyHostToDevice) != hipSuccess) return false;
+      if (copy_from_map(tmp, tv.data, src_bytes) != hipSuccess) return false;
       void* d_bf = AllocTracked(owned_allocs_, dst_bytes);
       if (!d_bf) return false;
       LaunchRepackF32ToBf16(reinterpret_cast<const float*>(tmp), static_cast<uint16_t*>(d_bf),
@@ -261,7 +302,7 @@ bool NemoEngine::Load(const std::string& gguf_path, const EngineOptions& opts, s
       size_t src_bytes = tv.nbytes();
       uint16_t* tmp = ensure_stage(src_bytes);
       if (!tmp) return false;
-      if (hipMemcpy(tmp, tv.data, src_bytes, hipMemcpyHostToDevice) != hipSuccess) return false;
+      if (copy_from_map(tmp, tv.data, src_bytes) != hipSuccess) return false;
       int raw_row = static_cast<int>(tv.cols() / 2);
       int row_gap = (raw_row >= 1024 && (raw_row % 512 == 0)) ? 128 : 0;
       int stride  = raw_row + row_gap;
@@ -292,7 +333,7 @@ bool NemoEngine::Load(const std::string& gguf_path, const EngineOptions& opts, s
       size_t sc_bytes = static_cast<size_t>(tv.rows() / 32) * (tv.cols() / 32) * 32 * sizeof(uint16_t);
       uint16_t* tmp = ensure_stage(src_bytes);
       if (!tmp) return false;
-      if (hipMemcpy(tmp, tv.data, src_bytes, hipMemcpyHostToDevice) != hipSuccess) return false;
+      if (copy_from_map(tmp, tv.data, src_bytes) != hipSuccess) return false;
       void* d_w  = AllocTracked(owned_allocs_, w_bytes);
       void* d_sc = AllocTracked(owned_allocs_, sc_bytes);
       if (!d_w || !d_sc) return false;
@@ -314,7 +355,7 @@ bool NemoEngine::Load(const std::string& gguf_path, const EngineOptions& opts, s
       size_t q4_bytes = RowBytes(GgmlType::IQ4_NL, tv.cols()) * tv.rows();
       uint16_t* tmp = ensure_stage(src_bytes);
       if (!tmp) return false;
-      if (hipMemcpy(tmp, tv.data, src_bytes, hipMemcpyHostToDevice) != hipSuccess) return false;
+      if (copy_from_map(tmp, tv.data, src_bytes) != hipSuccess) return false;
       void* d_q4 = AllocTracked(owned_allocs_, q4_bytes);
       if (!d_q4) return false;
       LaunchRepackBf16ToIq4Nl(tmp, static_cast<BlockIq4Nl*>(d_q4),
@@ -334,7 +375,7 @@ bool NemoEngine::Load(const std::string& gguf_path, const EngineOptions& opts, s
       size_t q6_bytes = RowBytes(GgmlType::Q6_K, tv.cols()) * tv.rows();
       uint16_t* tmp = ensure_stage(src_bytes);
       if (!tmp) return false;
-      if (hipMemcpy(tmp, tv.data, src_bytes, hipMemcpyHostToDevice) != hipSuccess) return false;
+      if (copy_from_map(tmp, tv.data, src_bytes) != hipSuccess) return false;
       void* d_q6 = AllocTracked(owned_allocs_, q6_bytes);
       if (!d_q6) return false;
       LaunchRepackBf16ToQ6_K(tmp, static_cast<BlockQ6_K*>(d_q6),
@@ -356,7 +397,7 @@ bool NemoEngine::Load(const std::string& gguf_path, const EngineOptions& opts, s
       size_t sc_bytes = static_cast<size_t>(tv.rows() / 32) * (tv.cols() / 32) * 32 * sizeof(uint16_t);
       uint16_t* tmp = ensure_stage(src_bytes);
       if (!tmp) return false;
-      if (hipMemcpy(tmp, tv.data, src_bytes, hipMemcpyHostToDevice) != hipSuccess) return false;
+      if (copy_from_map(tmp, tv.data, src_bytes) != hipSuccess) return false;
       void* d_w  = AllocTracked(owned_allocs_, w_bytes);
       void* d_sc = AllocTracked(owned_allocs_, sc_bytes);
       if (!d_w || !d_sc) return false;
@@ -378,7 +419,7 @@ bool NemoEngine::Load(const std::string& gguf_path, const EngineOptions& opts, s
       size_t q8_bytes = RowBytes(GgmlType::Q8_0, tv.cols()) * tv.rows();
       uint16_t* tmp = ensure_stage(src_bytes);
       if (!tmp) return false;
-      if (hipMemcpy(tmp, tv.data, src_bytes, hipMemcpyHostToDevice) != hipSuccess) return false;
+      if (copy_from_map(tmp, tv.data, src_bytes) != hipSuccess) return false;
       void* d_q8 = AllocTracked(owned_allocs_, q8_bytes);
       if (!d_q8) return false;
       LaunchRepackBf16ToQ8_0(tmp, static_cast<BlockQ8_0*>(d_q8),
@@ -394,7 +435,7 @@ bool NemoEngine::Load(const std::string& gguf_path, const EngineOptions& opts, s
     size_t nb = tv.nbytes();
     void* p = AllocTracked(owned_allocs_, nb);
     if (!p) return false;
-    if (hipMemcpy(p, tv.data, nb, hipMemcpyHostToDevice) != hipSuccess) return false;
+    if (copy_from_map(p, tv.data, nb) != hipSuccess) return false;
     dst.ptr = p;
     dst.type = tv.type;
     dst.nbytes = nb;

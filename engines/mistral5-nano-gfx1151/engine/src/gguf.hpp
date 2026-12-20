@@ -55,6 +55,7 @@ class GgufFile {
   const TensorView* FindTensor(const std::string& name) const;
   const std::vector<TensorView>& Tensors() const { return tensors_; }
   size_t FileSize() const { return file_size_; }
+  const uint8_t* Base() const { return base_; }
 
   bool GetU32(const std::string& key, uint32_t& out) const;
   bool GetF32(const std::string& key, float& out) const;
