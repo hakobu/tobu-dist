@@ -1,0 +1,45 @@
+{
+ "cutoff": {
+  "rows compared, one user": 3487,
+  "different": 0,
+  "rows compared, incl. four users": 4219,
+  "different incl. four users": 0,
+  "steps with four users": 217
+ },
+ "columns on / off": {
+  "steps the same (rows, tokens, hash of every distribution)": "1642/1642",
+  "texts the same": "20/20",
+  "four users, texts the same": "3/4"
+ },
+ "four users, fixed schedule, columns on / off": {
+  "batch on / off, texts": "8/8",
+  "batch on / off, full scores": "64/64",
+  "batch repeated, on": "8/8",
+  "batch repeated, off": "8/8",
+  "alone on / off, texts": "8/8",
+  "batch against alone, on": "6/8",
+  "batch against alone, off": "6/8",
+  "first token that differs, batch against alone": {
+   "on": [
+    160,
+    159,
+    160,
+    160,
+    160,
+    159,
+    89,
+    160
+   ],
+   "off": [
+    160,
+    159,
+    160,
+    160,
+    160,
+    159,
+    89,
+    160
+   ]
+  }
+ }
+}

@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.10.3 — Mistral 5 Nano (`tobu-mistral5-nano`): 41 to 71 % faster with real sampling, four users at once, SSD prefix cache
+
+Engine and server of the Mistral 5 Nano edition; `tobu-q4-35b` stays on `v0.10.1`. Numbers against `v0.10.2`, how they were measured and what to know before upgrading: [`docs/RELEASE-NOTES-v0.10.3.md`](docs/RELEASE-NOTES-v0.10.3.md).
+
+- **Sampling cutoff in the output head** (`TOBU_NEMO_HEAD_CUT`, default 2): exact scores only for tokens the request's own `min_p` / temperature can keep; the GPU lists the survivors. Every distribution bit-identical.
+- **Second expert matrix by column** (`TOBU_NEMO_DOWN_COL`, default 1): only columns with a non-zero input are read. Bit-identical, reading speed unchanged.
+- **Parallel requests:** 4 slots by default (`TOBU_SLOTS`, up to 8 including `TOBU_PRIORITY_SLOTS`) with continuous batching and one paged KV pool (up to 512K tokens per slot). Priority classes, queue limits and `429`/`529` with `Retry-After` as in the Qwen4 server. No drafting while 2 or more requests write. If all of them run out of KV pages, the newest of the lowest class ends with `KV pool full`.
+- **Prefix cache:** RAM as before, plus an optional SSD cache that survives restarts (`TOBU_NEMO_DISK_DIR`, `TOBU_NEMO_DISK_GB`).
+- **Drafting (one request):** 49,152-row draft head with the prompt's own rare tokens, prompt lookup merged into the MTP draft tree, tree size chosen per step by a measured cost model. Every drafted token is still verified by the full model.
+- **Pictures:** cached states are identified by the content of a picture instead of its running number; more than 32 pictures in flight are encoded again instead of being read as blank.
+- **Fix, top-k race:** prompts above about 2K tokens could give different greedy outputs from run to run. New GPU test `test_topk_determinism`.
+- **Greedy output changes past position 256:** attention splits long key ranges into fixed 64-key blocks, so a result no longer depends on how many tokens are verified at once.
+- **Thinking off:** `reasoning_effort` `none`/`off`/`minimal` and Anthropic `thinking: {"type": "disabled"}`.
+- **Changed defaults:** 512K tokens per slot and a KV pool of up to 1M tokens (11.25 GiB instead of 2.8 GiB); `nemo_server.py` started by hand listens on `127.0.0.1` instead of `0.0.0.0`.
+- **`server/requirements.txt`:** `tokenizers<1`; version 1.0 removed calls that the Qwen4 server needs.
+- **`bench/nano_ab.py`:** A/B benchmark of two Nano releases on one box, standard sampling first.
+- **Binary:** reproducible (`sha256: 8fa16bc43408f61d71440c9a350bcd76141d93dd180ce15789f9ed81ea507cd2`, `2,924,072` bytes).
+
 ## v0.10.2 — Mistral 5 Nano (`tobu-mistral5-nano`): load no longer keeps the whole GGUF in RAM (2026-12-20)
 
 Bug fix for weight loading; kernels, decode and output are unchanged. `tobu-q4-35b` stays on `v0.10.1`.

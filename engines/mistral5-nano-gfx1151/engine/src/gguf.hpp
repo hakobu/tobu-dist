@@ -54,6 +54,7 @@ class GgufFile {
   const GgufValue* FindKv(const std::string& key) const;
   const TensorView* FindTensor(const std::string& name) const;
   const std::vector<TensorView>& Tensors() const { return tensors_; }
+  const std::vector<uint8_t>& TokenLatinMask() const { return token_latin_; }
   size_t FileSize() const { return file_size_; }
   const uint8_t* Base() const { return base_; }
 
@@ -72,6 +73,7 @@ class GgufFile {
   std::unordered_map<std::string, GgufValue> kv_;
   std::vector<TensorView> tensors_;
   std::unordered_map<std::string, size_t> tensor_idx_;
+  std::vector<uint8_t> token_latin_;
 };
 
 struct NemoConfig {

@@ -1,4 +1,4 @@
 numpy
-tokenizers
+tokenizers<1   # 1.0 removed Tokenizer.encode and pre_tokenizers.ByteLevel
 jinja2
 pillow   # images (vision tower); optional

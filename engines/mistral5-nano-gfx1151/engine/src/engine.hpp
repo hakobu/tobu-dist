@@ -11,8 +11,10 @@
 #include <unordered_map>
 #include <vector>
 
+#include "adaptive_tree.hpp"
 #include "gguf.hpp"
 #include "kernels.hpp"
+#include "lookup.hpp"
 #include "vision.hpp"
 
 namespace tobu::nemo {
@@ -75,6 +77,7 @@ struct SlotSnapshot {
 struct StepStats {
   std::vector<int32_t> tokens;
   bool     stopped{false};
+  bool     pool_full{false};
   uint64_t cycles{0};
   uint64_t drafted{0};
   uint64_t accepted{0};
@@ -105,6 +108,8 @@ enum class QuantMode : int {
 struct EngineOptions {
   uint32_t  max_context{65536};
   uint32_t  max_batch{4096};     // prefill chunk rows (4096 amortizes 45 GB MoE weights 2x vs 2048)
+  int       num_slots{1};        // concurrent slots (1 = single-slot/CLI default, 4 = multi-slot server)
+  uint32_t  kv_pool_tokens{0};   // 0 = auto (unpaged max_context if slots==1; paged 1M-token pool if slots>1)
   int       draft_depth{1};      // 0 = no MTP, 1..3 = built-in MTP
   bool      q8_non_experts{true}; // default legacy toggle (sets all groups to Q8_0 unless overridden)
   bool      fast_mode{false};    // --fast / TOBU_NEMO_FAST=1: validated T5_planar (IQ4 GDP K/V/Q + IQ4 head+rescore1024)
@@ -146,9 +151,26 @@ enum class ProfPhase : int {
   MOE_SHEXP,
   LM_HEAD,
   MTP_DRAFT,
+  MTP_HEAD,
   MTP_ROLLBACK,
   MEMCPY_OTHER,
   COUNT
+};
+
+struct PoolInfo {
+  int    num_slots{1};
+  int    max_context{65536};
+  int    total_pages{0};
+  int    used_pages{0};
+  int    free_pages{0};
+  int    page_size{kKvPageSize};
+  int    kv_bytes_per_tok{0};
+};
+
+struct BatchStepOut {
+  int32_t status{0};   // 0 = ok, -3 = POOL_FULL (retry when pages free)
+  bool    stopped{false};
+  int32_t token{0};
 };
 
 class NemoEngine {
@@ -175,6 +197,21 @@ class NemoEngine {
                         int32_t* out_w, int32_t* out_h,
                         std::string* err = nullptr);
 
+  // Multi-slot & shared paged KV pool control
+  int  NumSlots() const { return opts_.num_slots; }
+  int  ActiveSlot() const { return active_slot_; }
+  bool SelectSlot(int slot_id);
+  PoolInfo GetPoolInfo() const;
+  int  SlotUsedPages(int slot_id) const;
+  // Append a prefill chunk to slot_id (returns 0 ok, -1 err/max_ctx, -3 POOL_FULL)
+  int  AppendTokensChunk(int slot_id, const int32_t* ids, int n_ids, bool compute_logits, double* out_us = nullptr);
+  // Continuous-batched AR decode step across k active slots (1..kTreeMaxRows)
+  bool DecodeBatchStep(const std::vector<int32_t>& slot_ids,
+                       const std::vector<int32_t>& max_lefts,
+                       const std::vector<SampleParams>& sps,
+                       std::vector<BatchStepOut>& outs,
+                       double* out_us = nullptr);
+
   void Reset();
   // Prefill / synchronize prompt tokens (reuses matching prefix automatically!)
   bool SyncPrompt(const std::vector<int32_t>& ids, double* out_us = nullptr);
@@ -188,10 +225,13 @@ class NemoEngine {
   bool CopyLogits(std::vector<float>& out);
   int32_t ArgmaxCurrentLogits();
 
-  // Host prefix snapshots (SAVE / LOAD / DROP)
+  // Host & SSD prefix snapshots (SAVE / LOAD / DROP / PERSIST / RESTORE)
   size_t SaveSnapshot(int slot_id);
   bool LoadSnapshot(int slot_id);
   void DropSnapshot(int slot_id);
+  bool PersistSnapshotToFile(int snap_id, const std::string& path);
+  bool RestoreSnapshotFromFile(int snap_id, const std::string& path, std::vector<int32_t>* out_tokens = nullptr);
+  uint64_t ModelStateHash() const;
 
   // Lifetime counters
   uint64_t TotalCycles() const { return total_cycles_; }
@@ -212,6 +252,17 @@ class NemoEngine {
                    const uint16_t* x_bf16_panel = nullptr);
   void RunLmHead(const float* h_f32, const BlockQ8_1* h_q8, const PlanarActQ8* h_pq8,
                  int n_tokens, float* out_logits, bool use_screen = false, double screen_margin = 0.0);
+  // Real sampling cutoff in the output head (TOBU_NEMO_HEAD_CUT): 0 = off, 1 = on, 2 = on and only the picked tokens
+  // travel to the host (default).
+  double HeadMargin(const SampleParams& sp) const;
+  void   RunVerifyHead(int rows, bool screen, double margin, bool any_sampled);
+  bool   FetchHeadPicks(int rows);                    // true: head_picks_host_ holds this step's rows
+  const HeadPick* HeadRowPicks(int row, int& n);      // sorted by id; nullptr: use the row's full scores
+  void   RestoreFullLogits(const SampleParams& sp);   // host_logits_buf_ was cut by an earlier request: score again
+  int       head_cut_{2};
+  bool      head_picks_ok_{false}, head_ran_pick_{false};
+  uint32_t* head_picks_host_{nullptr};                // pinned copy of head_sc_.picks
+  bool      head_row_sorted_[kTreeMaxRows]{};
   void RunRoutedMoe(const DevLayer& l, const float* routed, const BlockQ8_1* routed_q8,
                     const PlanarActQ8* routed_pq8,
                     float* out_moe, int n_tokens, hipStream_t s, bool profile_phases);
@@ -223,27 +274,66 @@ class NemoEngine {
                    const float* routed, const BlockQ8_1* routed_q8,
                    const PlanarActQ8* routed_pq8,
                    float* out_moe, int n_tokens);
+  struct BatchSlotSlice {
+    int count{0};
+    int slot_ids[kTreeMaxRows]{};
+    int pos[kTreeMaxRows]{};
+    float* gdp_conv_base[kTreeMaxRows]{};
+    float* gdp_state_base[kTreeMaxRows]{};
+    const int32_t* page_table[kTreeMaxRows]{};
+  };
+
+  struct SlotState {
+    std::vector<float*> gdp_state;
+    std::vector<float*> gdp_conv;
+    float*   d_h_last{nullptr};
+    float*   d_logits{nullptr};
+    int32_t* d_page_table{nullptr};
+    std::vector<int32_t> pages;
+    int pos{0};
+    std::vector<int32_t> tokens;
+    size_t turn_gen_start{0};
+    bool has_logits{false};
+    bool has_prev_h{false};
+    bool has_cached_sampled{false};
+    int32_t cached_sampled_tok{0};
+    std::mt19937_64 rng{0x9E3779B97F4A7C15ULL};
+    PromptLookupIndex lookup;
+    int lookup_streak{0};
+    ProbDeciles deciles;
+  };
+
+  void SaveActiveSlotMeta();
+  void LoadActiveSlotMeta(int sid);
+  bool EnsureSlotPages(int sid, int needed_tokens);
+  void FreeSlotPages(int sid);
+  int32_t SampleSlotToken(SlotState& sl, const SampleParams& sp);
+
   void RunMqaDsaBlock(const DevLayer& l, const float* x, const BlockQ8_1* x_q8,
                       const PlanarActQ8* x_pq8, float* out,
-                      int n_tokens, int pos_start, const TreeFork& fork = {});
+                      int n_tokens, int pos_start, const TreeFork& fork = {},
+                      const BatchSlotSlice* batch = nullptr);
   void RunGdpBlock(const DevLayer& l, const float* x, const BlockQ8_1* x_q8,
                    const PlanarActQ8* x_pq8, float* out,
-                   int n_tokens, bool save_rb_slots, const TreeFork& fork = {});
+                   int n_tokens, bool save_rb_slots, const TreeFork& fork = {},
+                   const BatchSlotSlice* batch = nullptr);
   void CanonicalizeGdpBank();
   void OverlayVisionEmbeddings(const int32_t* ids_host, int n_tokens, float* out_x_dev);
   void ForwardTrunkChunkDev(const int32_t* d_ids, int n_tokens, int pos_start,
                             bool compute_logits, int logits_token_idx,
                             bool save_rb_slots = false, bool embeds_ready = false,
                             bool screen_logits = false, double screen_margin = 0.0,
-                            const TreeFork& fork = {});
+                            const TreeFork& fork = {},
+                            const BatchSlotSlice* batch = nullptr);
   void ForwardTrunkChunk(const int32_t* ids_host, int n_tokens, int pos_start,
                          bool compute_logits, int logits_token_idx, bool save_rb_slots = false,
                          bool screen_logits = false, double screen_margin = 0.0,
-                         const TreeFork& fork = {});
+                         const TreeFork& fork = {},
+                         const BatchSlotSlice* batch = nullptr);
   void ForwardMtpBatch(const int32_t* next_ids_host, const float* h_prev_dev,
                        int n_tokens, int pos_start,
                        float* h_next_dev, bool compute_draft_tok, int32_t* out_draft_tok_host,
-                       const TreeFork& fork = {});
+                       const TreeFork& fork = {}, const int32_t* page_table_override = nullptr);
   void ForwardMtpStepDev(const int32_t* d_tok_in, const float* h_prev_dev, int pos,
                          float* h_next_dev, int32_t* d_tok_out);
   void ForwardMtpStep(int32_t tok, const float* h_prev_dev, int pos,
@@ -269,6 +359,22 @@ class NemoEngine {
   std::vector<void*> owned_allocs_;
   size_t weight_bytes_gpu_{0};
   DevTensor tok_embd_, output_, output_bf16_, output_draft_q4_, output_norm_, hc_head_read_;
+  PlanarIq4Nl compact_draft_q4_{};
+  int compact_draft_rows_{0};
+  int compact_tail_start_{0};
+  int compact_tail_bands_{0};
+  int compact_ctx_cap_{4096};
+  int compact_ctx_count_{0};
+  bool compact_ctx_extra_{true};
+  bool compact_use_for_slot_{false};
+  std::vector<uint8_t> token_latin_;
+  std::vector<uint8_t> token_in_compact_;
+  std::vector<uint32_t> compact_ctx_stamp_;
+  uint32_t compact_stamp_cur_{0};
+  std::vector<int32_t> compact_ctx_host_;
+  int32_t* d_compact_id_map_{nullptr};
+  void UpdateCompactDraftCtx();
+  void AppendCompactCtxTokens(const int32_t* ids, int n);
   std::vector<DevLayer> layers_;
 
   // Per-layer GPU state
@@ -285,10 +391,18 @@ class NemoEngine {
   float* d_h_prev_chunk_{nullptr};  // [B, 3072]
   bool   has_prev_h_{false};
 
-  // 9 Attention layers (8 trunk + 1 MTP): FP16 KV + FP16 indexer K
+  // 9 Attention layers (8 trunk + 1 MTP): FP16 KV + FP16 indexer K (contiguous or shared paged pool)
   std::vector<uint16_t*> kv_k_;
   std::vector<uint16_t*> kv_v_;
   std::vector<uint16_t*> idx_k_;
+  bool paged_kv_{false};
+  int  kv_pool_tokens_{0};
+  int  kv_total_pages_{0};
+  int  max_pages_per_slot_{0};
+  std::vector<int32_t> free_pages_;
+  int32_t* d_page_table_{nullptr};
+  std::vector<SlotState> slots_;
+  int active_slot_{0};
 
   // Reusable GPU activation scratch (sized for opts_.max_batch)
   int32_t*  d_tok_ids_{nullptr};

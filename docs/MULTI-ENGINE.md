@@ -14,7 +14,7 @@ engines speak the same API (OpenAI **and** Anthropic Messages), so any client, i
 | model id | edition | boxes | status |
 |---|---|---|---|
 | `qwen4-35b-a3b` (default) | `qwen4-35b-a3b-gfx1151` | 1 | available (release v0.10.0 / v0.9.3 kernels) |
-| `mistral5-nano` | `mistral5-nano-gfx1151` | 1 | available (release v0.10.2, Preview model) |
+| `mistral5-nano` | `mistral5-nano-gfx1151` | 1 | available (release v0.10.3, Preview model) |
 | `qwen38-flash-next` | `qwen38-flash-next-gfx1151` | 1 | source-only (built from this checkout, target `tobu-fnx`) |
 | `deepseek-v4.1-flash-1214` | `deepseek-v41-flash-1214-gfx1151-tp2` | 2 (USB4) | coming soon |
 

@@ -10,7 +10,7 @@ port** for all engines:
 | edition | model | engine | status |
 |---|---|---|---|
 | **`qwen4-35b-a3b`** (default) | Qwen4-35B-A3B (MoE, unsloth `UD-Q4_K_XL` GGUF, Apache-2.0) | `tobu-q4-35b` (DFlash2 `auto` + Dec-7 MTP + SuffixDecoding) | available, **`v0.10.1`** binary (bit-exact decode +0.8 to +4.1 % over `v0.9.3`) |
-| **`mistral5-nano`** | Mistral 5 Nano Preview (NemoChonk-Nano-95B-A7B, MXFP4 GGUF, built-in MTP, Pixtral vision; Mistral 5 Ecosystem Open-Weight License) | `tobu-mistral5-nano` (new standalone C++/HIP engine) | new in `v0.10.0`, **`v0.10.2`** binary (low-RAM load fix, same output) |
+| **`mistral5-nano`** | Mistral 5 Nano Preview (NemoChonk-Nano-95B-A7B, MXFP4 GGUF, built-in MTP, Pixtral vision; Mistral 5 Ecosystem Open-Weight License) | `tobu-mistral5-nano` (new standalone C++/HIP engine) | available, **`v0.10.3`** binary (faster with real sampling, 4 parallel slots, SSD prefix cache) |
 
 `qwen38-flash-next` is still buildable from source; `deepseek-v4.1-flash-1214` (two boxes over USB4) is coming soon.
 `./tobu engines` lists them.
@@ -32,8 +32,10 @@ the same run measured `v0.9.3` at 3,844 / 3,566 tok/s, so the step up from the o
 measurement run, not a speedup. Decode from the 120 W section of
 [`q4-fast-preset-receipt.json`](results/2026-12-qwen4-35b-a3b/q4-fast-preset-receipt.json); details in
 [`docs/RELEASE-NOTES-v0.10.1.md`](docs/RELEASE-NOTES-v0.10.1.md).
-Mistral 5 Nano: reproducible release binary (`v0.10.2`: `19876f68…`, speed figures measured on `v0.10.0` `fc4869be…`; `v0.10.2` only changes weight loading), default `--draft 3` (MTP + 2-branch draft tree), receipt
-[`nano-v0100-box1-120w-receipt.json`](results/2026-12-mistral5-nano/nano-v0100-box1-120w-receipt.json).
+Mistral 5 Nano: this row was measured on `v0.10.0`, greedy, receipt
+[`nano-v0100-box1-120w-receipt.json`](results/2026-12-mistral5-nano/nano-v0100-box1-120w-receipt.json). `v0.10.3` reads as fast and writes faster. With the
+model's standard sampling, one user, `v0.10.2` → `v0.10.3`: code **44.9 → 77.0 tok/s**, German prose **34.5 → 48.6**, tool call **44.4 → 69.0**; four users
+together **40.8 → 97.3**. Full table and conditions: [`docs/RELEASE-NOTES-v0.10.3.md`](docs/RELEASE-NOTES-v0.10.3.md).
 
 **vs llama.cpp, Mistral 5 Nano (120 W, same box, same GGUF):** llama.cpp `b13450` Vulkan `llama-bench` reaches
 `pp4096` **544.77 tok/s** and `tg128` **34.21 tok/s**; tobu: **2,422 tok/s** prefill at 4K (**4.4×**) and **77.1 tok/s**
@@ -63,7 +65,8 @@ optional vision (`mmproj-BF16`), and a multi-slot RAM + SSD prefix cache.
 
 The **`mistral5-nano-gfx1151`** edition is a new standalone C++20/HIP engine (`tobu-mistral5-nano`) for the
 NemoChonk-Nano-95B-A7B Preview MXFP4 GGUF, with the model's built-in MTP head (default `--draft 3`: MTP plus a confidence-gated 2-branch draft tree), optional Pixtral
-vision, a RAM prefix cache, and its own OpenAI + Anthropic server (`engines/mistral5-nano-gfx1151/server/`).
+vision, 4 parallel slots on a shared KV pool, a RAM + optional SSD prefix cache, and its own OpenAI + Anthropic server.
+Options, memory settings and switches: [`engines/mistral5-nano-gfx1151/README.md`](engines/mistral5-nano-gfx1151/README.md).
 Speed work in `v0.10.0` (`gfx1151`): native BF16 WMMA MoE, single-kernel fused scan for the recurrent layers, 128-key
 gather attention for MQA prefill, BF16 dense GEMM tiles, B=4096 prefill batches, a 2-branch speculative draft tree,
 one fused decode kernel per recurrent layer, vectorized MQA decode, and a lossless draft LM head for MTP decode; portions adapted from [Crucible](https://github.com/jaedync/crucible-strix-halo) (Apache-2.0, see

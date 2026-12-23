@@ -17,7 +17,9 @@
 #include <string>
 #include <vector>
 
+#include "adaptive_tree.hpp"
 #include "gguf.hpp"
+#include "lookup.hpp"
 #include "quant.hpp"
 
 using namespace tobu::nemo;
@@ -225,12 +227,110 @@ static void TestRealGgufBinding(const std::string& path) {
               path.c_str(), f.Tensors().size(),
               TypeName(w->output.type), TypeName(w->layers[3].ffn_up_exps.type),
               TypeName(mix_tv.type), mix[0], mix[4], mix[8]);
+
+  const auto& latin = f.TokenLatinMask();
+  CHECK(latin.size() == c.n_vocab, "TokenLatinMask size == n_vocab");
+  size_t latin_cnt = 0;
+  for (size_t i = 0; i < latin.size(); ++i) {
+    if (i < 1000) CHECK(latin[i] == 1, "control tokens <1000 must be kept in compact vocab");
+    latin_cnt += latin[i];
+  }
+  CHECK(latin_cnt >= 49152 && latin_cnt < c.n_vocab, "Latin subset covers >=49152 tokens and filters non-Latin");
+  std::printf("[PASS] TestRealGgufLatinMask (latin=%zu / %u)\n", latin_cnt, c.n_vocab);
+}
+
+static void TestPromptLookupAndIsolation() {
+  // 1) Basic suffix matching (2..8 tokens), longest-match priority, newest-pos tie-break, EOS stop.
+  PromptLookupIndex slot_a;
+  std::vector<int32_t> doc = {
+      10, 20, 30, 40, 50, 60, 70, 80, 90, 100,   // old 3-gram (10,20,30) -> 40,50,60...
+      999, 998,
+      10, 20, 30, 41, 51, 61, 2, 71,             // newer 3-gram (10,20,30) -> 41,51,61,EOS(2)
+      888, 887,
+      10, 20                                      // trailing suffix waiting for last_tok=30
+  };
+  slot_a.Rebuild(doc);
+  LookupMatch m = slot_a.Query(30, 7, /*eos_id=*/2);
+  CHECK(m.match_len == 3, "exact 3-gram match");
+  CHECK(m.cand_len == 4, "stops at EOS token 2");
+  CHECK(m.cands[0] == 41 && m.cands[1] == 51 && m.cands[2] == 61 && m.cands[3] == 2,
+        "newest occurrence wins on equal match_len");
+
+  // 2) Longer 6-gram match overrides a newer shorter 3-gram match.
+  std::vector<int32_t> doc2 = {
+      1, 2, 3, 4, 5, 6, 700, 701, 702,           // 6-gram (1..6) -> 700,701,702
+      99, 4, 5, 6, 800, 801,                      // newer 3-gram (4,5,6) -> 800,801
+      1, 2, 3, 4, 5                               // trailing suffix waiting for last_tok=6
+  };
+  slot_a.Rebuild(doc2);
+  LookupMatch m2 = slot_a.Query(6, 7, -1);
+  CHECK(m2.match_len == 6, "longer 6-gram match beats newer 3-gram");
+  CHECK(m2.cand_len >= 3 && m2.cands[0] == 700 && m2.cands[1] == 701 && m2.cands[2] == 702,
+        "returns exact continuation of 6-gram match");
+
+  // 3) Strict per-slot tenant isolation & clean Clear() on slot reuse.
+  PromptLookupIndex slot_b;
+  std::vector<int32_t> tenant_b = {500, 501, 1, 2, 3, 4, 5};
+  slot_b.Rebuild(tenant_b);
+  LookupMatch mb = slot_b.Query(6, 7, -1);
+  CHECK(mb.match_len == 0 && mb.cand_len == 0, "slot_b must never see slot_a tenant tokens");
+
+  slot_a.Clear();
+  slot_a.Rebuild(tenant_b);
+  LookupMatch ma_cleared = slot_a.Query(6, 7, -1);
+  CHECK(ma_cleared.match_len == 0 && ma_cleared.cand_len == 0,
+        "cleared/reused slot must never leak previous tenant tokens");
+
+  std::printf("[PASS] TestPromptLookupAndIsolation (longest-match, newest-tie, EOS, tenant-isolation)\n");
+}
+
+static void TestAdaptiveTreePlanner() {
+  // 1) Cost model monotonicity & interpolation
+  CHECK(std::fabs(VerifyCostModel::VerifyMs(1, 128) - 27.8f) < 1e-3f, "ctx=128 r=1");
+  CHECK(std::fabs(VerifyCostModel::VerifyMs(8, 32768) - 49.7f) < 1e-3f, "ctx=32768 r=8");
+  CHECK(VerifyCostModel::VerifyMs(4, 65536) > VerifyCostModel::VerifyMs(4, 32768), "extrapolates >32K");
+
+  // 2) Optimal subtree pruning: low confidence drops to 1 row; high confidence extends to 8 rows
+  std::vector<int> sel;
+  {
+    std::vector<CandNode> low_pool = {
+        {-1, 10, 1.0f, 1.0f, 0, 0, 0},
+        {0, 11, 0.08f, 0.08f, 1, 0, 1},
+    };
+    SelectOptimalSubtree(low_pool, kTreeMaxRows, 128, VerifyCostModel::kDraftOneMs, sel);
+    CHECK(sel.size() == 1, "low-confidence root prunes to 1-row plain verify");
+  }
+  {
+    std::vector<CandNode> deep_pool;
+    deep_pool.push_back({-1, 10, 1.0f, 1.0f, 0, 0, 0});
+    float r = 1.0f;
+    for (int d = 1; d < kTreeMaxRows; ++d) {
+      r *= 0.94f;
+      deep_pool.push_back({d - 1, 100 + d, r, 0.94f, 1, 0, static_cast<uint8_t>(d)});
+    }
+    SelectOptimalSubtree(deep_pool, kTreeMaxRows, 128, 7.0f * VerifyCostModel::kDraftOneMs, sel);
+    CHECK(sel.size() == kTreeMaxRows, "high-confidence chain selects all 8 rows (depth 7)");
+  }
+
+  // 3) Online ProbDeciles skip-draft trigger & recovery
+  ProbDeciles dec;
+  CHECK(!dec.ShouldSkipDraft(128), "does not skip before warmup rounds");
+  for (int i = 0; i < 16; ++i) dec.ObserveStep0(false);
+  // First check probes once (returns false), next 5 checks skip (return true)
+  CHECK(!dec.ShouldSkipDraft(128), "first low-EMA call probes");
+  CHECK(dec.ShouldSkipDraft(128), "subsequent low-EMA call skips draft");
+  for (int i = 0; i < 12; ++i) dec.ObserveStep0(true);
+  CHECK(!dec.ShouldSkipDraft(128), "recovers immediately once acceptance returns");
+
+  std::printf("[PASS] TestAdaptiveTreePlanner (cost-model, 1-row prune, depth-7 extend, skip-draft)\n");
 }
 
 int main(int argc, char** argv) {
   TestMxfp4AndQ8();
   TestReluTanhClamp();
   TestRectangularGdpVsPaddedLlamaRef();
+  TestPromptLookupAndIsolation();
+  TestAdaptiveTreePlanner();
   for (int i = 1; i < argc; ++i) {
     TestRealGgufBinding(argv[i]);
   }

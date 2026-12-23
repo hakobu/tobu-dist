@@ -189,6 +189,27 @@ def _emit_content_segments(
                     segs.append(TOK_THINK_END)
 
 
+NO_THINK_EFFORTS = ("none", "off", "minimal")
+
+
+def _resolve_effort(reasoning_effort: Any) -> tuple[str, bool]:
+    """(effort for [MODEL_SETTINGS], no_think). The chat template only knows low/high/max and has no off switch:
+    none/off/minimal keep the default settings (shared system prefix cache) and prefill an empty [THINK][/THINK]."""
+    e = str(reasoning_effort or "high").lower().strip()
+    if e in NO_THINK_EFFORTS:
+        return "high", True
+    return (e if e in ("low", "high", "max") else "high"), False
+
+
+def _needs_empty_think(msg: dict[str, Any]) -> bool:
+    """Assistant turn without reasoning: in no-think mode it was generated after an empty think block, so history
+    repeats the block (otherwise the prefix cache misses on every follow-up turn)."""
+    if msg.get("reasoning_content"):
+        return False
+    c = msg.get("content")
+    return not (isinstance(c, list) and any(isinstance(x, dict) and x.get("type") == "thinking" for x in c))
+
+
 def _normalize_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for m in messages:
@@ -216,9 +237,7 @@ def format_nemochonk_prompt(
     so the prefix cache can snapshot the shared agent system+tools preamble on Turn 1.
     """
     msgs = _normalize_messages(messages)
-    effort = (reasoning_effort or "high").lower().strip()
-    if effort not in ("low", "high", "max"):
-        effort = "high"
+    effort, no_think = _resolve_effort(reasoning_effort)
 
     chunks: list[str] = []
     first_user = True
@@ -273,6 +292,8 @@ def format_nemochonk_prompt(
             if rc:
                 chunks.append("[THINK]" + str(rc) + "[/THINK]")
                 state["text"] = False
+            elif no_think and first and _needs_empty_think(msg):
+                chunks.append("[THINK][/THINK]")
             chunks.append(_render_content(msg, state, allow_vision=allow_vision))
             if first:
                 calls = []
@@ -310,6 +331,8 @@ def format_nemochonk_prompt(
     if first_user:
         # Edge case: system-only prompt
         emit_preamble()
+    if no_think and not (msgs and msgs[-1]["role"] == "assistant"):
+        chunks.append("[THINK][/THINK]")
 
     return "".join(chunks), prefix_ckpt_chars
 
@@ -330,9 +353,7 @@ def encode_nemochonk_prompt(
     `[IMG]` in code/logs/tool outputs from turning into control tokens.
     """
     msgs = _normalize_messages(messages)
-    effort = (reasoning_effort or "high").lower().strip()
-    if effort not in ("low", "high", "max"):
-        effort = "high"
+    effort, no_think = _resolve_effort(reasoning_effort)
 
     segs: list[int | str] = [TOK_BOS]
     first_user = True
@@ -396,6 +417,8 @@ def encode_nemochonk_prompt(
                 segs.append(str(rc))
                 segs.append(TOK_THINK_END)
                 state["text"] = False
+            elif no_think and first and _needs_empty_think(msg):
+                segs.extend((TOK_THINK, TOK_THINK_END))
             _emit_content_segments(segs, msg, state, allow_vision=allow_vision, image_encoder=image_encoder)
             if first:
                 calls = []
@@ -440,6 +463,8 @@ def encode_nemochonk_prompt(
 
     if first_user:
         emit_preamble()
+    if no_think and not (msgs and msgs[-1]["role"] == "assistant"):
+        segs.extend((TOK_THINK, TOK_THINK_END))
 
     # Coalesce adjacent string segments (preserving exact ckpt_seg_idx boundary) so BPE matches verbatim
     prompt_ids: list[int] = []
@@ -601,7 +626,7 @@ def anthropic_to_canonical(req: dict[str, Any]) -> tuple[list[dict[str, Any]], l
     if isinstance(thinking_cfg, dict):
         ttype = thinking_cfg.get("type", "")
         if ttype == "disabled":
-            effort = "low"
+            effort = "none"
         elif ttype == "enabled":
             budget = int(thinking_cfg.get("budget_tokens", 0) or 0)
             if budget >= 16000:

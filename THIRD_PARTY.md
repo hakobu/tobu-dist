@@ -63,13 +63,17 @@ naming its origin; tobu's changes inside upstream files are marked `tobu`.
 
 | what | where | origin | license |
 |---|---|---|---|
-| Portions of the `gfx1151` prefill/decode kernel optimizations of `tobu-mistral5-nano` (marked `Portions adapted from Crucible` at each place) | `engines/mistral5-nano-gfx1151/engine/src/kernels.hip.cpp`, `kernels.hpp` | **Crucible** (<https://github.com/jaedync/crucible-strix-halo>), tag `v0.49.0`, commit `6ba3a5246520aad8269f58202a041bceb212e949`, modified by hakobu GmbH for the NemoChonk-Nano architecture | Apache-2.0, Copyright 2026 jaedync. License text identical to `LICENSE`; upstream NOTICE in `third_party/crucible/NOTICE` |
+| Portions of the `gfx1151` prefill/decode kernel and draft-tree optimizations of `tobu-mistral5-nano` (marked `Portions adapted from Crucible` at each place) | `engines/mistral5-nano-gfx1151/engine/src/kernels.hip.cpp`, `kernels.hpp`, `engine.cpp` | **Crucible** (<https://github.com/jaedync/crucible-strix-halo>), tag `v0.49.0`, commit `6ba3a5246520aad8269f58202a041bceb212e949`, modified by hakobu GmbH for the NemoChonk-Nano architecture | Apache-2.0, Copyright 2026 jaedync. License text identical to `LICENSE`; upstream NOTICE in `third_party/crucible/NOTICE` |
 | Portions of the Qwen4 `gfx1151` target `lm_head` Cauchy-Schwarz screen / Q3-g32 draft head and the 8-row Union QSA FlashAttention prefill (marked `Adapted from Crucible` / `Portions adapted from Crucible` in the file header) | `engine/src/kernels/rocm/mmq/head_screen.hip.cpp`, `head_screen.hpp`, `engine/src/kernels/rocm/qsa_union.hip.cpp`, `qsa_union.hpp` | **Crucible** (<https://github.com/jaedync/crucible-strix-halo>), tag `v0.49.0`, commit `6ba3a5246520aad8269f58202a041bceb212e949`, modified by hakobu GmbH for `tobu-q4-35b` (`v0.10.1`) | Apache-2.0, Copyright 2026 jaedync. Upstream NOTICE in `third_party/crucible/NOTICE` |
 | Gateway design (forward unchanged, rewrite only the model id, readiness marking) | `server/gateway.py` | crucible-kiln gateway, design only, no code copied | Apache-2.0 (tobu code) |
 
 Clean-room note: some Flash-Next prefill techniques (paired IQ gate/up and register-resident IQ4_NL down) were chosen
 after observing the behaviour and timing of halogen, a commercial closed-source engine. No code was copied from it.
 Nothing is taken from AGPL projects.
+
+The reduced-vocabulary draft head, the prompt-lookup drafter and the cost-model draft tree of `tobu-mistral5-nano`
+(`v0.10.3`) were written from a description of the method published for TandemEngine (AGPL-3.0), without its source code.
+No code was copied.
 
 ## Release binaries (`tobu-q4-35b` and `tobu-mistral5-nano`, `gfx1151`)
 

@@ -28,6 +28,7 @@ struct PlanarMxfp4 {
   uint8_t* w{nullptr};    // [E * rows, stride] (stride = cols/2 + row_gap)
   uint8_t* sc{nullptr};   // [E, rows/32, cols/32, 32] UE8M0 scales, slot_of(r)
   int      stride{0};
+  bool     col{false};    // second expert matrix by column: w [E, 3, cols, 128 B], sc [E, 3, cols/32, 256]
 };
 
 // Planar dynamic Q8 activation buffer (16B-aligned int8 + FP32 scales)
@@ -43,6 +44,9 @@ void LaunchRepackBf16ToPlanarQ8(const uint16_t* src_bf16, const PlanarQ8& dst,
                                 int rows, int cols, hipStream_t stream);
 void LaunchRepackBf16ToPlanarIq4(const uint16_t* src_bf16, const PlanarIq4Nl& dst,
                                  int rows, int cols, hipStream_t stream);
+// 768-row expert matrix -> column layout; low_scales counts scale codes below 2, which the reading kernel does not take.
+void LaunchRepackMxfp4ToCol(const BlockMxfp4* src, const PlanarMxfp4& dst, uint32_t* low_scales,
+                            int n_experts, int cols, hipStream_t stream);
 void LaunchRepackMxfp4ToPlanar(const BlockMxfp4* src, const PlanarMxfp4& dst,
                                int n_experts, int rows, int cols, hipStream_t stream);
 void LaunchRepackBf16ToQ6_K(const uint16_t* src_bf16, BlockQ6_K* dst_q6,
@@ -96,6 +100,14 @@ struct HeadScreenScratch {
   float*  rough{nullptr};      // [4 * M] coarse IQ4 logits
   float*  peaks{nullptr};      // [4 * kSeeds] per-shard exact PlanarQ8 peak seeds
   float2* cutoff{nullptr};     // [4] {peak, 1.0005 * ||x_q||_2}
+  uint32_t* picks{nullptr};    // [kPickHead + rows * kPickCap * 2] counts, then the {id, score} pairs above the cutoff
+  static constexpr int kPickHead = 16;    // per row {tokens rescored, tokens above the cutoff}
+  static constexpr int kPickCap  = 1024;  // pairs per row; a row with more falls back to its full scores
+};
+
+struct HeadPick {
+  int32_t id;
+  float   score;
 };
 
 void LaunchHeadScreenBuildRadius(const PlanarQ8& exact_q8, const PlanarIq4Nl& coarse_q4,
@@ -104,13 +116,29 @@ void LaunchHeadScreenBuildRadius(const PlanarQ8& exact_q8, const PlanarIq4Nl& co
 void LaunchLmHeadCauchyScreen(const PlanarQ8& exact_q8, const PlanarIq4Nl& coarse_q4,
                               const PlanarActQ8& X, const HeadScreenScratch& sc,
                               float* out_logits, int M, int N, int K,
-                              double margin, hipStream_t stream);
+                              double margin, hipStream_t stream,
+                              bool pick = false);
 
 // 32K Prefix + 32-token Band-Selected Draft LM Head (provably lossless for MTP speculation;
 // Portions adapted from Crucible jaedync/crucible-strix-halo, Apache-2.0).
 void LaunchDraftHeadPrefixBands(const PlanarIq4Nl& draft_q4, const PlanarActQ8& X,
                                 const float* prior_logits, float* out_logits,
                                 int M, int K, int prefix, hipStream_t stream, int n_tokens = 1);
+
+// Load-time gather of selected rows into a compact contiguous PlanarIq4Nl draft head (dst_rows % 32 == 0).
+void LaunchGatherPlanarIq4Rows(const PlanarIq4Nl& src, const PlanarIq4Nl& dst,
+                               const int32_t* d_id_map, int dst_rows, int cols,
+                               hipStream_t stream);
+
+// Compact frequency-ordered Draft LM Head (+ optional dynamic context-extra rows + optional
+// dense 64-token prior tail bands), writing densely to out_logits[t * (compact_rows + n_ctx + n_bands) + idx].
+// When prior_logits != nullptr && tail_start < full_M, writes winning tail IDs into d_id_map[compact_rows + n_ctx ..].
+void LaunchDraftHeadCompact(const PlanarIq4Nl& compact_q4, const PlanarIq4Nl& full_q4,
+                            const PlanarActQ8& X, const int32_t* d_ctx_ids, int n_ctx,
+                            const float* prior_logits, int tail_start, int n_bands,
+                            int32_t* d_id_map, float* out_logits,
+                            int compact_rows, int full_M, int K,
+                            hipStream_t stream, int n_tokens = 1);
 
 void LaunchHcReadRmsNormDualQ8(const float* streams, const float* w_read, const float* norm,
                                float* out_f32, const PlanarActQ8& out_pq8, BlockQ8_1* out_q8_opt,
@@ -282,8 +310,10 @@ struct DraftPair {
 };
 
 // Fast GPU top-2 + tempered confidence ranker for PlanTree2 (16 bytes D2H per row, 0 logit copy!).
+// Optional id_map maps compact indices [0..vocab-1] back to full vocabulary token IDs.
 void LaunchDraftRankTop2(const float* logits, void* tmp_partials_dev, DraftPair* out_pairs_dev,
-                         int n_rows, int vocab, float beta, hipStream_t stream);
+                         int n_rows, int vocab, float beta, hipStream_t stream,
+                         const int32_t* id_map = nullptr);
 
 struct TreeFork {
   int8_t parent[kTreeMaxRows] = {-1, 0, 1, 2, 3, 4, 5, 6};
@@ -394,12 +424,19 @@ void LaunchGdpCanonicalize(float* live_conv_base, float* live_mat_base,
                            int n_gdp_layers, size_t gdp_layer_elems, int C,
                            const GdpBankMap& map, hipStream_t stream);
 
-// MQA + DSA KV/Indexer cache append (FP16 storage) + single-row compaction copy for tree commit
+// Shared paged KV pool parameters (256 tokens/page = 2.8125 MiB across 9 attention layers).
+inline constexpr int kKvPageSize  = 256;
+inline constexpr int kKvPageShift = 8;
+inline constexpr int kKvPageMask  = kKvPageSize - 1;
+
+// MQA + DSA KV/Indexer cache append (FP16 storage, optional paged KV table) + single-row compaction copy
 void LaunchKvAppend(const float* k_in, const float* v_in, const float* idx_k_in,
                     uint16_t* k_cache, uint16_t* v_cache, uint16_t* idx_k_cache,
-                    int n_tokens, int pos_start, int head_dim, int idx_dim, hipStream_t stream);
+                    int n_tokens, int pos_start, int head_dim, int idx_dim, hipStream_t stream,
+                    const int32_t* page_table = nullptr);
 void LaunchKvCopyRow(uint16_t* k_cache, uint16_t* v_cache, uint16_t* idx_k_cache,
-                     int dst_pos, int src_pos, int head_dim, int idx_dim, hipStream_t stream);
+                     int dst_pos, int src_pos, int head_dim, int idx_dim, hipStream_t stream,
+                     const int32_t* page_table = nullptr);
 
 // DSA Lightning Indexer scoring: scores[t, ik] = sum_h max(dot(q[t,h], k[ik]), 0) * w[t,h] * scale (causal masked)
 void LaunchLightningIndexer(const float* idx_q, const uint16_t* idx_k_cache, const float* idx_w,
@@ -423,14 +460,15 @@ void LaunchStreamingDsaTopK(const float* idx_q, const uint16_t* idx_k_cache, con
                             const DsaStreamScratch& sc, int32_t* out_topk,
                             int n_tokens, int pos_start, int n_kv, int top_k,
                             int n_heads, int idx_dim, float w_scale, hipStream_t stream,
-                            const TreeFork& fork = {});
+                            const TreeFork& fork = {}, const int32_t* page_table = nullptr);
 
 // MQA NoPE FlashAttention (n_heads=16, n_kv_heads=1, head_dim=256), dense or sparse (topk_idx != nullptr)
 void LaunchMqaAttention(const float* q, const uint16_t* k_cache, const uint16_t* v_cache,
                         const int32_t* topk_idx, float* out, float* splitk_buf,
                         int n_tokens, int pos_start, int n_kv, int top_k,
                         int n_heads, int head_dim, hipStream_t stream,
-                        const TreeFork& fork = {});
+                        const TreeFork& fork = {}, const int32_t* page_table = nullptr,
+                        int kv_pool_cap = 0);
 
 // MoE Router: sigmoid(logits) [+ score bias] -> top-10 -> normalized * scale (3.16)
 void LaunchMoeRouteTopK(const float* logits, const float* bias, bool bias_on_logits,
@@ -494,7 +532,8 @@ void LaunchMoePlanarUpAct(const PlanarActQ8& lat, const PlanarMxfp4& w_up_exps,
 void LaunchMoePlanarDownReduce(const PlanarActQ8& h, const PlanarMxfp4& w_down_exps,
                                const int32_t* ids, const float* weights, float* out_lat,
                                int n_tokens, int k_used, int lat_dim, int ff_dim,
-                               hipStream_t stream);
+                               hipStream_t stream,
+                               float* slot_out = nullptr);
 
 // Grouped-Verify Expert Dedup for decode/verify n=2..8 (1-block route dedup + streaming aux=6 MXFP4;
 // Portions adapted from Crucible jaedync/crucible-strix-halo, Apache-2.0).

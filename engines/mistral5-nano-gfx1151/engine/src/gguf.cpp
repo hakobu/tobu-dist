@@ -6,6 +6,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <array>
 #include <cstring>
 
 namespace tobu::nemo {
@@ -47,6 +48,20 @@ class Cursor {
       return;
     }
     pos_ += bytes;
+  }
+
+  bool ReadStrSpan(const uint8_t*& out_ptr, size_t& out_len) {
+    uint64_t len = Read<uint64_t>();
+    if (!ok_ || len > n_ - pos_) {
+      ok_ = false;
+      out_ptr = nullptr;
+      out_len = 0;
+      return false;
+    }
+    out_ptr = p_ + pos_;
+    out_len = static_cast<size_t>(len);
+    pos_ += out_len;
+    return true;
   }
 
  private:
@@ -103,6 +118,74 @@ void SkipValue(Cursor& cur, uint32_t vt) {
   } else {
     cur.Skip(sb);
   }
+}
+
+// Reverse GPT-2 byte-level BPE unicode mapping (codepoint 0..323 -> raw byte 0..255, or -1).
+const int16_t* Gpt2UnicodeToByte() {
+  static const auto tbl = []() {
+    std::array<int16_t, 384> t{};
+    t.fill(-1);
+    int next_cp = 256;
+    for (int b = 0; b < 256; ++b) {
+      bool direct = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+      if (direct) t[b] = static_cast<int16_t>(b);
+      else        t[next_cp++] = static_cast<int16_t>(b);
+    }
+    return t;
+  }();
+  return tbl.data();
+}
+
+bool IsLatinOrCommonToken(const uint8_t* p, size_t n) {
+  // Decode GPT-2 byte-level GGUF token string back to raw UTF-8 bytes on stack.
+  const int16_t* u2b = Gpt2UnicodeToByte();
+  uint8_t raw[256];
+  size_t raw_n = 0;
+  size_t i = 0;
+  while (i < n) {
+    uint32_t cp = 0;
+    uint8_t b0 = p[i];
+    if (b0 < 0x80u) {
+      cp = b0;
+      ++i;
+    } else if ((b0 & 0xE0u) == 0xC0u && i + 1 < n && (p[i + 1] & 0xC0u) == 0x80u) {
+      cp = ((b0 & 0x1Fu) << 6) | (p[i + 1] & 0x3Fu);
+      i += 2;
+    } else {
+      // Non-GPT2 raw multi-byte character directly in GGUF string
+      if (b0 == 0xE2u && i + 2 < n && p[i + 1] >= 0x80u && p[i + 1] <= 0x82u &&
+          (p[i + 2] & 0xC0u) == 0x80u) {
+        i += 3;
+        continue;
+      }
+      return false;
+    }
+    int16_t rb = (cp < 384u) ? u2b[cp] : -1;
+    if (rb < 0) return false;
+    if (raw_n < sizeof(raw)) raw[raw_n++] = static_cast<uint8_t>(rb);
+  }
+  // Now inspect the decoded UTF-8 byte sequence: keep ASCII, Latin-1/Extended-A/B, and common punctuation.
+  size_t j = 0;
+  while (j < raw_n) {
+    uint8_t b = raw[j];
+    if (b < 0x80u) {
+      ++j;
+      continue;
+    }
+    // 2-byte UTF-8: Latin-1 Supplement + Latin Extended-A/B (U+0080..U+03FF -> lead 0xC2..0xCF)
+    if (b >= 0xC2u && b <= 0xCFu && j + 1 < raw_n && (raw[j + 1] & 0xC0u) == 0x80u) {
+      j += 2;
+      continue;
+    }
+    // 3-byte UTF-8: General Punctuation / Currency (U+2000..U+20BF -> 0xE2 0x80..0x82 xx)
+    if (b == 0xE2u && j + 2 < raw_n && raw[j + 1] >= 0x80u && raw[j + 1] <= 0x82u &&
+        (raw[j + 2] & 0xC0u) == 0x80u) {
+      j += 3;
+      continue;
+    }
+    return false;
+  }
+  return true;
 }
 
 bool KeepKey(const std::string& k) {
@@ -173,6 +256,7 @@ void GgufFile::Close() {
   kv_.clear();
   tensors_.clear();
   tensor_idx_.clear();
+  token_latin_.clear();
 }
 
 bool GgufFile::Open(const std::string& path, std::string* err) {
@@ -221,6 +305,23 @@ bool GgufFile::Open(const std::string& path, std::string* err) {
       GgufValue val = ReadValue(cur, vt);
       if (key == "general.alignment" && val.u64 > 0) alignment = val.u64;
       kv_.emplace(std::move(key), std::move(val));
+    } else if (key == "tokenizer.ggml.tokens" && vt == kGgufArr) {
+      uint32_t et = cur.Read<uint32_t>();
+      uint64_t cnt = cur.Read<uint64_t>();
+      if (et == kGgufStr && cnt <= 2000000ULL) {
+        token_latin_.resize(static_cast<size_t>(cnt), 0);
+        for (uint64_t ti = 0; ti < cnt && cur.ok(); ++ti) {
+          const uint8_t* sp = nullptr;
+          size_t sl = 0;
+          if (!cur.ReadStrSpan(sp, sl)) break;
+          token_latin_[static_cast<size_t>(ti)] =
+              (ti < 1000ULL || IsLatinOrCommonToken(sp, sl)) ? 1u : 0u;
+        }
+      } else {
+        size_t sb = ScalarBytes(et);
+        if (sb > 0) cur.Skip(static_cast<size_t>(cnt) * sb);
+        else for (uint64_t ti = 0; ti < cnt && cur.ok(); ++ti) SkipValue(cur, et);
+      }
     } else {
       SkipValue(cur, vt);
     }

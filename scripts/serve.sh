@@ -110,9 +110,12 @@ case "$CMD" in
     if [ "$ED_RUNTIME" = edition-server ]; then
       BIN_PATH=$ROOT/engine/build/$ED_BIN
       [ -x "$BIN_PATH" ] || { echo "engine binary not found: $BIN_PATH (run ./install.sh --engine $EDITION)" >&2; exit 1; }
-      ed_extra=()
+      ed_extra=(--slots "$SLOTS")
       if [ -n "${TOBU_FNX_MMPROJ:-}" ] && [ -f "$TOBU_FNX_MMPROJ" ]; then
         ed_extra+=(--mmproj "$TOBU_FNX_MMPROJ")
+      fi
+      if [ -n "${TOBU_NEMO_DISK_DIR:-${TOBU_FNX_DISK_DIR:-}}" ]; then
+        ed_extra+=(--disk-dir "${TOBU_NEMO_DISK_DIR:-${TOBU_FNX_DISK_DIR:-}}")
       fi
       [ "${TOBU_NEMO_FAST:-0}" = 1 ] && ed_extra+=(--fast)
       # shellcheck disable=SC2086  # TOBU_ARGS: extra flags, split on purpose

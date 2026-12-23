@@ -54,7 +54,9 @@ def run_one(url, model, p, api_key, think, no_cache=False, extra=None):
                 timings = ev["timings"]
             for ch in ev.get("choices") or []:
                 d = ch.get("delta") or {}
-                piece = (d.get("content") or "") + (d.get("reasoning_content") or "")
+                calls = [t.get("function") or {} for t in d.get("tool_calls") or []]
+                piece = (d.get("content") or "") + (d.get("reasoning_content") or "") + "".join(
+                    (c.get("name") or "") + (c.get("arguments") or "") for c in calls)
                 if piece:
                     if t_first is None:
                         t_first = time.perf_counter()

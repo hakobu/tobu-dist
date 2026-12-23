@@ -118,15 +118,119 @@ void RunIpcLoop(NemoEngine& eng, uint32_t max_ctx) {
       if (n >= 11) sp.repeat_penalty    = as_f(data[10]);
       if (n >= 12) sp.repeat_last_n     = data[11];
       auto st = eng.DecodeCycle(max_left, draft_ov, sp);
-      std::vector<int32_t> out;
-      out.push_back(st.stopped ? 1 : 0);
-      out.push_back(static_cast<int32_t>(st.tokens.size()));
-      for (int32_t t : st.tokens) out.push_back(t);
-      out.push_back(static_cast<int32_t>(st.cycles));
-      out.push_back(static_cast<int32_t>(st.drafted));
-      out.push_back(static_cast<int32_t>(st.accepted));
-      out.push_back(static_cast<int32_t>(st.elapsed_us));
-      WriteReply(0, out.data(), static_cast<int32_t>(out.size()));
+      if (st.pool_full) {
+        WriteReply(-3, nullptr, 0);
+      } else {
+        std::vector<int32_t> out;
+        out.push_back(st.stopped ? 1 : 0);
+        out.push_back(static_cast<int32_t>(st.tokens.size()));
+        for (int32_t t : st.tokens) out.push_back(t);
+        out.push_back(static_cast<int32_t>(st.cycles));
+        out.push_back(static_cast<int32_t>(st.drafted));
+        out.push_back(static_cast<int32_t>(st.accepted));
+        out.push_back(static_cast<int32_t>(st.elapsed_us));
+        WriteReply(0, out.data(), static_cast<int32_t>(out.size()));
+      }
+    } else if (cmd == 20 && n >= 1) {  // SELECT_SLOT: slot_id
+      if (!eng.SelectSlot(data[0])) {
+        WriteReply(-1, nullptr, 0);
+      } else {
+        auto pi = eng.GetPoolInfo();
+        int32_t out[4] = {eng.Position(), eng.SlotUsedPages(data[0]), pi.free_pages, pi.total_pages};
+        WriteReply(0, out, 4);
+      }
+    } else if (cmd == 21) {  // POOL_INFO
+      auto pi = eng.GetPoolInfo();
+      uint64_t sh = eng.ModelStateHash();
+      int32_t out[9] = {
+          pi.num_slots, pi.max_context, pi.total_pages, pi.used_pages, pi.free_pages,
+          pi.page_size, pi.kv_bytes_per_tok,
+          static_cast<int32_t>(sh & 0xFFFFFFFFu), static_cast<int32_t>(sh >> 32)
+      };
+      WriteReply(0, out, 9);
+    } else if (cmd == 22 && n >= 2) {  // APPEND_CHUNK: slot_id, compute_logits, ids...
+      int sid = data[0];
+      bool compute_logits = (data[1] != 0);
+      int n_ids = n - 2;
+      double us = 0.0;
+      int rc = eng.AppendTokensChunk(sid, n_ids > 0 ? (data.data() + 2) : nullptr, n_ids, compute_logits, &us);
+      if (rc != 0) {
+        WriteReply(rc, nullptr, 0);
+      } else {
+        auto pi = eng.GetPoolInfo();
+        int32_t out[4] = {eng.Position(), static_cast<int32_t>(us), eng.SlotUsedPages(sid), pi.free_pages};
+        WriteReply(0, out, 4);
+      }
+    } else if (cmd == 23 && n >= 1) {  // STEP_BATCH: k, k * [slot_id, max_left, temp, top_p, min_p, top_k, seed, reseed, pres, freq, rep, rep_last_n]
+      int k = data[0];
+      constexpr int kStride = 12;
+      if (k <= 0 || k > kTreeMaxRows || n < 1 + k * kStride) {
+        WriteReply(-1, nullptr, 0);
+      } else {
+        auto as_f = [](int32_t x) { float f; std::memcpy(&f, &x, sizeof(f)); return f; };
+        std::vector<int32_t> sids(static_cast<size_t>(k));
+        std::vector<int32_t> max_lefts(static_cast<size_t>(k));
+        std::vector<SampleParams> sps(static_cast<size_t>(k));
+        for (int i = 0; i < k; ++i) {
+          const int32_t* p = data.data() + 1 + i * kStride;
+          sids[i]              = p[0];
+          max_lefts[i]         = p[1];
+          sps[i].temperature       = as_f(p[2]);
+          sps[i].top_p             = as_f(p[3]);
+          sps[i].min_p             = as_f(p[4]);
+          sps[i].top_k             = p[5];
+          sps[i].seed              = static_cast<uint64_t>(static_cast<uint32_t>(p[6]));
+          sps[i].reseed            = (p[7] != 0);
+          sps[i].presence_penalty  = as_f(p[8]);
+          sps[i].frequency_penalty = as_f(p[9]);
+          sps[i].repeat_penalty    = as_f(p[10]);
+          sps[i].repeat_last_n     = p[11];
+        }
+        std::vector<BatchStepOut> outs;
+        double us = 0.0;
+        if (!eng.DecodeBatchStep(sids, max_lefts, sps, outs, &us)) {
+          WriteReply(-1, nullptr, 0);
+        } else {
+          auto pi = eng.GetPoolInfo();
+          std::vector<int32_t> out;
+          out.reserve(static_cast<size_t>(3 + k * 3));
+          out.push_back(k);
+          out.push_back(static_cast<int32_t>(us));
+          out.push_back(pi.free_pages);
+          for (int i = 0; i < k; ++i) {
+            out.push_back(outs[i].status);
+            out.push_back(outs[i].stopped ? 1 : 0);
+            out.push_back(outs[i].token);
+          }
+          WriteReply(0, out.data(), static_cast<int32_t>(out.size()));
+        }
+      }
+    } else if (cmd == 24 && n >= 2) {  // PERSIST_SNAP: snap_id, path_nbytes, packed_path_bytes...
+      int snap_id = data[0];
+      size_t path_len = static_cast<size_t>(static_cast<uint32_t>(data[1]));
+      size_t avail = (static_cast<size_t>(n) - 2) * sizeof(int32_t);
+      if (path_len == 0 || path_len > avail) {
+        WriteReply(-1, nullptr, 0);
+      } else {
+        std::string path(reinterpret_cast<const char*>(data.data() + 2), path_len);
+        WriteReply(eng.PersistSnapshotToFile(snap_id, path) ? 0 : -1, nullptr, 0);
+      }
+    } else if (cmd == 26 && n >= 2) {  // RESTORE_SNAP: snap_id, path_nbytes, packed_path_bytes...
+      int snap_id = data[0];
+      size_t path_len = static_cast<size_t>(static_cast<uint32_t>(data[1]));
+      size_t avail = (static_cast<size_t>(n) - 2) * sizeof(int32_t);
+      if (path_len == 0 || path_len > avail) {
+        WriteReply(-1, nullptr, 0);
+      } else {
+        std::string path(reinterpret_cast<const char*>(data.data() + 2), path_len);
+        std::vector<int32_t> toks;
+        if (!eng.RestoreSnapshotFromFile(snap_id, path, &toks)) {
+          WriteReply(-1, nullptr, 0);
+        } else {
+          int32_t n_tok = static_cast<int32_t>(toks.size());
+          WriteReply(0, &n_tok, 1);
+        }
+      }
     } else if (cmd == 15) {  // VISION_INFO
       int32_t out[4] = {
           eng.HasVision() ? 1 : 0,
@@ -183,6 +287,8 @@ int main(int argc, char** argv) {
     else if (a == "--ids" && i + 1 < argc) ids_path = argv[++i];
     else if (a == "--n" && i + 1 < argc) max_gen = std::atoi(argv[++i]);
     else if (a == "--context" && i + 1 < argc) opts.max_context = static_cast<uint32_t>(std::atoi(argv[++i]));
+    else if (a == "--slots" && i + 1 < argc) opts.num_slots = std::atoi(argv[++i]);
+    else if (a == "--kv-pool-tokens" && i + 1 < argc) opts.kv_pool_tokens = static_cast<uint32_t>(std::atoll(argv[++i]));
     else if (a == "--draft" && i + 1 < argc) opts.draft_depth = std::atoi(argv[++i]);
     else if (a == "--batch" && i + 1 < argc) opts.max_batch = static_cast<uint32_t>(std::atoi(argv[++i]));
     else if (a == "--bf16-nonexp") opts.q8_non_experts = false;

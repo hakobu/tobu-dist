@@ -54,10 +54,14 @@ PREFILL = ("ctx-8k", "ctx-32k")
 
 # ---- GPU telemetry (amdgpu sysfs; missing files just give None) -------------------------------------------------
 def _gpu_dev() -> str:
-    for d in sorted(glob.glob("/sys/class/drm/card*/device")):
-        if os.path.exists(d + "/pp_dpm_sclk"):
-            return d
-    return ""
+    devs = [d for d in sorted(glob.glob("/sys/class/drm/card*/device")) if os.path.exists(d + "/pp_dpm_sclk")]
+    for d in devs:                      # the built-in GPU of Strix Halo first, also next to other cards
+        try:
+            if open(d + "/device").read().strip() == "0x1586":
+                return d
+        except OSError:
+            pass
+    return devs[0] if devs else ""
 
 
 DEV = _gpu_dev()

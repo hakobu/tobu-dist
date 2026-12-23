@@ -14,6 +14,10 @@ reproducible release binary `tobu-mistral5-nano` sha256 `fc4869be7f6e96a38d27ad5
 | Second box, 85 W: decode 77.4 tok/s short, prefill 2,171 tok/s at 4K | same file, `box2_85w_d3_verification` | ~85 W default profile |
 | llama.cpp baseline: `pp4096` **544.77 tok/s**, `tg128` **34.21 tok/s** → tobu **4.4×** prefill (2,422 / 544.77), **2.3×** decode (77.1 / 34.21) | measured by the engine developer on box1 (120 W) with llama.cpp `b13450`, Vulkan backend, `llama-bench -p 4096 -n 128`, same GGUF file; reported in the engine development log, raw `llama-bench` output not committed | single request, same box, same model file |
 
+**`v0.10.3` against `v0.10.2`** (release notes and README, binary `8fa16bc4…`): `nano-v0103-ab.json`, written by `bench/nano_ab.py`
+(every run with prompt length, seed, power and clock); `nano-v0103-exact.json`, bit check of the sampling cutoff and the column storage with a
+test build of the same sources; `nano-v0103-kl-5stream.json`, both versions against the BF16 reference.
+
 ## Qwen4-35B-A3B edition (`results/2026-12-qwen4-35b-a3b/`)
 
 Machine for all runs: **one AMD Strix Halo (Ryzen AI Max+ 395, Radeon 8060S / `gfx1151`, 128 GB unified memory)** at

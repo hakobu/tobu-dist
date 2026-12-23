@@ -8,16 +8,38 @@ from __future__ import annotations
 
 import json
 import os
+import struct
 import sys
+import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import nemo_format as nf
-from nemo_server import NemoRequestHandler
+from nemo_engine import NemoEngineClient
+from nemo_server import NemoHTTPServer, NemoRequestHandler, ServerState, lanes
 from tekken_tok import TekkenTokenizer
+
+class _Spy:
+    """File wrapper that records read sizes."""
+
+    def __init__(self, f, reads):
+        self.f, self.reads = f, reads
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.f.close()
+
+    def read(self, n):
+        self.reads.append(n)
+        return self.f.read(n)
+
 
 REAL_GGUF = Path(os.environ.get("TOBU_GGUF", str(Path.home() / "models/NemoChonk-Nano-95B-A7B-Preview-MXFP4/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf")))
 
@@ -253,6 +275,51 @@ class TestNemoFormatAndServer(unittest.TestCase):
         for v in expected_vis:
             self.assertIn(v, ids_a)
         self.assertNotIn(nf.TOK_IMG, ids_a)
+
+    def test_H_no_think_prefills_empty_think_block(self):
+        """none/off/minimal and Anthropic thinking=disabled end the prompt with [THINK][/THINK]; other values unchanged;
+        a no-think reply (text or tool call) extends the previous prompt token for token (prefix cache)."""
+        empty = [nf.TOK_THINK, nf.TOK_THINK_END]
+        tools = [{"type": "function", "function": {"name": "calc", "parameters": {"type": "object"}}}]
+        user = [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Solve 2+2."}]
+        call = {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "calc", "arguments": "{}"}}]}
+        res = {"role": "tool", "tool_call_id": "c1", "content": "4"}
+        for tok in self._tokenizers():
+            enc = lambda m, e: nf.encode_nemochonk_prompt(tok, m, tools=tools, reasoning_effort=e)  # noqa: E731
+            stock, sys_len = enc(user, "high")
+            self.assertNotIn(nf.TOK_THINK, stock)
+            for e in ("none", "off", "minimal", " None "):
+                self.assertEqual(enc(user, e), (stock + empty, sys_len))
+            for e in ("bogus", "medium", None):
+                self.assertEqual(enc(user, e), (stock, sys_len))
+            p1, _ = enc(user, "none")
+            p2, _ = enc(user + [call, res], "none")
+            self.assertEqual(p2[:len(p1)], p1)
+            self.assertEqual(p2[-2:], empty)
+            p3, _ = enc(user + [{"role": "assistant", "content": "4"}, {"role": "user", "content": "Now 3+3."}], "none")
+            self.assertEqual(p3[:len(p1)], p1)
+            kept, _ = enc(user + [{"role": "assistant", "reasoning_content": "hm", "content": "4"}] + user[1:], "none")
+            self.assertEqual(kept.count(nf.TOK_THINK), 2)      # real reasoning kept, not doubled
+            rendered, _ = nf.format_nemochonk_prompt(user + [call, res], tools=tools, reasoning_effort="none")
+            self.assertEqual(p2, tok.encode(rendered, add_bos=True, parse_special=True))
+        req = {"messages": [{"role": "user", "content": "hi"}], "thinking": {"type": "disabled"}}
+        self.assertEqual(nf.anthropic_to_canonical(req)[2], "none")
+
+    def test_I_disk_scan_skips_damaged_token_count(self):
+        """A snapshot header whose token count exceeds the file is skipped before any read of that size."""
+        with tempfile.TemporaryDirectory() as d:
+            e = NemoEngineClient("bin", "model", disk_dir=d)
+            e.max_ctx, e.state_hash = 1024, 7
+            hdr = lambda n: struct.pack(e.DISK_HDR_FMT, e.DISK_MAGIC, 7, 3, 0, n, *[0] * 7)     # noqa: E731
+            Path(d, "good.nemosnap").write_bytes(hdr(3) + struct.pack("<3i", 1, 2, 3))
+            Path(d, "bad.nemosnap").write_bytes(hdr(0xFFFFFFFF) + b"\0" * 12)
+            reads = []
+            real = Path.open
+            with mock.patch.object(Path, "open", lambda p, *a, **k: _Spy(real(p, *a, **k), reads)):
+                e._scan_disk_cache()
+            self.assertEqual([x.tokens for x in e._disk_snaps.values()], [[1, 2, 3]])
+            self.assertLess(max(reads), 1000)
 
 
 if __name__ == "__main__":
