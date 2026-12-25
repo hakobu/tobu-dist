@@ -6,8 +6,9 @@ Mistral 5 Nano Preview (NemoChonk-Nano-95B-A7B, MXFP4) on AMD Strix Halo (`gfx11
 ```
 engine/    C++/HIP sources, CMakeLists.txt, tests/
 server/    nemo_server.py (HTTP, slots), nemo_engine.py (engine process, caches), nemo_format.py (prompt, tools,
-           reasoning), tekken_tok.py (tokenizer); lanes.py, loop_brake.py and chat.html come from the top-level server/
-presets/   default.env, fast.env (read by scripts/serve.sh)
+           reasoning), nemo_card.py (check for a second GPU), tekken_tok.py (tokenizer); lanes.py, loop_brake.py and chat.html come from the top-level server/
+presets/   default.env, fast.env, r9700.env (read by scripts/serve.sh)
+data/      expert_counts.bin: which experts are used most (only for the preset r9700)
 ```
 
 ## Run
@@ -44,6 +45,13 @@ If all running requests need more KV memory than the pool has, the newest one of
 A single request is decoded with drafting. As soon as 2 or more requests decode at the same time, the engine switches to
 plain batched decoding.
 
+With a Radeon AI PRO R9700 (preset `r9700`) several requests are drafted for together.
+
+## Second GPU: Radeon AI PRO R9700
+
+`./tobu serve start --engine mistral5-nano --preset r9700`. Hardware, settings, accuracy and self-test: [`docs/R9700.md`](../../docs/R9700.md). Without this preset the engine
+uses the built-in GPU only, also when another one is there.
+
 ## Switches
 
 Two speed-ups of `v0.10.3` are on by default and can be turned off, for example to compare. They do not change the
@@ -70,6 +78,7 @@ engines/mistral5-nano-gfx1151/build.sh                 # -> engine/build/tobu-mi
 engine/build/mistral5-nano-build/test_cpu_parity       # CPU only, in the container
 python3 -I engines/mistral5-nano-gfx1151/server/test_nemo_server.py      # no GPU
 python3 -I engines/mistral5-nano-gfx1151/server/test_nemo_sched.py       # no GPU: pictures, prefix cache, KV pool
+python3 -I engines/mistral5-nano-gfx1151/server/test_nemo_card.py        # no GPU: second GPU, fallback, hanging engine
 ```
 
 The build is bit-identical across folders and machines. `bench/nano_ab.py` compares two releases on one box.

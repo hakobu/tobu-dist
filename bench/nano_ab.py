@@ -6,7 +6,7 @@ temperature or clocks hits both arms. Measured per arm and round, through /v1/ch
   sampled  decode tok/s with the model's standard sampling (temperature 1.0, min_p 0.005), several seeds: code, German
            prose, one tool call; then code and prose after about 24K tokens of context
   greedy   the same three prompts and one whole-file edit (mostly copied text) at temperature 0
-  prefill  cold prompts of 4K and 32K tokens
+  prefill  cold prompts of 4K, 24K and 32K tokens
   four     four different requests at once, sampled. "incl. reading": cold prompts, output tokens / time from sending
            to the last token. "writing only": the same prompts again from the prefix cache, output tokens / time from the
            first to the last token. An engine with one slot works through them one after another
@@ -18,6 +18,9 @@ Exactness is reported, not assumed: greedy same on repeat, arm A == arm B per pr
       --b-name v0.10.3 --b-tree . --b-bin engine/build/tobu-mistral5-nano --out results/nano-ab
 
 One release against itself with a switch off: give both arms the same tree and --a-env TOBU_NEMO_DOWN_COL=0.
+Strix Halo alone against Strix Halo + Radeon AI PRO R9700: --b-preset r9700 (that arm has to report the card, else the
+script stops). A release before v0.11.0 cannot choose between two GPUs: give it an image that shows only the built-in one
+(--a-image, docs/R9700.md).
 Measuring in pieces: --round 0 now, --round 1 (order B A) later; the runs are added to the same <out>/nano-ab.json.
 
 The box must be free: the script refuses to start below --min-free-gib of available memory. It never stops another
@@ -42,7 +45,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from run_openai import run_one  # noqa: E402
-from tobu_bench import DEV, Sampler, healthy, system_info  # noqa: E402
+from tobu_bench import DEV, healthy, system_info  # noqa: E402
+from tobu_bench import Sampler as OneGpuSampler  # noqa: E402
 
 SERVER = "engines/mistral5-nano-gfx1151/server/nemo_server.py"
 LONG = {"4K": 4096, "6K": 6144, "24K": 24576, "32K": 32768}
@@ -68,6 +72,35 @@ AFTER = [("long-code", "Write a new C function for this file that prints name, t
          ("long-prose", "Erkläre in etwa 250 Wörtern auf Deutsch, was der Quelltext oben macht und für wen er gedacht ist.")]
 
 
+def card_power_files() -> list[Path]:
+    """Power sensors of the GPUs next to the built-in one."""
+    return [p for d in Path("/sys/class/drm").glob("card[0-9]*") if "-" not in d.name and str(d / "device") != DEV
+            for p in d.glob("device/hwmon/hwmon*/power1_average")]
+
+
+class Sampler(OneGpuSampler):
+    """Also the power of a second GPU, 10 times per second."""
+
+    def __init__(self):
+        super().__init__()
+        self.card: list[float] = []
+        self.files = card_power_files()
+
+    def run(self):
+        t = threading.Thread(target=self._card, daemon=True)
+        t.start()
+        super().run()
+        t.join()
+
+    def _card(self):
+        while self.files and not self.halt:
+            try:
+                self.card.append(sum(int(p.read_text()) for p in self.files) / 1e6)
+            except (OSError, ValueError):
+                pass
+            time.sleep(0.1)
+
+
 def mem_available_gib() -> float:
     for line in open("/proc/meminfo"):
         if line.startswith("MemAvailable:"):
@@ -91,8 +124,15 @@ def sha256_file(p: Path) -> str:
 
 
 class Arm:
-    def __init__(self, name: str, tree: str, binary: str, env: list[str]):
-        self.env = dict(kv.split("=", 1) for kv in env)
+    def __init__(self, name: str, tree: str, binary: str, env: list[str], preset: str = "", image: str = ""):
+        self.env, self.preset, self.image, self.args = {}, preset, image, []
+        if preset:
+            f = Path(tree) / f"engines/mistral5-nano-gfx1151/presets/{preset}.env"
+            self.env = dict(ln.strip().split("=", 1) for ln in f.read_text(encoding="utf-8").splitlines()
+                            if ln.strip() and not ln.startswith("#"))
+            self.args = ["--draft", self.env.get("TOBU_NEMO_DRAFT", "3"), "--batch", self.env.get("TOBU_NEMO_BATCH", "4096")]
+        self.env.update(kv.split("=", 1) for kv in env)
+        self.card: dict = {}
         self.name, self.tree, self.bin = name, Path(tree).resolve(), Path(binary).resolve()
         self.script = self.tree / SERVER
         for p in (self.script, self.bin):
@@ -106,7 +146,7 @@ class Arm:
     def start(self, a, log: Path) -> float:
         cmd = [sys.executable, "-I", str(self.script), "--bin", str(self.bin), "--model", a.model,
                "--host", "127.0.0.1", "--port", str(a.port), "--context", str(CONTEXT),
-               "--docker-image", a.docker_image, "--cache-max-gb", "8"]
+               "--docker-image", self.image or a.docker_image, "--cache-max-gb", "8", *self.args]
         if self.multi_slot:
             cmd += ["--slots", "4", "--kv-pool-tokens", str(4 * CONTEXT)]
         # only the options above and --a-env / --b-env: no TOBU_* setting of this shell may change one arm
@@ -120,7 +160,12 @@ class Arm:
             if self.proc.poll() is not None:
                 raise RuntimeError(f"{self.name}: server exited with code {self.proc.returncode}, see {log}")
             if healthy(f"http://127.0.0.1:{a.port}"):
-                return round(time.time() - t0, 1)
+                ready = round(time.time() - t0, 1)
+                with urllib.request.urlopen(f"http://127.0.0.1:{a.port}/health", timeout=10) as r:
+                    self.card = json.loads(r.read()).get("card") or {}
+                if self.card.get("wanted") and not self.card.get("used"):
+                    raise RuntimeError(f"{self.name}: runs without the card: {self.card.get('why_not')}")
+                return ready
             time.sleep(1)
         raise RuntimeError(f"{self.name}: not ready after {a.start_timeout:.0f} s, see {log}")
 
@@ -213,6 +258,7 @@ def measure(arm: Arm, url: str, rnd: int, a, chars: dict, source: str, emit):
             s.join()
         r.update(arm=arm.name, round=rnd, kind=kind, seed=extra.get("seed"),
                  power_w=round(statistics.mean(s.p), 1) if s.p else None,
+                 card_power_w=round(statistics.mean(s.card), 1) if s.card else None,
                  sclk_mhz=round(statistics.mean(s.c)) if s.c else None)
         emit(r)
 
@@ -236,7 +282,7 @@ def measure(arm: Arm, url: str, rnd: int, a, chars: dict, source: str, emit):
             run("plain", p["id"], p["messages"], p["max_tokens"], draft_depth=0, **p["extra"])
     if "prefill" in a.parts:
         for rep in range(2):                                         # a new first line each time: cold, same text in both arms
-            for size in ("4K", "32K"):
+            for size in ("4K", "24K", "32K"):
                 run("prefill", size, user(long_text(f"r{rnd}-{rep}", chars[size], source)), 16)
     if "four" in a.parts:
         short = [SHORT[0], SHORT[1], SHORT[2], {**SHORT[0], "messages": user("Write a Rust function that parses an ISO 8601 "
@@ -249,12 +295,20 @@ def measure(arm: Arm, url: str, rnd: int, a, chars: dict, source: str, emit):
                                        {**LOW, **STANDARD, "seed": 300 + i}) for i in range(4)]
             for name, reqs in sets.items():
                 for mode in ("incl. reading", "writing only"):
-                    out, t0 = together(url, reqs)
+                    pw = Sampler()
+                    pw.start()
+                    try:
+                        out, t0 = together(url, reqs)
+                    finally:
+                        pw.halt = True
+                        pw.join()
                     if mode == "writing only":
                         t0 = min(o["t_first"] for o in out)
                     wall, toks = max(o["t_end"] for o in out) - t0, sum(o["completion_tokens"] for o in out)
                     emit({"arm": arm.name, "round": rnd, "kind": "four", "id": f"{name}, {mode}", "wall_s": round(wall, 2),
                           "completion_tokens": toks, "total_tps": round(toks / wall, 2),
+                          "power_w": round(statistics.mean(pw.p), 1) if pw.p else None,
+                          "card_power_w": round(statistics.mean(pw.card), 1) if pw.card else None,
                           "ttft_s_max": max(o["ttft_s"] or 0 for o in out), "requests": out})
 
 
@@ -318,6 +372,11 @@ def markdown(res: dict, names: list[str]) -> str:
         v = [med([l.get(key) for l in res["loads"] if l["arm"] == n]) for n in names]
         if None not in v:
             out.append(f"| {label} | {v[0]:.1f} | {v[1]:.1f} | {v[1] - v[0]:+.1f} |")
+    if any(r.get("card_power_w") for r in res["runs"]):
+        for kind, label in (("sampled", "writing"), ("prefill", "reading"), ("four", "four users")):
+            v = [[med([r.get(k) for r in res["runs"] if r["arm"] == n and r["kind"] == kind]) for k in ("power_w", "card_power_w")] for n in names]
+            if None not in v[0] + v[1]:
+                out.append(f"| power while {label}, W: Strix Halo chip + card | {v[0][0]:.0f} + {v[0][1]:.0f} | {v[1][0]:.0f} + {v[1][1]:.0f} | |")
     out += ["", *(f"- {k}: {json.dumps(v, ensure_ascii=False)}" for k, v in s["exactness"].items())]
     if s["prefill_not_cold"]:
         out.append(f"- WARNING, prefill not cold: {s['prefill_not_cold']}")
@@ -335,6 +394,8 @@ def main() -> int:
         ap.add_argument(f"--{x}-tree", required=True, help="checkout with the server script of this arm")
         ap.add_argument(f"--{x}-bin", required=True, help="engine binary of this arm")
         ap.add_argument(f"--{x}-env", action="append", default=[], metavar="KEY=VALUE", help="environment of this arm's server")
+        ap.add_argument(f"--{x}-preset", default="", help="preset of this arm (engines/mistral5-nano-gfx1151/presets), e.g. r9700")
+        ap.add_argument(f"--{x}-image", default="", help="docker image of this arm [--docker-image]")
     ap.add_argument("--out", required=True, help="output directory")
     ap.add_argument("--rounds", type=int, default=2, help="loads per arm, order A B B A ...")
     ap.add_argument("--round", type=int, default=None, help="run only this round and add it to <out>/nano-ab.json (replaces its --parts there)")
@@ -349,7 +410,8 @@ def main() -> int:
     if set(a.parts) - set(PARTS):
         ap.error("--parts: unknown " + ", ".join(sorted(set(a.parts) - set(PARTS))))
     a.model = str(Path(a.model).resolve())
-    arms = [Arm(a.a_name, a.a_tree, a.a_bin, a.a_env), Arm(a.b_name, a.b_tree, a.b_bin, a.b_env)]
+    arms = [Arm(a.a_name, a.a_tree, a.a_bin, a.a_env, a.a_preset, a.a_image),
+            Arm(a.b_name, a.b_tree, a.b_bin, a.b_env, a.b_preset, a.b_image)]
     names = [x.name for x in arms]
     if names[0] == names[1]:
         ap.error("the arms need different names")
@@ -368,7 +430,7 @@ def main() -> int:
     source = (HERE / "prompts" / "ctx-32k.txt").read_text(encoding="utf-8")
     res = {"tool": "bench/nano_ab.py", "system": system_info(), "model": os.path.basename(a.model),
            "seeds": a.seeds, "standard_sampling": STANDARD, "context": CONTEXT, "docker_image": a.docker_image,
-           "arms": {x.name: {"binary_sha256": sha256_file(x.bin), "slots": 4 if x.multi_slot else 1, "env": x.env} for x in arms},
+           "arms": {x.name: {"binary_sha256": sha256_file(x.bin), "slots": 4 if x.multi_slot else 1, "preset": x.preset, "env": x.env} for x in arms},
            "loads": [], "runs": []}
     old = out / "nano-ab.json"
     if a.round is not None and old.exists():
@@ -397,7 +459,7 @@ def main() -> int:
                 t = arm.start(a, out / f"server-{arm.name}-r{rnd}.log")
                 gtt = gtt_used_gib()
                 res["loads"].append({"arm": arm.name, "round": rnd, "ready_s": t, "gtt_before_gib": gtt0,
-                                     "gtt_loaded_gib": gtt})
+                                     "gtt_loaded_gib": gtt, "card": arm.card})
                 print(f"== {arm.name} round {rnd}: ready in {t} s, GTT {gtt0} -> {gtt} GiB", flush=True)
                 if not chars:
                     chars.update({k: fit_chars(url, n, source) for k, n in LONG.items()})

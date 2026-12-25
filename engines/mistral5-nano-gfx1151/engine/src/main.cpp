@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "engine.hpp"
+#include "ipc_out.hpp"
 
 using namespace tobu::nemo;
 
@@ -26,14 +27,14 @@ bool ReadExact(void* dst, size_t bytes) {
   return std::fread(dst, 1, bytes, stdin) == bytes;
 }
 
-void WriteReply(int32_t status, const int32_t* data, int32_t n) {
-  int32_t hdr[2] = {status, n};
-  std::fwrite(hdr, sizeof(int32_t), 2, stdout);
-  if (n > 0 && data) std::fwrite(data, sizeof(int32_t), static_cast<size_t>(n), stdout);
-  std::fflush(stdout);
-}
+IpcOut g_out;
 
 void RunIpcLoop(NemoEngine& eng, uint32_t max_ctx) {
+  // Every reply passes the fence: after a split timeout no result leaves the process.
+  auto WriteReply = [&eng](int32_t status, const int32_t* data, int32_t n) {
+    eng.Fence().Check("reply");
+    g_out.Write(status, data, n);
+  };
   int32_t hdr[2];
   while (ReadExact(hdr, sizeof(hdr))) {
     int32_t cmd = hdr[0];
@@ -205,6 +206,59 @@ void RunIpcLoop(NemoEngine& eng, uint32_t max_ctx) {
           WriteReply(0, out.data(), static_cast<int32_t>(out.size()));
         }
       }
+    } else if (cmd == 30 && n >= 1) {  // STEP_BATCH_SPEC: k, k * [slot_id, max_left, temp, top_p, min_p, top_k, seed, reseed, pres, freq, rep, rep_last_n, budget_hint, prio_flag]
+      int k = data[0];
+      constexpr int kStride = 14;
+      if (k <= 0 || k > kTreeMaxRows || n < 1 + k * kStride) {
+        WriteReply(-1, nullptr, 0);
+      } else {
+        auto as_f = [](int32_t x) { float f; std::memcpy(&f, &x, sizeof(f)); return f; };
+        std::vector<int32_t> sids(static_cast<size_t>(k));
+        std::vector<int32_t> max_lefts(static_cast<size_t>(k));
+        std::vector<SampleParams> sps(static_cast<size_t>(k));
+        std::vector<int32_t> budget_hints(static_cast<size_t>(k));
+        std::vector<uint8_t> prio_flags(static_cast<size_t>(k));
+        for (int i = 0; i < k; ++i) {
+          const int32_t* p = data.data() + 1 + i * kStride;
+          sids[i]              = p[0];
+          max_lefts[i]         = p[1];
+          sps[i].temperature       = as_f(p[2]);
+          sps[i].top_p             = as_f(p[3]);
+          sps[i].min_p             = as_f(p[4]);
+          sps[i].top_k             = p[5];
+          sps[i].seed              = static_cast<uint64_t>(static_cast<uint32_t>(p[6]));
+          sps[i].reseed            = (p[7] != 0);
+          sps[i].presence_penalty  = as_f(p[8]);
+          sps[i].frequency_penalty = as_f(p[9]);
+          sps[i].repeat_penalty    = as_f(p[10]);
+          sps[i].repeat_last_n     = p[11];
+          budget_hints[i]      = p[12];
+          prio_flags[i]        = (p[13] != 0) ? 1 : 0;
+        }
+        std::vector<BatchSpecOut> outs;
+        double us = 0.0;
+        if (!eng.DecodeBatchSpecStep(sids, max_lefts, sps, budget_hints, prio_flags, outs, &us)) {
+          WriteReply(-1, nullptr, 0);
+        } else {
+          auto pi = eng.GetPoolInfo();
+          std::vector<int32_t> out;
+          out.reserve(static_cast<size_t>(3 + k * (5 + kTreeMaxRows)));
+          out.push_back(k);
+          out.push_back(static_cast<int32_t>(us));
+          out.push_back(pi.free_pages);
+          for (int i = 0; i < k; ++i) {
+            out.push_back(outs[i].status);
+            out.push_back(outs[i].stopped ? 1 : 0);
+            out.push_back(outs[i].drafted);
+            out.push_back(outs[i].accepted);
+            out.push_back(outs[i].n_tokens);
+            for (int t = 0; t < outs[i].n_tokens; ++t) {
+              out.push_back(outs[i].tokens[t]);
+            }
+          }
+          WriteReply(0, out.data(), static_cast<int32_t>(out.size()));
+        }
+      }
     } else if (cmd == 24 && n >= 2) {  // PERSIST_SNAP: snap_id, path_nbytes, packed_path_bytes...
       int snap_id = data[0];
       size_t path_len = static_cast<size_t>(static_cast<uint32_t>(data[1]));
@@ -265,6 +319,17 @@ void RunIpcLoop(NemoEngine& eng, uint32_t max_ctx) {
           static_cast<int32_t>(eng.TotalAccepted() & 0xFFFFFFFFu), static_cast<int32_t>(eng.TotalAccepted() >> 32),
       };
       WriteReply(0, out, 6);
+    } else if (cmd == 32) {  // SPLIT_VRAM_INFO
+      auto vi = eng.GetSplitVramInfo();
+      int32_t out[6] = {
+          static_cast<int32_t>(vi.hot_bytes / (1024ULL * 1024ULL)),
+          vi.hot_experts_per_layer,
+          static_cast<int32_t>(vi.vram_free / (1024ULL * 1024ULL)),
+          static_cast<int32_t>(vi.vram_total / (1024ULL * 1024ULL)),
+          static_cast<int32_t>(std::lround(vi.target_gb * 1024.0)),
+          vi.split_enabled ? 1 : 0,
+      };
+      WriteReply(0, out, 6);
     } else {
       WriteReply(-2, nullptr, 0);
     }
@@ -308,6 +373,7 @@ int main(int argc, char** argv) {
   }
 
   NemoEngine eng;
+  if (ids_path.empty()) eng.Fence().on_timeout = [] { g_out.Last(kErrSplitTimeout); };
   std::string err;
   if (!eng.Load(model_path, opts, &err)) {
     std::fprintf(stderr, "ERROR: %s\n", err.c_str());

@@ -1,0 +1,39 @@
+{
+ "places": 157,
+ "nll one halo": 0.6896,
+ "nll with the card": 0.6907,
+ "difference": 0.001,
+ "95 % interval": [
+  -0.008,
+  0.01
+ ],
+ "same best token": 155,
+ "best token is the real one": {
+  "one": 131,
+  "card": 131
+ },
+ "tasks": {
+  "needle": {
+   "of": 36,
+   "one": 35,
+   "card": 35
+  },
+  "code": {
+   "of": 8,
+   "one": 7,
+   "card": 7
+  },
+  "tool": {
+   "of": 8,
+   "one": 8,
+   "card": 8
+  }
+ },
+ "same answer": "49/52",
+ "limits": {
+  "next token: interval ends at 0.03 or lower": true,
+  "next token: not clearly worse (difference at most 0.01, or interval contains 0)": true,
+  "tasks: no kind with fewer right": true
+ },
+ "good": true
+}

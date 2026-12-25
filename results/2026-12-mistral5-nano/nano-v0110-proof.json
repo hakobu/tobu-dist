@@ -1,0 +1,78 @@
+{
+ "without the card: v0.10.3 = new": {
+  "alone": {
+   "texts the same": "8/8",
+   "scores the same": "596/596"
+  },
+  "long": {
+   "texts the same": "1/1",
+   "scores the same": "41/41",
+   "after reading": true
+  },
+  "four": {
+   "texts the same": "8/8",
+   "scores the same": "96/96"
+  }
+ },
+ "writing from the same state: without = with the card": {
+  "same_state": {
+   "texts the same": "5/5",
+   "scores the same": "271/271"
+  }
+ },
+ "writing from the same state: without = with the card, share 0": {
+  "same_state": {
+   "texts the same": "5/5",
+   "scores the same": "271/271"
+  }
+ },
+ "card: joint step repeated": "4/4",
+ "reading, scores against v0.10.3: v0.10.3 with itself, blocks of 2,048": {
+  "KL mean": "8.99e-04",
+  "median": "0.00e+00",
+  "largest": "1.38e-02",
+  "same best token": "19/20",
+  "others": [
+   "0.404 against 0.325"
+  ]
+ },
+ "reading, scores against v0.10.3: with the card (share 0.53)": {
+  "KL mean": "4.06e-03",
+  "median": "2.47e-03",
+  "largest": "1.57e-02",
+  "same best token": "16/20",
+  "others": [
+   "0.382 against 0.375",
+   "0.268 against 0.243",
+   "0.378 against 0.334",
+   "0.503 against 0.422"
+  ]
+ },
+ "reading, scores against v0.10.3: with the card, share 0": {
+  "KL mean": "2.71e-03",
+  "median": "1.99e-03",
+  "largest": "1.29e-02",
+  "same best token": "19/20",
+  "others": [
+   "0.382 against 0.375"
+  ]
+ },
+ "reading tok/s, 20 texts of 2K to 12K": {
+  "old": 2231,
+  "new": null,
+  "card": 6195,
+  "card0": 4789
+ },
+ "binaries": {
+  "old": "8fa16bc43408f61d",
+  "new": "cc35cd3892dbc739",
+  "card": "cc35cd3892dbc739",
+  "card0": "cc35cd3892dbc739"
+ },
+ "complete": {
+  "old": true,
+  "new": true,
+  "card": true,
+  "card0": true
+ }
+}

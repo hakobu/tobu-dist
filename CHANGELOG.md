@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.11.0 — Mistral 5 Nano (`tobu-mistral5-nano`) on Strix Halo plus Radeon AI PRO R9700
+
+New preset `r9700` for exactly this pair; without the card everything stays as in `v0.10.3`, bit by bit. Numbers, proof and limits: [`docs/RELEASE-NOTES-v0.11.0.md`](docs/RELEASE-NOTES-v0.11.0.md). Hardware, setup and self-test: [`docs/R9700.md`](docs/R9700.md).
+
+- **Two GPUs, one model:** dense layers, output head and KV cache on the card, all 512 experts per layer in the shared memory of Strix Halo. Standard sampling, one halo → with the card: code 76.9 → 138.9 tok/s, German prose 48.6 → 99.6 tok/s, tool call 68.9 → 128.4 tok/s, four users 99.4 → 206.3 tok/s, reading 24K 2,261 → 6,293 tok/s.
+- **Often used experts on the card** (`TOBU_NEMO_SPLIT_HOT_EXPERTS_GB`, 12 GiB = 137 per layer), chosen by the shipped counts `data/expert_counts.bin`. While writing, the work is split so that both GPUs finish together; the sum keeps its order and its bits.
+- **Reading with the card** (`TOBU_NEMO_SPLIT_PF_CARD`, 0.53): the card computes up to 53 % of the expert work. `0` turns this share off. Reading is not bit-identical to one halo, with or without it (rounding); the notes say how far off and what a quality test showed.
+- **Drafting for several users in one step** (`TOBU_NEMO_BATCH_SPEC`), with the card only.
+- **Check before the start** (`server/nemo_card.py`): card, memory, link through the whole PCIe chain, driver. Falls back to Strix Halo alone with a reason, also shown in `/health`.
+- **Self-test:** `bench/r9700_check.py`. `bench/nano_ab.py` can give an arm a preset and records the power of both chips.
+- **A GPU that hangs for 5 s** ends engine and server (exit code 1); no result of that step is sent.
+- **Without the card:** on a machine with a second GPU the built-in one is picked automatically; errors in a running stream arrive as an error event.
+- **Binary:** contains programs for `gfx1151` and `gfx1201`, reproducible (`sha256: cc35cd3892dbc7397d0db4ababf1af4ef739ba1ea91cae9a8e1b529b512df7ac`, `5,495,968` bytes).
+
 ## v0.10.3 — Mistral 5 Nano (`tobu-mistral5-nano`): 41 to 71 % faster with real sampling, four users at once, SSD prefix cache
 
 Engine and server of the Mistral 5 Nano edition; `tobu-q4-35b` stays on `v0.10.1`. Numbers against `v0.10.2`, how they were measured and what to know before upgrading: [`docs/RELEASE-NOTES-v0.10.3.md`](docs/RELEASE-NOTES-v0.10.3.md).

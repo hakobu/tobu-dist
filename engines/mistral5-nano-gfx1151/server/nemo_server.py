@@ -46,7 +46,8 @@ for p in (str(SHARED_SERVER), str(HERE)):
 
 import lanes       # noqa: E402
 import loop_brake  # noqa: E402
-from nemo_engine import ClientDisconnectedError, NemoEngineClient, RequestHandle, SyncStats  # noqa: E402
+import nemo_card  # noqa: E402
+from nemo_engine import ClientDisconnectedError, EngineDiedError, NemoEngineClient, RequestHandle, SyncStats  # noqa: E402
 from nemo_format import (  # noqa: E402
     NemoStreamParser,
     anthropic_to_canonical,
@@ -290,6 +291,56 @@ class RequestTracker:
 
 # Switches of the engine process, handed into its container (edition README, "Switches")
 ENGINE_SWITCHES = ("TOBU_NEMO_HEAD_CUT", "TOBU_NEMO_DOWN_COL")
+# Switches that only count together with a Radeon AI PRO R9700 (preset "r9700"). Without the card none of them is used.
+CARD_SWITCHES = (
+    "TOBU_NEMO_SPLIT_R9700", "TOBU_NEMO_SPLIT_HOT_EXPERTS_GB", "TOBU_NEMO_SPLIT_ROUTE_FILE", "TOBU_NEMO_SPLIT_ROUTE_SAVE",
+    "TOBU_NEMO_SPLIT_DYNAMIC_LB", "TOBU_NEMO_SPLIT_EXACT_REDUCE", "TOBU_NEMO_SPLIT_LB_IGPU_US", "TOBU_NEMO_SPLIT_LB_DENSE_SUB_US",
+    "TOBU_NEMO_SPLIT_PF_BF16", "TOBU_NEMO_SPLIT_PF_I2R_BF16", "TOBU_NEMO_SPLIT_PF_OVERLAP", "TOBU_NEMO_SPLIT_PF_CARD",
+    "TOBU_NEMO_SPLIT_PROF", "TOBU_NEMO_MTP_CAP_DEPTH", "TOBU_NEMO_HEAD_ROW_CUT", "TOBU_NEMO_BATCH_SPEC",
+)
+ENGINE_CALL_LIMIT_S = 120.0     # with the card: the engine is given up after this silence (longest real answer: about 25 s)
+
+
+def _on(name: str) -> bool:
+    return os.environ.get(name, "0").strip().lower() not in ("", "0", "false", "no", "off")
+
+
+def engine_settings(args: argparse.Namespace, card: bool) -> dict[str, Any]:
+    """What NemoEngineClient gets for this machine: with the card, or on Strix Halo alone."""
+    names = ENGINE_SWITCHES + (CARD_SWITCHES if card else ())
+    env = {k: os.environ[k] for k in names if os.environ.get(k)}
+    out: dict[str, Any] = {"extra_env": env, "draft_depth": args.draft, "kv_pool_tokens": args.kv_pool_tokens}
+    if card:
+        route = Path(env.get("TOBU_NEMO_SPLIT_ROUTE_FILE") or HERE.parent / "data" / "expert_counts.bin")
+        if route.is_file():
+            env["TOBU_NEMO_SPLIT_ROUTE_FILE"] = str(route.resolve())
+        if env.get("TOBU_NEMO_SPLIT_ROUTE_SAVE"):
+            env["TOBU_NEMO_SPLIT_ROUTE_SAVE"] = str(Path(env["TOBU_NEMO_SPLIT_ROUTE_SAVE"]).resolve())
+        out["kv_pool_tokens"] = args.kv_pool_tokens or args.context    # the card has no room for the pool of 1M tokens
+        out["batch_spec"] = _on("TOBU_NEMO_BATCH_SPEC")
+        out["call_limit_s"] = ENGINE_CALL_LIMIT_S
+        return out
+    out["drop_env"] = CARD_SWITCHES
+    if _on("TOBU_NEMO_SPLIT_R9700"):
+        out["draft_depth"] = min(args.draft, 3)     # the default without the card
+    igpu = nemo_card.igpu_index()                   # more than one GPU: the model has to go to the built-in one
+    if igpu is not None and not os.environ.get("ROCR_VISIBLE_DEVICES") and not os.environ.get("HIP_VISIBLE_DEVICES"):
+        env["ROCR_VISIBLE_DEVICES"] = str(igpu)
+    return out
+
+
+def check_card(args: argparse.Namespace) -> nemo_card.Report:
+    """Look before the start whether the card can be used, and say it."""
+    r = nemo_card.check(args.kv_pool_tokens or args.context, float(os.environ.get("TOBU_NEMO_SPLIT_HOT_EXPERTS_GB") or 0),
+                        os.environ.get("TOBU_NEMO_SPLIT_ROUTE_FILE", ""))
+    print("[tobu-mistral5-nano] Strix Halo + Radeon AI PRO R9700:\n" + "\n".join(r.lines()), file=sys.stderr, flush=True)
+    return r
+
+
+def without_card(why: str) -> None:
+    print(f"[tobu-mistral5-nano] THE CARD IS NOT USED: {why}\n"
+          "[tobu-mistral5-nano] Going on with Strix Halo alone: same answers, about half the speed. Guide: docs/R9700.md",
+          file=sys.stderr, flush=True)
 
 
 class ServerState:
@@ -314,6 +365,7 @@ class ServerState:
         self.prio_auth = prio_auth
         self.default_class = default_class if default_class in lanes.CLASSES else "chat"
         self.api_token = api_token
+        self.card: dict[str, Any] = {"wanted": False, "used": False}   # Radeon AI PRO R9700, set by main()
         self.chat_cookie = secrets.token_hex(24) if api_token else ""
         self.lb_cfg = lb_cfg or loop_brake.Config.from_env()
         self.trust_class_header = trust_class_header
@@ -438,6 +490,7 @@ class NemoRequestHandler(BaseHTTPRequestHandler):
             self._send_json(status, {"error": {"message": msg, "type": etype, "code": status}}, extra_headers)
 
     def _begin_sse(self):
+        self._sse_open = True
         self.send_response(200)
         self._send_cors_headers()
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -460,6 +513,21 @@ class NemoRequestHandler(BaseHTTPRequestHandler):
             self.wfile.flush()
         except Exception:
             pass
+
+    def _sse_error(self, msg: str, code: int, anthropic: bool) -> bool:
+        """The error as the last event of a stream that has begun. -> False: nothing has been sent yet."""
+        if not self._sse_open:
+            return False
+        if anthropic:
+            ev = "event: error\ndata: " + json.dumps({"type": "error", "error": {"type": "api_error", "message": msg}}, ensure_ascii=False)
+        else:
+            ev = "data: " + json.dumps({"error": {"message": msg, "type": "server_error", "code": code}}, ensure_ascii=False)
+        try:
+            self._write_sse_chunk(ev + "\n\n")
+            self._end_sse()
+        except OSError:
+            pass
+        return True
 
     def _read_json_body(self) -> dict[str, Any]:
         cl = int(self.headers.get("Content-Length", "0") or "0")
@@ -533,6 +601,7 @@ class NemoRequestHandler(BaseHTTPRequestHandler):
                 "vision": st.engine.has_vision,
                 **hs,
                 "prefix_cache": tel,
+                **({"card": {**st.card, **st.engine.card}} if st.card.get("wanted") else {}),
             })
         elif path == "/metrics":
             hs = st.tracker.health_summary()
@@ -598,7 +667,10 @@ class NemoRequestHandler(BaseHTTPRequestHandler):
         else:
             self._send_error_json(404, f"Not found: {path}")
 
+    _sse_open = False
+
     def do_POST(self):
+        self._sse_open = False
         parsed = urlsplit(self.path)
         path = parsed.path.rstrip("/")
         qs = parse_qs(parsed.query)
@@ -619,9 +691,13 @@ class NemoRequestHandler(BaseHTTPRequestHandler):
             pass
         except ValueError as e:
             self._send_error_json(400, str(e), anthropic=path.startswith("/v1/messages"))
+        except EngineDiedError as e:
+            if not self._sse_error(str(e), 503, path.startswith("/v1/messages")):
+                self._send_error_json(503, str(e), etype="api_error", anthropic=path.startswith("/v1/messages"))
         except Exception as e:
             traceback.print_exc(file=sys.stderr)
-            self._send_error_json(500, str(e), etype="api_error", anthropic=path.startswith("/v1/messages"))
+            if not self._sse_error(str(e), 500, path.startswith("/v1/messages")):
+                self._send_error_json(500, str(e), etype="api_error", anthropic=path.startswith("/v1/messages"))
 
     # -------------------- Sampling Parameter Extraction --------------------
 
@@ -1398,31 +1474,67 @@ def main():
     print(f"[tobu-mistral5-nano] Tokenizer ready in {time.perf_counter()-t0:.2f}s (vocab={tok.vocab_size})", file=sys.stderr, flush=True)
 
     preset = "bf16-ref" if args.bf16_nonexp else ("fast" if args.fast else "q8-default")
-    engine = NemoEngineClient(
-        bin_path=args.bin,
-        model_path=args.model,
-        context_length=args.context,
-        batch_size=args.batch,
-        draft_depth=args.draft,
-        num_slots=total_slots,
-        kv_pool_tokens=args.kv_pool_tokens,
-        fast_mode=args.fast,
-        bf16_nonexp=args.bf16_nonexp,
-        use_docker=not args.no_docker,
-        docker_image=args.docker_image,
-        cache_max_gb=args.cache_max_gb,
-        disk_dir=args.disk_dir or None,
-        disk_max_gb=args.disk_max_gb,
-        mmproj_path=args.mmproj,
-        extra_env={k: os.environ[k] for k in ENGINE_SWITCHES if k in os.environ},
-    )
-    print(
-        f"[tobu-mistral5-nano] Starting engine (preset={preset}, slots={args.slots}+{args.priority_slots}, "
-        f"ctx={args.context}, kv_pool={args.kv_pool_tokens or 'auto'}, batch={args.batch}, draft={args.draft}, "
-        f"ram_cache={args.cache_max_gb} GiB, disk_dir={args.disk_dir or 'off'})...",
-        file=sys.stderr, flush=True,
-    )
-    engine.start()
+    want_card = _on("TOBU_NEMO_SPLIT_R9700")
+    card_report = check_card(args) if want_card else None
+    card_state: dict[str, Any] = {"wanted": want_card, "used": False}
+    use_card = card_report is not None and card_report.ok
+    if card_report is not None:
+        card_state.update(link=card_report.link, warnings=card_report.warnings)
+        if not use_card:
+            card_state["why_not"] = "; ".join(card_report.problems)
+            without_card(card_state["why_not"])
+
+    def make_engine(card: bool) -> NemoEngineClient:
+        settings = engine_settings(args, card)
+        print(
+            f"[tobu-mistral5-nano] Starting engine (preset={preset}, slots={args.slots}+{args.priority_slots}, "
+            f"ctx={args.context}, kv_pool={settings['kv_pool_tokens'] or 'auto'}, batch={args.batch}, draft={settings['draft_depth']}, "
+            f"ram_cache={args.cache_max_gb} GiB, disk_dir={args.disk_dir or 'off'})...",
+            file=sys.stderr, flush=True,
+        )
+        return NemoEngineClient(
+            bin_path=args.bin,
+            model_path=args.model,
+            context_length=args.context,
+            batch_size=args.batch,
+            num_slots=total_slots,
+            fast_mode=args.fast,
+            bf16_nonexp=args.bf16_nonexp,
+            use_docker=not args.no_docker,
+            docker_image=args.docker_image,
+            cache_max_gb=args.cache_max_gb,
+            disk_dir=args.disk_dir or None,
+            disk_max_gb=args.disk_max_gb,
+            mmproj_path=args.mmproj,
+            **settings,
+        )
+
+    engine = make_engine(use_card)
+    watch = nemo_card.LinkWatch()
+    try:
+        if use_card:
+            watch.start()
+        engine.start()
+        if use_card and not engine.card:
+            raise RuntimeError("the engine does not know this card (older binary?)")
+    except Exception as ex:
+        engine.stop()
+        if not use_card:
+            raise
+        use_card = False
+        card_state["why_not"] = f"the engine did not start with it ({ex}); its own message is above"
+        without_card(card_state["why_not"])
+        engine = make_engine(False)
+        engine.start()
+    card_state["used"] = use_card
+    link = watch.end()
+    if use_card and link:                           # an idle link is slowed down, so only this value counts
+        card_state["link"] = nemo_card.link_name(link)
+        slow = nemo_card.slow_link(link)
+        if slow and slow not in card_state["warnings"]:
+            card_state["warnings"].append(slow)
+        print(f"[tobu-mistral5-nano] Link to the card under load: {card_state['link']}" + (f"\n  WARNING: {slow}" if slow else ""),
+              file=sys.stderr, flush=True)
     print(
         f"[tobu-mistral5-nano] Engine ready in {time.perf_counter()-t0:.2f}s! "
         f"KV pool: {engine.kv_pool_info()}",
@@ -1454,9 +1566,31 @@ def main():
         api_token=args.token,
         trust_class_header=args.trust_class_header,
     )
+    state.card = card_state
     srv = NemoHTTPServer((args.host, args.port), state)
+    stopping, lost = threading.Event(), threading.Event()
+
+    def _watch_engine():
+        """With the card a GPU that does not answer ends the engine. Without its engine the server is useless: let the
+        requests end with their error, then exit with 1, so that systemd (Restart=on-failure) starts it again."""
+        while engine.alive():
+            if stopping.wait(0.25):
+                return
+        if stopping.is_set():
+            return
+        lost.set()
+        print(f"[tobu-mistral5-nano] ENGINE LOST: {engine.fatal or 'process ended'}; the server ends", file=sys.stderr, flush=True)
+        end = time.monotonic() + 5.0
+        while state.tracker.active_count() and time.monotonic() < end:
+            time.sleep(0.05)
+        time.sleep(0.5)                             # the last answers are still being written
+        srv.shutdown()
+
+    if use_card:
+        threading.Thread(target=_watch_engine, name="nemo-watch", daemon=True).start()
 
     def _shutdown(signum, _frame):
+        stopping.set()
         print(f"[tobu-mistral5-nano] Caught signal {signum}, shutting down...", file=sys.stderr, flush=True)
         threading.Thread(target=srv.shutdown, daemon=True).start()
 
@@ -1478,6 +1612,9 @@ def main():
                 pool.shutdown(wait=False)
             finally:
                 engine.stop()
+        if lost.is_set():
+            sys.stderr.flush()
+            os._exit(1)                             # no waiting for threads that hang on the engine
         print("[tobu-mistral5-nano] Clean exit.", file=sys.stderr, flush=True)
 
 

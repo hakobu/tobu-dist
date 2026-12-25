@@ -6,11 +6,13 @@ from __future__ import annotations
 import hashlib
 import os
 import queue
+import select
 import struct
 import subprocess
 import sys
 import threading
 import time
+import traceback
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,6 +21,10 @@ from typing import Any, Callable, Iterator
 
 class ClientDisconnectedError(Exception):
     """Raised when the HTTP client closes its connection while queued, prefilling, or decoding."""
+
+
+class EngineDiedError(RuntimeError):
+    """The engine process is gone or has given up (a GPU did not answer). Nothing works any more until the server restarts."""
 
 
 def _f2i(f: float) -> int:
@@ -187,6 +193,9 @@ class NemoEngineClient:
         disk_max_gb: float = 40.0,
         mmproj_path: str | None = None,
         extra_env: dict[str, str] | None = None,
+        drop_env: tuple[str, ...] = (),
+        batch_spec: bool = False,
+        call_limit_s: float | None = None,
     ):
         self.bin_path = str(Path(bin_path).resolve())
         self.model_path = str(Path(model_path).resolve())
@@ -205,6 +214,10 @@ class NemoEngineClient:
         self.disk_dir = str(Path(dd).expanduser().resolve()) if dd.strip() else ""
         self.disk_max_bytes = int(disk_max_gb * (1024**3))
         self.extra_env = dict(extra_env or {})
+        self.drop_env = tuple(drop_env)             # settings of this shell the engine must not see (--no-docker)
+        self.batch_spec = bool(batch_spec)          # draft for several users in one step
+        self.call_limit_s = call_limit_s            # longest wait for one answer of the engine; None: as long as it takes
+        self.fatal = ""                             # why the engine is lost; no request is served after that
 
         self.lock = threading.Lock()  # protects queue/state metadata + legacy sync callers
         self.proc: subprocess.Popen | None = None
@@ -214,6 +227,7 @@ class NemoEngineClient:
         self.has_vision = False
         self.eos_id = 2
         self.state_hash = 0
+        self.card: dict[str, Any] = {}              # second GPU, see _ipc_card_info
 
         # Paged KV pool metadata (populated from POOL_INFO cmd 21)
         self.pool_total_pages = 0
@@ -268,7 +282,7 @@ class NemoEngineClient:
 
     def alive(self) -> bool:
         p = self.proc
-        return p is not None and p.poll() is None
+        return p is not None and p.poll() is None and not self.fatal
 
     def start(self):
         if self.disk_dir:
@@ -303,6 +317,10 @@ class NemoEngineClient:
                 mount_list.append((Path(self.mmproj_path).parent, True))
             if self.disk_dir:
                 mount_list.append((Path(self.disk_dir), False))
+            if self.extra_env.get("TOBU_NEMO_SPLIT_ROUTE_FILE"):
+                mount_list.append((Path(self.extra_env["TOBU_NEMO_SPLIT_ROUTE_FILE"]).parent, True))
+            if self.extra_env.get("TOBU_NEMO_SPLIT_ROUTE_SAVE"):
+                mount_list.append((Path(self.extra_env["TOBU_NEMO_SPLIT_ROUTE_SAVE"]).parent, False))
             for p, ro in mount_list:
                 s = str(p)
                 # Prefer rw if same directory appears both ro and rw
@@ -332,7 +350,7 @@ class NemoEngineClient:
             env = None
         else:
             cmd = inner
-            env = dict(os.environ)
+            env = {k: v for k, v in os.environ.items() if k not in self.drop_env}
             env.update(self.extra_env)
 
         self.proc = subprocess.Popen(
@@ -369,13 +387,14 @@ class NemoEngineClient:
             self.kv_bytes_per_tok = pv[6]
             self.state_hash = pv[7] | (pv[8] << 32)
         self._free_slot_ids = list(range(self.num_slots))
+        self.card = self._ipc_card_info()
 
         # Index existing SSD prefix cache files (header-only scan, <5 ms!)
         if self.disk_dir:
             self._scan_disk_cache()
 
         self._running = True
-        self._sched_thread = threading.Thread(target=self._sched_loop, name="nemo-sched", daemon=True)
+        self._sched_thread = threading.Thread(target=self._sched_main, name="nemo-sched", daemon=True)
         self._sched_thread.start()
 
     def stop(self):
@@ -397,7 +416,7 @@ class NemoEngineClient:
         except Exception:
             pass
         try:
-            p.wait(timeout=10)
+            p.wait(timeout=1 if self.fatal else 10)
         except Exception:
             try:
                 p.terminate()
@@ -409,24 +428,50 @@ class NemoEngineClient:
 
     def _read_exact(self, n: int) -> bytes:
         assert self.proc is not None and self.proc.stdout is not None
+        fd = self.proc.stdout.fileno()              # not through the buffered reader: poll() would not see its buffer
+        poll = None
+        if self.call_limit_s is not None:
+            poll = select.poll()
+            poll.register(fd, select.POLLIN)
         buf = bytearray()
         while len(buf) < n:
-            ch = self.proc.stdout.read(n - len(buf))
+            if poll is not None and not poll.poll(self.call_limit_s * 1000):
+                raise TimeoutError(f"no answer for {self.call_limit_s:g} s")
+            ch = os.read(fd, n - len(buf))
             if not ch:
-                raise RuntimeError(f"tobu-mistral5-nano IPC EOF ({len(buf)}/{n})")
+                raise EOFError(f"tobu-mistral5-nano IPC EOF ({len(buf)}/{n})")
             buf.extend(ch)
         return bytes(buf)
 
     def _call(self, cmd_id: int, ints: list[int] | None = None) -> tuple[int, bytes]:
+        """One request, one reply. Status -4, a broken pipe or silence is the end of the engine, not of one request."""
+        if self.fatal:
+            raise EngineDiedError(self.fatal)
         assert self.proc is not None and self.proc.stdin is not None
         data = ints or []
-        hdr = struct.pack("<ii", cmd_id, len(data))
-        payload = struct.pack(f"<{len(data)}i", *data) if data else b""
-        self.proc.stdin.write(hdr + payload)
-        self.proc.stdin.flush()
-        status, n = struct.unpack("<ii", self._read_exact(8))
-        body = self._read_exact(4 * n) if n > 0 else b""
+        try:
+            self.proc.stdin.write(struct.pack(f"<{len(data) + 2}i", cmd_id, len(data), *data))
+            self.proc.stdin.flush()
+            status, n = struct.unpack("<ii", self._read_exact(8))
+            body = self._read_exact(4 * n) if n > 0 else b""
+        except (OSError, EOFError) as ex:
+            self.fatal = f"engine process lost ({ex})"
+            raise EngineDiedError(self.fatal) from ex
+        if status == -4:
+            self.fatal = "one of the two GPUs did not answer for 5 s"
+            raise EngineDiedError(self.fatal)
         return status, body
+
+    def _ipc_card_info(self) -> dict[str, Any]:
+        """What the engine keeps on a second GPU; {} without one."""
+        st, body = self._call(32)
+        if st != 0 or len(body) < 24:
+            return {}
+        hot_mb, per_layer, free_mb, total_mb, _target, on = struct.unpack("<6i", body[:24])
+        if not on:
+            return {}
+        return {"hot_experts_gib": round(hot_mb / 1024, 2), "hot_experts_per_layer": per_layer,
+                "memory_free_gib": round(free_mb / 1024, 2), "memory_total_gib": round(total_mb / 1024, 2)}
 
     def _ipc_select_slot(self, slot_id: int) -> tuple[int, int, int, int]:
         st, body = self._call(20, [slot_id])
@@ -531,6 +576,54 @@ class NemoEngineClient:
         for i in range(rk):
             base = 3 + i * 3
             outs.append((arr[base], bool(arr[base + 1]), arr[base + 2]))
+        return outs, elapsed_us
+
+    def _ipc_step_batch_spec(
+        self, jobs: list[_SlotJob]
+    ) -> tuple[list[tuple[int, bool, list[int], int, int]], int]:
+        k = len(jobs)
+        ranks = [j.priority_rank for j in jobs]
+        mixed_prio = (min(ranks) < max(ranks)) if ranks else False
+        min_rank = min(ranks) if ranks else 0
+        payload = [k]
+        for j in jobs:
+            sp = j.sample_params
+            rem = max(1, j.max_tokens - j.generated)
+            prio_flag = 1 if (mixed_prio and j.priority_rank == min_rank) else 0
+            payload.extend([
+                j.slot_id,
+                rem,
+                _f2i(sp.get("temperature", 1.0)),
+                _f2i(sp.get("top_p", 1.0)),
+                _f2i(sp.get("min_p", 0.005)),
+                int(sp.get("top_k", 0)),
+                int(sp.get("seed", 0)) & 0x7FFFFFFF,
+                1 if j.first_step else 0,
+                _f2i(sp.get("presence_penalty", 0.0)),
+                _f2i(sp.get("frequency_penalty", 0.0)),
+                _f2i(sp.get("repeat_penalty", 1.0)),
+                int(sp.get("repeat_last_n", 64)),
+                0,  # budget_hint: 0 = auto priority-aware row allocation
+                prio_flag,
+            ])
+        st, body = self._call(30, payload)
+        if st != 0 or len(body) < 12:
+            raise RuntimeError(f"STEP_BATCH_SPEC(k={k}) failed: {st}")
+        arr = struct.unpack(f"<{len(body)//4}i", body)
+        rk, elapsed_us, free_p = arr[0], arr[1], arr[2]
+        self.pool_free_pages = free_p
+        self.pool_used_pages = max(0, self.pool_total_pages - free_p)
+        outs: list[tuple[int, bool, list[int], int, int]] = []
+        idx = 3
+        for _ in range(rk):
+            status = arr[idx]
+            stopped = bool(arr[idx + 1])
+            drafted = arr[idx + 2]
+            accepted = arr[idx + 3]
+            n_toks = max(0, arr[idx + 4])
+            toks = list(arr[idx + 5 : idx + 5 + n_toks])
+            idx += 5 + n_toks
+            outs.append((status, stopped, toks, drafted, accepted))
         return outs, elapsed_us
 
     def _ipc_save(self, slot_id: int, snap_id: int) -> int:
@@ -840,9 +933,13 @@ class NemoEngineClient:
         ev = threading.Event()
         res_box: list[Any] = [None]
         with self._sched_cond:
+            if self.fatal:
+                raise EngineDiedError(self.fatal)
             self._img_reqs.append((raw_bytes, res_box, ev))
             self._sched_cond.notify_all()
         ev.wait()
+        if self.fatal:
+            raise EngineDiedError(self.fatal)
         if res_box[0] is not None:
             self._brought.__dict__.setdefault("pictures", {})[res_box[0][0]] = (hashlib.sha256(raw_bytes).digest(), raw_bytes)
         return res_box[0]
@@ -875,6 +972,8 @@ class NemoEngineClient:
             pictures=self._brought.__dict__.pop("pictures", {}),
         )
         with self._sched_cond:
+            if self.fatal:
+                raise EngineDiedError(self.fatal)
             self._waiting_jobs.append(job)
             self._sched_cond.notify_all()
         return RequestHandle(job, self._wake_sched)
@@ -938,8 +1037,29 @@ class NemoEngineClient:
                 if other.paused_kv:
                     other.paused_kv = False
 
+    def _sched_main(self):
+        try:
+            self._sched_loop()
+        except Exception as ex:
+            traceback.print_exc(file=sys.stderr)
+            self.fatal = self.fatal or f"scheduler stopped ({ex})"
+        if self.fatal:
+            self._fail_all(EngineDiedError(self.fatal))
+
+    def _fail_all(self, err: Exception):
+        """The engine is lost: every request ends with an error."""
+        with self._sched_cond:
+            waiters, self._waiting_jobs = self._waiting_jobs, []
+            events = [r[-1] for r in self._img_reqs]
+        for w in waiters:
+            w.event_q.put(("error", err))
+        for j in list(self._active_slots.values()):
+            self._finish_job(j, save_turn=False, err=err)
+        for ev in events:
+            ev.set()
+
     def _sched_loop(self):
-        while True:
+        while not self.fatal:
             # 1) Pull pending image encoding requests & check wait condition
             with self._sched_cond:
                 while (
@@ -1207,6 +1327,39 @@ class NemoEngineClient:
 
     def _run_batched_decode_step(self, jobs: list[_SlotJob]):
         try:
+            if self.batch_spec and self.draft_depth > 0 and self.has_mtp:
+                outs_spec, elapsed_us = self._ipc_step_batch_spec(jobs)
+                self.stats["batched_steps"] += 1
+                for j, (status, stopped, toks, drafted, accepted) in sorted(zip(jobs, outs_spec), key=lambda row: row[1][0] != -3):
+                    if status == -3:
+                        j.paused_kv = True
+                        self.stats["kv_pool_waits"] += 1
+                        continue
+                    if status != 0:
+                        self._finish_job(j, save_turn=False, err=RuntimeError(f"slot {j.slot_id} batch spec error {status}"))
+                        continue
+                    j.first_step = False
+                    if toks:
+                        if not (stopped and len(toks) == 1 and toks[0] == self.eos_id):
+                            j.live_tokens.extend(toks)
+                        j.generated += len(toks)
+                        self.stats["total_gen_tokens"] += len(toks)
+                    self.stats["total_mtp_drafted"] += int(drafted)
+                    self.stats["total_mtp_accepted"] += int(accepted)
+                    done = stopped or (j.generated >= j.max_tokens) or (len(toks) == 0)
+                    meta = {
+                        "cycles": 1,
+                        "drafted": int(drafted),
+                        "accepted": int(accepted),
+                        "elapsed_us": elapsed_us,
+                        "batch": len(jobs),
+                    }
+                    if done:
+                        self._finish_job(j, save_turn=True, final_tokens_ev=("tokens", toks, True, meta))
+                    else:
+                        j.event_q.put(("tokens", toks, False, meta))
+                return
+
             outs, elapsed_us = self._ipc_step_batch(jobs)
             self.stats["batched_steps"] += 1
             # Pause the slots without a KV page first: a slot that ends in this step frees pages and wakes them.

@@ -113,11 +113,15 @@ struct HeadPick {
 void LaunchHeadScreenBuildRadius(const PlanarQ8& exact_q8, const PlanarIq4Nl& coarse_q4,
                                  float* out_radius, int M, int K, hipStream_t stream);
 
+// Every row has its own margin: a request that keeps many tokens does not slow the others in the batch down.
+struct HeadRowMargins { static constexpr int kRows = 8; double m[kRows]; };
+
 void LaunchLmHeadCauchyScreen(const PlanarQ8& exact_q8, const PlanarIq4Nl& coarse_q4,
                               const PlanarActQ8& X, const HeadScreenScratch& sc,
                               float* out_logits, int M, int N, int K,
                               double margin, hipStream_t stream,
-                              bool pick = false);
+                              bool pick = false,
+                              const HeadRowMargins* row_margins = nullptr);
 
 // 32K Prefix + 32-token Band-Selected Draft LM Head (provably lossless for MTP speculation;
 // Portions adapted from Crucible jaedync/crucible-strix-halo, Apache-2.0).
@@ -176,6 +180,7 @@ void LaunchLinearBf16PairHipblas(hipblasHandle_t blas,
                                  const float* X_f32, uint16_t* scratch_bf16_x,
                                  float* out_a, float* out_b,
                                  int Ma, int Mb, int N, int K, hipStream_t stream);
+void LaunchBf16ToF32(const uint16_t* src_bf16, float* dst_f32, int n_elems, hipStream_t stream);
 
 // Fused multi-column BF16 pair GEMV (e.g. ssm_alpha + ssm_beta in 1 launch, N=1..8, streaming aux=6)
 void LaunchLinearBf16PairMc(const uint16_t* Wa, int Ma, float* out_a,
@@ -418,6 +423,21 @@ void LaunchGdpFusedDecode(const float* q_in, const float* k_in, const float* v_i
                           float* out_f32, const PlanarActQ8* out_pq8,
                           int n_tokens, int h, hipStream_t stream);
 
+// Multi-slot batched Fused GDP Decode (1 launch across all B slots x h heads -> 0-ULP vs per-slot loop!)
+struct BatchGdpArgs {
+  float* conv_base[kTreeMaxRows]{};
+  float* state_base[kTreeMaxRows]{};
+  int    count{0};
+};
+
+void LaunchGdpFusedDecodeBatched(const float* q_in, const float* k_in, const float* v_in,
+                                 const float* gate, const float* alpha_raw, const float* beta_raw,
+                                 const float* conv_w, const float* ssm_a, const float* ssm_dt_b,
+                                 const float* ssm_norm, float decay_min, float eps,
+                                 const BatchGdpArgs& args, int gdp_layer,
+                                 float* out_f32, const PlanarActQ8* out_pq8,
+                                 int h, hipStream_t stream);
+
 // Canonicalize mapped GDP bank back to canonical live slots (called only before prefill/snapshot if !Canonical()).
 void LaunchGdpCanonicalize(float* live_conv_base, float* live_mat_base,
                            const float* snap_conv_base, const float* snap_mat_base,
@@ -434,6 +454,17 @@ void LaunchKvAppend(const float* k_in, const float* v_in, const float* idx_k_in,
                     uint16_t* k_cache, uint16_t* v_cache, uint16_t* idx_k_cache,
                     int n_tokens, int pos_start, int head_dim, int idx_dim, hipStream_t stream,
                     const int32_t* page_table = nullptr);
+
+// Multi-slot batched KV/Indexer append (1 launch across B slots with per-slot pos & page_table)
+struct BatchKvArgs {
+  int            pos[kTreeMaxRows]{};
+  const int32_t* page_table[kTreeMaxRows]{};
+  int            count{0};
+};
+
+void LaunchKvAppendBatched(const float* k_in, const float* v_in, const float* idx_k_in,
+                           uint16_t* k_cache, uint16_t* v_cache, uint16_t* idx_k_cache,
+                           const BatchKvArgs& args, int head_dim, int idx_dim, hipStream_t stream);
 void LaunchKvCopyRow(uint16_t* k_cache, uint16_t* v_cache, uint16_t* idx_k_cache,
                      int dst_pos, int src_pos, int head_dim, int idx_dim, hipStream_t stream,
                      const int32_t* page_table = nullptr);
@@ -447,13 +478,19 @@ void LaunchLightningIndexer(const float* idx_q, const uint16_t* idx_k_cache, con
 void LaunchTopKSelect(const float* scores, int32_t* out_idx,
                       int n_tokens, int n_kv, int top_k, hipStream_t stream);
 
-// Blockwise Streaming DSA Indexer + Top-K (24 MiB fixed scratch for ANY context up to 1M!)
+// Blockwise Streaming DSA Indexer + Top-K (24 MiB fixed scratch + 2 MiB multi-WG radix split scratch!)
 struct DsaStreamScratch {
-  static constexpr int kQBlk      = 256;
-  static constexpr int kScoresCap = 256 * 16384; // 4,194,304 floats = 16 MiB (fits in 32 MiB Infinity Cache)
-  float*   scores{nullptr};                      // [kScoresCap]
-  float*   keep_scores[2]{nullptr, nullptr};     // 2 * [kQBlk * top_k]
-  int32_t* keep_ids[2]{nullptr, nullptr};        // 2 * [kQBlk * top_k]
+  static constexpr int kQBlk         = 256;
+  static constexpr int kScoresCap    = 256 * 16384; // 4,194,304 floats = 16 MiB (fits in 32 MiB Infinity Cache)
+  static constexpr int kTopKMaxRows  = kTreeMaxRows;
+  static constexpr int kTopKMaxSplit = 64;
+  static constexpr int kTopKRadixBin = 2048;        // 11-bit radix pass (11 + 11 + 10 = 32 bits in 3 passes)
+  float*    scores{nullptr};                        // [kScoresCap]
+  float*    keep_scores[2]{nullptr, nullptr};       // 2 * [kQBlk * top_k]
+  int32_t*  keep_ids[2]{nullptr, nullptr};          // 2 * [kQBlk * top_k]
+  uint32_t* split_hist{nullptr};                    // [kTopKMaxRows * kTopKMaxSplit * kTopKRadixBin] = 4.0 MiB
+  uint32_t* split_cnt{nullptr};                     // [kTopKMaxRows * kTopKMaxSplit * 2] = 4 KiB
+  uint32_t* split_state{nullptr};                   // [kTopKMaxRows * 4] = 128 B
 };
 
 void LaunchStreamingDsaTopK(const float* idx_q, const uint16_t* idx_k_cache, const float* idx_w,
@@ -462,6 +499,12 @@ void LaunchStreamingDsaTopK(const float* idx_q, const uint16_t* idx_k_cache, con
                             int n_heads, int idx_dim, float w_scale, hipStream_t stream,
                             const TreeFork& fork = {}, const int32_t* page_table = nullptr);
 
+// Multi-slot batched DSA Indexer + multi-WG parallel radix Top-K (1 launch per phase across all B slots!)
+void LaunchStreamingDsaTopKBatched(const float* idx_q, const uint16_t* idx_k_cache, const float* idx_w,
+                                   const DsaStreamScratch& sc, int32_t* out_topk,
+                                   const BatchKvArgs& args, int top_k,
+                                   int n_heads, int idx_dim, float w_scale, hipStream_t stream);
+
 // MQA NoPE FlashAttention (n_heads=16, n_kv_heads=1, head_dim=256), dense or sparse (topk_idx != nullptr)
 void LaunchMqaAttention(const float* q, const uint16_t* k_cache, const uint16_t* v_cache,
                         const int32_t* topk_idx, float* out, float* splitk_buf,
@@ -469,6 +512,19 @@ void LaunchMqaAttention(const float* q, const uint16_t* k_cache, const uint16_t*
                         int n_heads, int head_dim, hipStream_t stream,
                         const TreeFork& fork = {}, const int32_t* page_table = nullptr,
                         int kv_pool_cap = 0);
+
+// Multi-slot batched MQA decode attention (1 launch across all B slots, mixed dense/sparse/short/long!)
+struct BatchMqaArgs {
+  int            pos[kTreeMaxRows]{};
+  const int32_t* page_table[kTreeMaxRows]{};
+  uint8_t        use_topk[kTreeMaxRows]{};
+  int            count{0};
+};
+
+void LaunchMqaAttentionBatched(const float* q, const uint16_t* k_cache, const uint16_t* v_cache,
+                               const int32_t* topk_idx, float* out, float* splitk_buf,
+                               const BatchMqaArgs& args, int top_k,
+                               int n_heads, int head_dim, hipStream_t stream);
 
 // MoE Router: sigmoid(logits) [+ score bias] -> top-10 -> normalized * scale (3.16)
 void LaunchMoeRouteTopK(const float* logits, const float* bias, bool bias_on_logits,
@@ -513,6 +569,23 @@ void LaunchMoeGroupedPrepareBf16(const int32_t* ids, const float* lat_f32,
                                  const MoeGroupedScratch& sc,
                                  int n_tokens, int k_used, int n_experts, int lat_dim,
                                  hipStream_t stream);
+void LaunchMoeGroupedPrepareBf16FromBf16(const int32_t* ids, const uint16_t* lat_bf16,
+                                         const MoeGroupedScratch& sc,
+                                         int n_tokens, int k_used, int n_experts, int lat_dim,
+                                         hipStream_t stream, bool partial = false);
+// Reading prompts: the card takes a share of its hot experts; -1 in an id list = the other GPU has this order.
+void LaunchPfCardSplit(const int32_t* ids, const int16_t* hot_map, const MoeGroupedScratch& sc, int16_t* card_of,
+                       int32_t* ids_igpu, int32_t* ids_card, int n_pairs, int n_experts, int cap, hipStream_t stream);
+void LaunchPfCardPrepare(const int32_t* ids_card, const uint16_t* lat_bf16, const MoeGroupedScratch& sc, int n_pairs, int k_used,
+                         int n_hot, int slots, hipStream_t stream);
+void LaunchPfCardAdd(float* lat, const float* add, int n, hipStream_t stream);
+void LaunchMoeGroupedBf16W1Slots(const uint16_t* sorted_lat_bf16, const PlanarMxfp4& w, const MoeGroupedScratch& sc,
+                                 uint16_t* sorted_h_bf16, int slots, int n_experts, float relu_clamp, hipStream_t stream);
+void LaunchMoeGroupedBf16W2Slots(const uint16_t* sorted_h_bf16, const PlanarMxfp4& w, const MoeGroupedScratch& sc, float* out_sorted,
+                                 int slots, int n_experts, hipStream_t stream);
+void LaunchMoeGroupedReduceBf16(const float* sorted_lat_out, const int32_t* unsort_pos,
+                                const float* exp_weights, uint16_t* out_lat_bf16,
+                                int n_tokens, int k_used, int lat_dim, hipStream_t stream);
 
 void LaunchMoeGroupedBf16W1(const uint16_t* sorted_lat_bf16, const PlanarMxfp4& w_up_exps,
                             const MoeGroupedScratch& sc, uint16_t* sorted_h_bf16,
@@ -575,5 +648,103 @@ void LaunchMoeGroupedMxfp4Wmma(const BlockQ8_1* x_sorted_q8, const BlockMxfp4* w
 void LaunchMoeGroupedReduce(const float* sorted_lat_out, const int32_t* unsort_pos,
                             const float* exp_weights, float* out_lat,
                             int n_tokens, int k_used, int lat_dim, hipStream_t stream);
+
+// Dual-GPU split (R9700 dense + iGPU routed MXFP4 experts) coherent zero-copy handoff (n_tokens <= 8).
+constexpr int kSplitRingSlots = 16;
+struct alignas(64) SplitMoeSlot {
+  int8_t   lat_i8[kTreeMaxRows * 768];        // 6144 B (16B aligned)
+  float    lat_sc[kTreeMaxRows * 24];         //  768 B
+  int32_t  exp_ids[kTreeMaxRows * 10];        //  320 B
+  float    exp_w[kTreeMaxRows * 10];          //  320 B
+  uint8_t  pad_r2i[8192 - (kTreeMaxRows * 768 + kTreeMaxRows * 24 * 4 + kTreeMaxRows * 10 * 8)];
+  float    lat_out[kTreeMaxRows * 768];       // 24576 B (64B aligned, used in n=1 & fast-reduce)
+  float    pair_out[kTreeMaxRows * 10 * 768]; // 245760 B (used in 0-ULP exact-reduce dual-GPU split)
+  uint32_t pad_tail[16];
+};
+
+// Zero-distortion per-layer hardware RTC (100 MHz wall_clock64) telemetry record (TOBU_NEMO_SPLIT_PROF=1).
+constexpr int kSplitProfCap = 16384;
+struct alignas(64) SplitProfRec {
+  uint64_t r_send_beg;
+  uint64_t r_send_end;
+  uint64_t r_wait_beg;
+  uint64_t r_wait_end;
+  uint64_t r_recv_end;
+  uint64_t i_wait_beg;
+  uint64_t i_wait_end;
+  uint64_t i_sig_end;
+  uint32_t n_tokens;
+  uint32_t layer_id;
+  uint32_t r9700_exps;
+  uint32_t igpu_exps;
+  uint32_t pad[12];
+};
+
+// R9700 -> coherent host: pack PlanarActQ8(lat) + exp_ids + exp_w, system fence all waves, store *r2i_flag = seq.
+void LaunchSplitSendMoeInput(const PlanarActQ8& lat_pq8,
+                             const int32_t* exp_ids, const float* exp_w,
+                             SplitMoeSlot* slot_dst, uint64_t* r2i_flag, uint64_t seq,
+                             int n_tokens, int k_used, int lat_dim,
+                             SplitProfRec* prof_rec, hipStream_t stream);
+
+// iGPU GPU-side acquire spin-wait until *r2i_flag >= seq (2-tier s_sleep backoff + 5s watchdog).
+// On timeout (>5s), stores non-zero seq into *err_flag (dedicated coherent cache line) so the host aborts cleanly.
+void LaunchSplitWaitFlag(uint64_t* flag_ptr, uint64_t seq,
+                         SplitProfRec* prof_rec, hipStream_t stream,
+                         uint64_t* err_flag = nullptr);
+
+// iGPU -> coherent host: system fence, store *i2r_flag = seq.
+void LaunchSplitSignalFlag(uint64_t* flag_ptr, uint64_t seq,
+                           SplitProfRec* prof_rec, hipStream_t stream);
+
+// R9700 GPU-side acquire spin-wait until *i2r_flag >= seq, system acquire fence all waves, copy slot->lat_out -> dst_lat_f32.
+void LaunchSplitWaitRecvF32(const SplitMoeSlot* slot_src, float* dst_lat_f32,
+                            uint64_t* i2r_flag, uint64_t seq,
+                            int n_floats, SplitProfRec* prof_rec, hipStream_t stream,
+                            uint64_t* err_flag = nullptr);
+
+// Per-layer routing frequency collector (atomically increments counts[exp_id]).
+void LaunchRecordRouteCounts(const int32_t* exp_ids, uint32_t* counts, int n_pairs, hipStream_t stream);
+
+// Dynamic / static hot-expert partitioner on R9700 (n_tokens <= 8): builds R9700 cached groups + masked iGPU ids.
+void LaunchSplitPartitionRoutes(const int32_t* exp_ids, const int16_t* hot_map,
+                                const MoeGroupedScratch& r9700_sc,
+                                uint8_t* pair_on_r9700, int32_t* igpu_exp_ids,
+                                int n_tokens, int k_used, int n_experts,
+                                bool dynamic_lb, bool exact_reduce,
+                                float t_dense_us, float t_r9700_exp_us,
+                                float t_igpu_exp_us, float usb4_rtt_us,
+                                SplitProfRec* prof_rec, hipStream_t stream);
+
+// iGPU 0-ULP left-prefix FMA pre-reduction + contiguous post-prefix pack for EXACT_REDUCE=1.
+void LaunchSplitIgpuExactPrefixPack(const float* sorted_lat_out, const int32_t* igpu_exp_ids,
+                                    const float* exp_w, SplitMoeSlot* slot_dst,
+                                    int n_tokens, int k_used, int lat_dim, hipStream_t stream);
+
+// Decode grouped down-projection writing per-pair outputs [p, 768] without reducing (for 0-ULP exact merge).
+void LaunchMoePlanarDownGroupedPairOut(const PlanarActQ8& h, const PlanarMxfp4& w_down_exps,
+                                       const MoeGroupedScratch& sc, float* pair_out,
+                                       int n_tokens, int k_used, int lat_dim, int ff_dim,
+                                       hipStream_t stream);
+
+// Masked slot reduction: reduces only pairs where (use_u8_mask ? mask_u8[p]!=0 : mask_i32[p]>=0).
+void LaunchMoeReduceSlotsMasked(const float* slot_out, const float* weights,
+                                const int32_t* mask_i32, const uint8_t* mask_u8,
+                                float* out_lat, int n_tokens, int k_used, int lat_dim,
+                                hipStream_t stream);
+
+// R9700 wait + 0-ULP exact 0..k_used-1 reduction combining r9700_pair_out and slot_src->pair_out.
+void LaunchSplitWaitRecvExactReduce(const SplitMoeSlot* slot_src, const float* r9700_pair_out,
+                                    const uint8_t* pair_on_r9700, const float* exp_w,
+                                    float* dst_lat_f32, uint64_t* i2r_flag, uint64_t seq,
+                                    int n_tokens, int k_used, int lat_dim,
+                                    SplitProfRec* prof_rec, hipStream_t stream,
+                                    uint64_t* err_flag = nullptr);
+
+// R9700 wait + fast accumulate dst_lat_f32[i] += slot_src->lat_out[i] (for exact_reduce=0 mode).
+void LaunchSplitWaitRecvAddF32(const SplitMoeSlot* slot_src, float* dst_lat_f32,
+                               uint64_t* i2r_flag, uint64_t seq,
+                               int n_floats, SplitProfRec* prof_rec, hipStream_t stream,
+                               uint64_t* err_flag = nullptr);
 
 }  // namespace tobu::nemo

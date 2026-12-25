@@ -75,7 +75,7 @@ The reduced-vocabulary draft head, the prompt-lookup drafter and the cost-model 
 (`v0.10.3`) were written from a description of the method published for TandemEngine (AGPL-3.0), without its source code.
 No code was copied.
 
-## Release binaries (`tobu-q4-35b` and `tobu-mistral5-nano`, `gfx1151`)
+## Release binaries (`tobu-q4-35b`: `gfx1151`; `tobu-mistral5-nano`: `gfx1151` and `gfx1201`)
 
 Built from `engine/` and `engines/mistral5-nano-gfx1151/engine/` in `docker/Dockerfile` (base image `rocm/dev-ubuntu-24.04:10.1.0-full`, pinned by digest):
 - `tobu-q4-35b` contains compiled code from the MIT parts above, header-only ROCm libraries hipCUB (BSD-3-Clause), rocPRIM (MIT), and rocWMMA (MIT) (`third_party/gufo/licenses/{hipcub,rocprim,rocwmma}.txt`), and links dynamically at run time against ROCm (HIP, hipBLAS, hipBLASLt), ICU 74, OpenSSL (`libcrypto`), and `libgomp` from the container image.

@@ -18,6 +18,10 @@ reproducible release binary `tobu-mistral5-nano` sha256 `fc4869be7f6e96a38d27ad5
 (every run with prompt length, seed, power and clock); `nano-v0103-exact.json`, bit check of the sampling cutoff and the column storage with a
 test build of the same sources; `nano-v0103-kl-5stream.json`, both versions against the BF16 reference.
 
+**`v0.11.0`, Strix Halo + Radeon AI PRO R9700** (release notes, guide and README, binary `cc35cd38…`): `nano-v0110-ab.json`, `v0.10.3` on one halo against halo plus
+card, written by `bench/nano_ab.py` (every run with power of both chips); `nano-v0110-proof.json`, without the card = `v0.10.3`, writing with = without
+the card, distance of reading with the card; `nano-v0110-quality.json`, whether that makes the model worse; `nano-v0110-selftest.json`, `bench/r9700_check.py` on a fresh installation.
+
 ## Qwen4-35B-A3B edition (`results/2026-12-qwen4-35b-a3b/`)
 
 Machine for all runs: **one AMD Strix Halo (Ryzen AI Max+ 395, Radeon 8060S / `gfx1151`, 128 GB unified memory)** at

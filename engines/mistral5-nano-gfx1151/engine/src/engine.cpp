@@ -29,12 +29,21 @@ namespace {
     }                                                                            \
   } while (0)
 
+static int g_no_managed_dev = -1;
+
 void* AllocTracked(std::vector<void*>& list, size_t bytes, bool zero = false) {
   if (bytes == 0) return nullptr;
   void* p = nullptr;
   hipError_t e = hipMalloc(&p, bytes);
   if (e != hipSuccess) {
     (void)hipGetLastError();
+    int cur_dev = -1;
+    if (g_no_managed_dev >= 0) (void)hipGetDevice(&cur_dev);
+    if (g_no_managed_dev >= 0 && cur_dev == g_no_managed_dev) {
+      std::fprintf(stderr, "[tobu-nemochonk] AllocTracked(%zu MiB) on discrete dev %d OOM (managed fallback disabled): %d (%s)\n",
+                   bytes >> 20, cur_dev, static_cast<int>(e), hipGetErrorString(e));
+      return nullptr;
+    }
     e = hipMallocManaged(&p, bytes, hipMemAttachGlobal);
     if (e == hipSuccess && p) {
       if (hipMemAdvise(p, bytes, hipMemAdviseSetCoarseGrain, 0) != hipSuccess) {
@@ -73,6 +82,71 @@ void NemoEngine::Unload() {
     (void)hipStreamDestroy(stream_);
     stream_ = nullptr;
   }
+  if (split_r9700_) {
+    if (d_route_counts_ && !split_route_save_path_.empty()) DumpRouteCounts();
+    if (split_prof_ && (split_prof_count_ > 0 || pf_prof_layers_ > 0)) DumpSplitProf();
+    (void)hipSetDevice(dev_dense_);
+    for (hipEvent_t* ev : {&ev_pf_r2i_ready_, &ev_pf_d2h_done_, &ev_pf_h2d_done_}) {
+      if (*ev) { (void)hipEventDestroy(*ev); *ev = nullptr; }
+    }
+    if (r9700_xfer_stream_) {
+      (void)hipStreamSynchronize(r9700_xfer_stream_);
+      (void)hipStreamDestroy(r9700_xfer_stream_);
+      r9700_xfer_stream_ = nullptr;
+    }
+    (void)hipSetDevice(dev_expert_);
+    if (expert_stream_) {
+      (void)hipStreamSynchronize(expert_stream_);
+      (void)hipStreamDestroy(expert_stream_);
+      expert_stream_ = nullptr;
+    }
+    for (void* p : expert_allocs_) {
+      if (p) (void)hipFree(p);
+    }
+    expert_allocs_.clear();
+    if (split_slots_host_) { (void)hipHostFree(split_slots_host_); split_slots_host_ = nullptr; }
+    fence_.Disarm();
+    if (split_flags_host_) { (void)hipHostFree(split_flags_host_); split_flags_host_ = nullptr; }
+    if (split_prof_host_)  { (void)hipHostFree(split_prof_host_);  split_prof_host_  = nullptr; }
+    if (h_split_pf_lat_)   { (void)hipHostFree(h_split_pf_lat_);   h_split_pf_lat_   = nullptr; }
+    if (h_split_pf_ids_)   { (void)hipHostFree(h_split_pf_ids_);   h_split_pf_ids_   = nullptr; }
+    if (h_split_pf_w_)     { (void)hipHostFree(h_split_pf_w_);     h_split_pf_w_     = nullptr; }
+    for (void* p : {static_cast<void*>(split_pf_buf_.h_lat_f32), static_cast<void*>(split_pf_buf_.h_lat_bf16),
+                    static_cast<void*>(split_pf_buf_.h_ids), static_cast<void*>(split_pf_buf_.h_w)}) {
+      if (p) (void)hipHostFree(p);
+    }
+    split_pf_buf_ = SplitPfHostBuf{};
+    split_slots_dense_ = nullptr;
+    split_slots_expert_ = nullptr;
+    split_flags_dense_ = nullptr;
+    split_flags_expert_ = nullptr;
+    split_prof_dense_ = nullptr;
+    split_prof_expert_ = nullptr;
+    split_prof_count_ = 0;
+    pf_prof_layers_ = 0;
+    pf_prof_d2h_ms_ = 0.0;
+    pf_prof_igpu_ms_ = 0.0;
+    split_prof_ = false;
+    d_pf_seq_ = nullptr;
+    d_split_pf_lat_bf16_ = nullptr;
+    r9700_moe_sc_ = MoeGroupedScratch{};
+    d_r9700_moe_h_ = nullptr;
+    d_r9700_pq8_ = PlanarActQ8{};
+    d_pair_on_r9700_ = nullptr;
+    d_igpu_exp_ids_ = nullptr;
+    d_route_counts_ = nullptr;
+    d_expert_moe_h_ = nullptr;
+    d_expert_pq8_ = PlanarActQ8{};
+    d_expert_lat_ = nullptr;
+    d_expert_ids_ = nullptr;
+    d_expert_w_ = nullptr;
+    split_seq_ = 0;
+    weight_bytes_expert_ = 0;
+    (void)hipSetDevice(dev_dense_);
+    FreeHotExpertCache();
+    g_no_managed_dev = -1;
+    split_r9700_ = false;
+  }
   if (blas_) {
     (void)hipblasDestroy(blas_);
     blas_ = nullptr;
@@ -93,6 +167,7 @@ void NemoEngine::Unload() {
   compact_tail_start_ = 0;
   compact_tail_bands_ = 0;
   compact_ctx_count_ = 0;
+  compact_ctx_slot_ = -1;
   compact_use_for_slot_ = false;
   token_latin_.clear();
   token_in_compact_.clear();
@@ -101,7 +176,9 @@ void NemoEngine::Unload() {
   compact_ctx_host_.clear();
   d_compact_id_map_ = nullptr;
   head_sc_ = HeadScreenScratch{};
+  FreePfCard();
   if (head_picks_host_) { (void)hipHostFree(head_picks_host_); head_picks_host_ = nullptr; }
+  dsa_sc_ = DsaStreamScratch{};
   layers_.clear();
   gdp_state_.clear();
   gdp_conv_.clear();
@@ -197,6 +274,43 @@ bool NemoEngine::Load(const std::string& gguf_path, const EngineOptions& opts, s
     opts_.moe_bf16 = (std::strcmp(env_mbf, "0") != 0 && env_mbf[0] != '\0');
   }
 
+  split_r9700_ = false;
+  split_prof_ = false;
+  split_pf_bf16_ = false;
+  split_pf_i2r_bf16_ = false;
+  pf_card_share_ = 0.0f;
+  split_pf_overlap_ = false;
+  split_dynamic_lb_ = true;
+  split_exact_reduce_ = true;
+  split_hot_experts_gb_ = 0.0;
+  split_route_save_path_.clear();
+  split_route_file_path_.clear();
+  auto parse_bool_env = [](const char* name, bool def_v) -> bool {
+    const char* v = std::getenv(name);
+    if (!v || !v[0]) return def_v;
+    return (std::strcmp(v, "0") != 0);
+  };
+  split_r9700_       = parse_bool_env("TOBU_NEMO_SPLIT_R9700", false);
+  split_prof_        = parse_bool_env("TOBU_NEMO_SPLIT_PROF", false);
+  split_pf_bf16_     = parse_bool_env("TOBU_NEMO_SPLIT_PF_BF16", false);
+  split_pf_i2r_bf16_ = parse_bool_env("TOBU_NEMO_SPLIT_PF_I2R_BF16", false);
+  if (const char* v = std::getenv("TOBU_NEMO_SPLIT_PF_CARD")) pf_card_share_ = std::max(0.0f, std::min(0.9f, static_cast<float>(std::atof(v))));
+  split_pf_overlap_  = parse_bool_env("TOBU_NEMO_SPLIT_PF_OVERLAP", false);
+  split_dynamic_lb_  = parse_bool_env("TOBU_NEMO_SPLIT_DYNAMIC_LB", true);
+  if (const char* v = std::getenv("TOBU_NEMO_SPLIT_LB_IGPU_US")) lb_igpu_exp_us_ = static_cast<float>(std::atof(v));
+  if (const char* v = std::getenv("TOBU_NEMO_SPLIT_LB_DENSE_SUB_US")) lb_dense_sub_us_ = static_cast<float>(std::atof(v));
+  split_exact_reduce_= parse_bool_env("TOBU_NEMO_SPLIT_EXACT_REDUCE", true);
+  mtp_cap_depth_        = parse_bool_env("TOBU_NEMO_MTP_CAP_DEPTH", false);
+  if (const char* env_he = std::getenv("TOBU_NEMO_SPLIT_HOT_EXPERTS_GB")) {
+    if (env_he[0]) split_hot_experts_gb_ = std::max(0.0, std::atof(env_he));
+  }
+  if (const char* env_rs = std::getenv("TOBU_NEMO_SPLIT_ROUTE_SAVE")) {
+    if (env_rs[0]) split_route_save_path_ = env_rs;
+  }
+  if (const char* env_rf = std::getenv("TOBU_NEMO_SPLIT_ROUTE_FILE")) {
+    if (env_rf[0]) split_route_file_path_ = env_rf;
+  }
+
   // Unlock native gfx1151 BF16->F32 WMMA kernels in hipBLASLt (unless caller explicitly overrides)
   setenv("ROCBLAS_USE_HIPBLASLT", "1", 0);
 
@@ -207,13 +321,70 @@ bool NemoEngine::Load(const std::string& gguf_path, const EngineOptions& opts, s
   cfg_ = weights_opt->cfg;
   const auto& w = *weights_opt;
 
+  if (split_r9700_) {
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev < 2) {
+      if (err) *err = "TOBU_NEMO_SPLIT_R9700 requires >=2 HIP devices (gfx1151 + gfx1201)";
+      return false;
+    }
+    dev_dense_ = -1;
+    dev_expert_ = -1;
+    for (int d = 0; d < ndev; ++d) {
+      hipDeviceProp_t prop{};
+      if (hipGetDeviceProperties(&prop, d) != hipSuccess) continue;
+      std::string arch(prop.gcnArchName);
+      if (dev_dense_ < 0 && (arch.find("gfx1201") != std::string::npos || arch.find("gfx1200") != std::string::npos)) {
+        dev_dense_ = d;
+      } else if (dev_expert_ < 0 && (arch.find("gfx1151") != std::string::npos || arch.find("gfx1150") != std::string::npos)) {
+        dev_expert_ = d;
+      }
+    }
+    if (dev_dense_ < 0 || dev_expert_ < 0) {
+      if (err) *err = "TOBU_NEMO_SPLIT_R9700 could not find both gfx1201 (R9700) and gfx1151 (iGPU)";
+      return false;
+    }
+    opts_.device_id = dev_dense_;
+    g_no_managed_dev = dev_dense_;
+    HIP_CHECK(hipSetDevice(dev_expert_));
+    HIP_CHECK(hipStreamCreateWithFlags(&expert_stream_, hipStreamNonBlocking));
+    HIP_CHECK(hipHostMalloc(reinterpret_cast<void**>(&split_slots_host_),
+                            static_cast<size_t>(kSplitRingSlots) * sizeof(SplitMoeSlot),
+                            hipHostMallocMapped | hipHostMallocCoherent));
+    HIP_CHECK(hipHostMalloc(reinterpret_cast<void**>(&split_flags_host_),
+                            kSplitFlagsCount * sizeof(uint64_t),
+                            hipHostMallocMapped | hipHostMallocCoherent));
+    std::memset(split_slots_host_, 0, static_cast<size_t>(kSplitRingSlots) * sizeof(SplitMoeSlot));
+    std::memset(split_flags_host_, 0, kSplitFlagsCount * sizeof(uint64_t));
+    fence_.Arm(split_flags_host_ + kSplitErrFlagIdx);
+    HIP_CHECK(hipHostGetDevicePointer(reinterpret_cast<void**>(&split_slots_expert_), split_slots_host_, 0));
+    HIP_CHECK(hipHostGetDevicePointer(reinterpret_cast<void**>(&split_flags_expert_), split_flags_host_, 0));
+    if (split_prof_) {
+      HIP_CHECK(hipHostMalloc(reinterpret_cast<void**>(&split_prof_host_),
+                              static_cast<size_t>(kSplitProfCap) * sizeof(SplitProfRec),
+                              hipHostMallocMapped | hipHostMallocCoherent));
+      std::memset(split_prof_host_, 0, static_cast<size_t>(kSplitProfCap) * sizeof(SplitProfRec));
+      HIP_CHECK(hipHostGetDevicePointer(reinterpret_cast<void**>(&split_prof_expert_), split_prof_host_, 0));
+    }
+    HIP_CHECK(hipSetDevice(dev_dense_));
+    HIP_CHECK(hipStreamCreateWithFlags(&r9700_xfer_stream_, hipStreamNonBlocking));
+    const unsigned int pf_ev_flags = split_prof_ ? 0u : hipEventDisableTiming;
+    for (hipEvent_t* ev : {&ev_pf_r2i_ready_, &ev_pf_d2h_done_, &ev_pf_h2d_done_}) HIP_CHECK(hipEventCreateWithFlags(ev, pf_ev_flags));
+    HIP_CHECK(hipHostGetDevicePointer(reinterpret_cast<void**>(&split_slots_dense_), split_slots_host_, 0));
+    HIP_CHECK(hipHostGetDevicePointer(reinterpret_cast<void**>(&split_flags_dense_), split_flags_host_, 0));
+    if (split_prof_) {
+      HIP_CHECK(hipHostGetDevicePointer(reinterpret_cast<void**>(&split_prof_dense_), split_prof_host_, 0));
+    }
+    split_seq_ = 0;
+    split_prof_count_ = 0;
+  }
+
   HIP_CHECK(hipSetDevice(opts_.device_id));
   HIP_CHECK(hipStreamCreate(&stream_));
   if (hipblasCreate(&blas_) != HIPBLAS_STATUS_SUCCESS) {
     if (err) *err = "hipblasCreate failed";
     return false;
   }
-  if (opts_.overlap_moe) {
+  if (opts_.overlap_moe && !split_r9700_) {
     HIP_CHECK(hipStreamCreateWithFlags(&moe_stream_, hipStreamNonBlocking));
     if (hipblasCreate(&blas_moe_) != HIPBLAS_STATUS_SUCCESS) {
       if (err) *err = "hipblasCreate(moe) failed";
@@ -239,6 +410,17 @@ bool NemoEngine::Load(const std::string& gguf_path, const EngineOptions& opts, s
     if (hipMalloc(&stage_bf16, bytes) != hipSuccess) return nullptr;
     stage_cap = bytes;
     return stage_bf16;
+  };
+  uint16_t* stage_expert = nullptr;
+  size_t stage_expert_cap = 0;
+  auto ensure_stage_expert = [&](size_t bytes) -> uint16_t* {
+    if (bytes <= stage_expert_cap) return stage_expert;
+    if (stage_expert) (void)hipFree(stage_expert);
+    stage_expert = nullptr;
+    stage_expert_cap = 0;
+    if (hipMalloc(&stage_expert, bytes) != hipSuccess) return nullptr;
+    stage_expert_cap = bytes;
+    return stage_expert;
   };
 
   // Drop mmap'd GGUF pages right after each upload, so peak RAM is about the GPU copy alone
@@ -326,30 +508,49 @@ bool NemoEngine::Load(const std::string& gguf_path, const EngineOptions& opts, s
 
     // Load-time Planar MXFP4 split (zero re-quantization, 16B-aligned uint4 + pre-swizzled UE8M0 scales!)
     if (tv.type == GgmlType::MXFP4 && tv.experts() > 1 && (tv.rows() % 32 == 0) && (tv.cols() % 32 == 0)) {
+      const bool on_expert_dev = split_r9700_;
       size_t src_bytes = tv.nbytes();
-      uint16_t* tmp = ensure_stage(src_bytes);
-      if (!tmp) return false;
-      if (copy_from_map(tmp, tv.data, src_bytes) != hipSuccess) return false;
+      if (on_expert_dev) {
+        if (hipSetDevice(dev_expert_) != hipSuccess) return false;
+      }
+      uint16_t* tmp = on_expert_dev ? ensure_stage_expert(src_bytes) : ensure_stage(src_bytes);
+      if (!tmp) {
+        if (on_expert_dev) (void)hipSetDevice(dev_dense_);
+        return false;
+      }
+      if (copy_from_map(tmp, tv.data, src_bytes) != hipSuccess) {
+        if (on_expert_dev) (void)hipSetDevice(dev_dense_);
+        return false;
+      }
       int raw_row = static_cast<int>(tv.cols() / 2);
       int row_gap = (raw_row >= 1024 && (raw_row % 512 == 0)) ? 128 : 0;
       const bool col = down_col && opts_.moe_bf16 && tv.rows() == 768 && tv.cols() == 4096;  // the second expert matrix
       int stride  = col ? raw_row : raw_row + row_gap;
       size_t w_bytes  = static_cast<size_t>(tv.experts()) * tv.rows() * stride;
       size_t sc_bytes = static_cast<size_t>(tv.experts()) * (tv.rows() / 32) * (tv.cols() / 32) * 32;
-      void* d_w  = AllocTracked(owned_allocs_, w_bytes);
-      void* d_sc = AllocTracked(owned_allocs_, sc_bytes);
-      if (!d_w || !d_sc) return false;
+      auto& alloc_vec = on_expert_dev ? expert_allocs_ : owned_allocs_;
+      void* d_w  = AllocTracked(alloc_vec, w_bytes);
+      void* d_sc = AllocTracked(alloc_vec, sc_bytes);
+      if (!d_w || !d_sc) {
+        if (on_expert_dev) (void)hipSetDevice(dev_dense_);
+        return false;
+      }
       PlanarMxfp4 pmx{static_cast<uint8_t*>(d_w), static_cast<uint8_t*>(d_sc), stride, col};
+      hipStream_t st = on_expert_dev ? expert_stream_ : stream_;
       if (col) {
-        uint32_t* low = nullptr;
-        if (hipHostMalloc(reinterpret_cast<void**>(&low), sizeof(uint32_t)) != hipSuccess) return false;
-        *low = 0;
+        uint32_t* low = static_cast<uint32_t*>(AllocTracked(alloc_vec, sizeof(uint32_t), true));  // on the GPU that counts
+        if (!low) {
+          if (on_expert_dev) (void)hipSetDevice(dev_dense_);
+          return false;
+        }
         LaunchRepackMxfp4ToCol(reinterpret_cast<const BlockMxfp4*>(tmp), pmx, low,
-                               static_cast<int>(tv.experts()), static_cast<int>(tv.cols()), stream_);
-        const bool ok = hipStreamSynchronize(stream_) == hipSuccess;
-        const uint32_t n_low = *low;
-        (void)hipHostFree(low);
-        if (!ok) return false;
+                               static_cast<int>(tv.experts()), static_cast<int>(tv.cols()), st);
+        uint32_t n_low = 1;
+        if (hipStreamSynchronize(st) != hipSuccess ||
+            hipMemcpy(&n_low, low, sizeof n_low, hipMemcpyDeviceToHost) != hipSuccess) {
+          if (on_expert_dev) (void)hipSetDevice(dev_dense_);
+          return false;
+        }
         if (n_low != 0) {  // the reading kernel does not take these scales: store this matrix by row, same buffer
           std::fprintf(stderr, "[nemo] second expert matrix stored by row: %u scale codes below 2\n", n_low);
           pmx.col = false;
@@ -358,14 +559,22 @@ bool NemoEngine::Load(const std::string& gguf_path, const EngineOptions& opts, s
       if (!pmx.col) {
         LaunchRepackMxfp4ToPlanar(reinterpret_cast<const BlockMxfp4*>(tmp), pmx,
                                   static_cast<int>(tv.experts()), static_cast<int>(tv.rows()),
-                                  static_cast<int>(tv.cols()), stream_);
-        if (hipStreamSynchronize(stream_) != hipSuccess) return false;
+                                  static_cast<int>(tv.cols()), st);
+        if (hipStreamSynchronize(st) != hipSuccess) {
+          if (on_expert_dev) (void)hipSetDevice(dev_dense_);
+          return false;
+        }
+      }
+      if (on_expert_dev) {
+        if (hipSetDevice(dev_dense_) != hipSuccess) return false;
+        weight_bytes_expert_ += w_bytes + sc_bytes;
+      } else {
+        weight_bytes_gpu_ += w_bytes + sc_bytes;
       }
       dst.ptr    = pmx.w;
       dst.type   = GgmlType::MXFP4;
       dst.nbytes = src_bytes;
       dst.pmx    = pmx;
-      weight_bytes_gpu_ += w_bytes + sc_bytes;
       return true;
     }
 
@@ -677,21 +886,31 @@ bool NemoEngine::Load(const std::string& gguf_path, const EngineOptions& opts, s
     }
     if (!ok) {
       if (stage_bf16) (void)hipFree(stage_bf16);
+      if (stage_expert) {
+        (void)hipSetDevice(dev_expert_);
+        (void)hipFree(stage_expert);
+        (void)hipSetDevice(dev_dense_);
+      }
       if (err) *err = "failed uploading layer " + std::to_string(i);
       return false;
     }
   }
   if (stage_bf16) (void)hipFree(stage_bf16);
+  if (stage_expert) {
+    (void)hipSetDevice(dev_expert_);
+    (void)hipFree(stage_expert);
+    (void)hipSetDevice(dev_dense_);
+  }
   // Release the 56 GiB model GGUF mmap before scratch / mmproj allocation.
   gf.Close();
 
   // Allocate per-slot GDP recurrent states (32 layers * 24 * 64 * 128 F32 = 24 MiB/slot!)
-  // + shared zero-copy 8-row/10-hist rollback bank (canonicalized on slot switch).
+  // + shared zero-copy 8-row/16-hist rollback bank (supports up to 4 concurrent speculative slots!).
   opts_.num_slots = std::max(1, std::min(kTreeMaxRows, opts_.num_slots));
   gdp_layer_elems_  = static_cast<size_t>(cfg_.ssm_n_group) * cfg_.ssm_v_head_dim * cfg_.ssm_state_size;
   conv_layer_elems_ = static_cast<size_t>(cfg_.ssm_conv_kernel - 1) * cfg_.GdpChannels();
   rb_gdp_all_      = static_cast<float*>(AllocTracked(owned_allocs_, static_cast<size_t>(kGdpWindowRows) * gdp_cnt * gdp_layer_elems_ * sizeof(float), true));
-  rb_conv_all_     = static_cast<float*>(AllocTracked(owned_allocs_, static_cast<size_t>(kGdpWindowRows + 2) * gdp_cnt * cfg_.GdpChannels() * sizeof(float), true));
+  rb_conv_all_     = static_cast<float*>(AllocTracked(owned_allocs_, static_cast<size_t>(kGdpWindowRows + 8) * gdp_cnt * cfg_.GdpChannels() * sizeof(float), true));
   gdp_map_.Reset();
   if (!rb_gdp_all_ || !rb_conv_all_) {
     if (err) *err = "OOM allocating GDP rollback bank";
@@ -750,11 +969,15 @@ bool NemoEngine::Load(const std::string& gguf_path, const EngineOptions& opts, s
       size_t free_b = 0, total_b = 0;
       uint64_t cap_tokens = 1048576ULL;  // 1M tokens default
       if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && free_b > 0) {
-        const size_t reserve_b = 20ULL * 1024ULL * 1024ULL * 1024ULL;  // scratch + mmproj + OS safety margin
+        const size_t reserve_b = split_r9700_
+            ? static_cast<size_t>((split_hot_experts_gb_ + 4.0) * 1024.0 * 1024.0 * 1024.0)
+            : (20ULL * 1024ULL * 1024ULL * 1024ULL);  // scratch + mmproj + OS safety margin
         if (free_b > reserve_b) {
           uint64_t avail_tok = (free_b - reserve_b) / std::max<size_t>(kv_bytes_per_tok, 1);
           // Clamp to [max_context, 1,572,864] (prefer >= 1,048,576 when available)
           if (avail_tok < cap_tokens) cap_tokens = std::max<uint64_t>(opts_.max_context, avail_tok);
+        } else if (split_r9700_) {
+          cap_tokens = opts_.max_context;  // a single GPU keeps the 1M default as before
         }
       }
       want_tokens = std::max<uint64_t>(opts_.max_context, cap_tokens);
@@ -781,6 +1004,7 @@ bool NemoEngine::Load(const std::string& gguf_path, const EngineOptions& opts, s
       return false;
     }
   }
+
 
   // Allocate reusable activation scratch for B = opts_.max_batch
   const size_t B = opts_.max_batch;
@@ -810,18 +1034,22 @@ bool NemoEngine::Load(const std::string& gguf_path, const EngineOptions& opts, s
   dsa_sc_.keep_scores[1] = alloc_f(static_cast<size_t>(DsaStreamScratch::kQBlk) * cfg_.indexer_top_k);
   dsa_sc_.keep_ids[0]    = static_cast<int32_t*>(AllocTracked(owned_allocs_, static_cast<size_t>(DsaStreamScratch::kQBlk) * cfg_.indexer_top_k * sizeof(int32_t)));
   dsa_sc_.keep_ids[1]    = static_cast<int32_t*>(AllocTracked(owned_allocs_, static_cast<size_t>(DsaStreamScratch::kQBlk) * cfg_.indexer_top_k * sizeof(int32_t)));
+  dsa_sc_.split_hist     = static_cast<uint32_t*>(AllocTracked(owned_allocs_, static_cast<size_t>(DsaStreamScratch::kTopKMaxRows) * DsaStreamScratch::kTopKMaxSplit * DsaStreamScratch::kTopKRadixBin * sizeof(uint32_t)));
+  dsa_sc_.split_cnt      = static_cast<uint32_t*>(AllocTracked(owned_allocs_, static_cast<size_t>(DsaStreamScratch::kTopKMaxRows) * DsaStreamScratch::kTopKMaxSplit * 2 * sizeof(uint32_t)));
+  dsa_sc_.split_state    = static_cast<uint32_t*>(AllocTracked(owned_allocs_, static_cast<size_t>(DsaStreamScratch::kTopKMaxRows) * 4 * sizeof(uint32_t)));
   d_idx_topk_      = static_cast<int32_t*>(AllocTracked(owned_allocs_, B * cfg_.indexer_top_k * sizeof(int32_t)));
   d_router_logits_ = alloc_f(B * cfg_.n_expert);
   d_exp_ids_       = static_cast<int32_t*>(AllocTracked(owned_allocs_, B * cfg_.n_expert_used * sizeof(int32_t)));
   d_exp_w_         = alloc_f(B * cfg_.n_expert_used);
   d_lat_           = alloc_f(B * cfg_.moe_latent_size);
-  d_moe_h_         = alloc_f(B * cfg_.n_expert_used * 4096);
+  d_moe_h_         = split_r9700_ ? nullptr : alloc_f(B * cfg_.n_expert_used * 4096);
   d_moe_out_       = alloc_f(B * E);
   d_h_mtp_         = alloc_f(E);
   d_h_mtp_pair_    = alloc_f(2 * E);
-  d_draft_rank_tmp_ = AllocTracked(owned_allocs_, 2 * 64 * 24);
-  d_draft_pairs_   = static_cast<DraftPair*>(AllocTracked(owned_allocs_, 2 * sizeof(DraftPair)));
-  d_h_prev_chunk_  = alloc_f(B * E);
+  d_draft_rank_tmp_ = AllocTracked(owned_allocs_, static_cast<size_t>(kTreeMaxRows) * 64 * 24);
+  d_draft_pairs_   = static_cast<DraftPair*>(AllocTracked(owned_allocs_, static_cast<size_t>(kTreeMaxRows) * sizeof(DraftPair)));
+  // DecodeBatchSpecStep packs up to 3 * kTreeMaxRows rows here, so a small --batch must not shrink it.
+  d_h_prev_chunk_  = alloc_f(std::max<size_t>(B, 3 * kTreeMaxRows) * E);
   d_concat_        = alloc_f(B * 2 * E);
   d_logits_batch_  = alloc_f(static_cast<size_t>(kTreeMaxRows) * cfg_.n_vocab);
   if (opts_.head_rescore_k > 0) {
@@ -836,6 +1064,7 @@ bool NemoEngine::Load(const std::string& gguf_path, const EngineOptions& opts, s
     head_sc_.picks  = static_cast<uint32_t*>(AllocTracked(owned_allocs_, kPickBytes));
     if (hipHostMalloc(reinterpret_cast<void**>(&head_picks_host_), kPickBytes) != hipSuccess) head_picks_host_ = nullptr;
     if (const char* v = std::getenv("TOBU_NEMO_HEAD_CUT")) head_cut_ = std::max(0, std::min(2, std::atoi(v)));
+    if (const char* v = std::getenv("TOBU_NEMO_HEAD_ROW_CUT")) head_row_cut_ = std::atoi(v) != 0;
     std::fprintf(stderr, "[nemo] sampling cutoff in the output head: %d\n", head_cut_);
     if (head_sc_.radius && head_sc_.rough && head_sc_.peaks && head_sc_.cutoff) {
       LaunchHeadScreenBuildRadius(output_.pq8, output_draft_q4_.piq4, head_sc_.radius,
@@ -849,7 +1078,7 @@ bool NemoEngine::Load(const std::string& gguf_path, const EngineOptions& opts, s
   d_argmax_ids_    = static_cast<int32_t*>(AllocTracked(owned_allocs_, 64 * sizeof(int32_t)));
   d_argmax_        = static_cast<int32_t*>(AllocTracked(owned_allocs_, static_cast<size_t>(kTreeMaxRows) * sizeof(int32_t)));
   d_mqa_splitk_    = alloc_f(static_cast<size_t>(kTreeMaxRows) * cfg_.n_head * 32 * (cfg_.head_dim + 2));
-  const size_t max_q_cols = std::max<size_t>(12288, cfg_.n_expert_used * 4096);
+  const size_t max_q_cols = split_r9700_ ? 12288 : std::max<size_t>(12288, cfg_.n_expert_used * 4096);
   d_x_q8_          = static_cast<BlockQ8_1*>(AllocTracked(owned_allocs_, B * (max_q_cols / 32) * sizeof(BlockQ8_1)));
   d_shortcut_q8_   = static_cast<BlockQ8_1*>(AllocTracked(owned_allocs_, B * (E / 32) * sizeof(BlockQ8_1)));
   d_x_pq8_.i8      = static_cast<int8_t*>(AllocTracked(owned_allocs_, B * max_q_cols));
@@ -859,45 +1088,137 @@ bool NemoEngine::Load(const std::string& gguf_path, const EngineOptions& opts, s
   d_moe_norm_      = alloc_f(B * cfg_.moe_latent_size);
   d_bf16_w_        = static_cast<uint16_t*>(AllocTracked(owned_allocs_, static_cast<size_t>(12288) * E * sizeof(uint16_t)));
   d_bf16_x_        = static_cast<uint16_t*>(AllocTracked(owned_allocs_, B * 12288 * sizeof(uint16_t)));
-  if (opts_.overlap_moe) {
-    d_x_q8_moe_      = static_cast<BlockQ8_1*>(AllocTracked(owned_allocs_, B * ((cfg_.n_expert_used * 4096) / 32) * sizeof(BlockQ8_1)));
-    d_x_pq8_moe_.i8  = static_cast<int8_t*>(AllocTracked(owned_allocs_, B * cfg_.n_expert_used * 4096));
-    d_x_pq8_moe_.sc  = alloc_f(B * ((cfg_.n_expert_used * 4096) / 32));
-    d_bf16_w_moe_    = static_cast<uint16_t*>(AllocTracked(owned_allocs_, static_cast<size_t>(E) * E * sizeof(uint16_t)));
-    d_bf16_x_moe_    = static_cast<uint16_t*>(AllocTracked(owned_allocs_, B * E * sizeof(uint16_t)));
+  if (opts_.overlap_moe || split_r9700_) {
+    const size_t moe_q_rows = split_r9700_ ? std::max<size_t>(B, static_cast<size_t>(kTreeMaxRows)) : B;
+    const size_t moe_q_cols = split_r9700_ ? E : (cfg_.n_expert_used * 4096);
+    const size_t moe_q_elems = split_r9700_
+        ? std::max<size_t>(moe_q_rows * E, static_cast<size_t>(kTreeMaxRows) * (cfg_.n_expert_used * 4096))
+        : (moe_q_rows * moe_q_cols);
+    d_x_q8_moe_      = static_cast<BlockQ8_1*>(AllocTracked(owned_allocs_, (moe_q_elems / 32) * sizeof(BlockQ8_1)));
+    d_x_pq8_moe_.i8  = static_cast<int8_t*>(AllocTracked(owned_allocs_, moe_q_elems));
+    d_x_pq8_moe_.sc  = alloc_f(moe_q_elems / 32);
+    if (!split_r9700_) {
+      d_bf16_w_moe_  = static_cast<uint16_t*>(AllocTracked(owned_allocs_, static_cast<size_t>(E) * E * sizeof(uint16_t)));
+      d_bf16_x_moe_  = static_cast<uint16_t*>(AllocTracked(owned_allocs_, B * E * sizeof(uint16_t)));
+    }
+  }
+  if (split_r9700_) {
+    d_split_pf_lat_bf16_ = static_cast<uint16_t*>(AllocTracked(owned_allocs_, B * cfg_.moe_latent_size * sizeof(uint16_t)));
+    d_pf_seq_            = static_cast<uint64_t*>(AllocTracked(owned_allocs_, sizeof(uint64_t), true));
+    if (pf_card_share_ > 0.0f) {
+      const char* why = !(opts_.moe_bf16 && cfg_.moe_latent_size == 768) ? "needs TOBU_NEMO_MOE_BF16=1"
+          : !split_pf_bf16_ ? "needs TOBU_NEMO_SPLIT_PF_BF16=1"
+          : split_hot_experts_gb_ <= 0.0 ? "needs a hot cache (TOBU_NEMO_SPLIT_HOT_EXPERTS_GB)"
+          : !(layers_.empty() || std::any_of(layers_.begin(), layers_.end(), [](const DevLayer& x) { return x.ffn_down_exps.pmx.col; })) ? "needs TOBU_NEMO_DOWN_COL=1"
+          : nullptr;
+      if (!why && !AllocPfCard(B)) why = "not enough memory on the card";
+      if (why) {
+        std::fprintf(stderr, "[nemo] TOBU_NEMO_SPLIT_PF_CARD is OFF: %s\n", why);
+        pf_card_share_ = 0.0f;
+      } else {
+        std::fprintf(stderr, "[nemo] TOBU_NEMO_SPLIT_PF_CARD: the card takes up to %.0f %% of the expert orders while a prompt is read (%zu MiB)\n",
+                     100.0 * pf_card_share_, pf_card_bytes_ >> 20);
+      }
+    }
+    // Scratch of the card for its hot experts (<8 MB).
+    // k_split_partition_routes indexes sorted_tok[g * 8 + c] with g < k_r9700 <= P_r (80) and c < kTreeMaxRows (8),
+    // so tile/sorted arrays need max_tiles * kTreeMaxRows = 640 int32s (not P_r = 80).
+    {
+      const size_t P_r = static_cast<size_t>(kTreeMaxRows) * cfg_.n_expert_used;
+      const size_t r_tiles_cap = P_r * static_cast<size_t>(kTreeMaxRows);
+      r9700_moe_sc_.exp_cnt        = static_cast<int32_t*>(AllocTracked(owned_allocs_, cfg_.n_expert * sizeof(int32_t)));
+      r9700_moe_sc_.exp_off        = static_cast<int32_t*>(AllocTracked(owned_allocs_, cfg_.n_expert * sizeof(int32_t)));
+      r9700_moe_sc_.exp_cur        = static_cast<int32_t*>(AllocTracked(owned_allocs_, cfg_.n_expert * sizeof(int32_t)));
+      r9700_moe_sc_.tile_exp       = static_cast<int32_t*>(AllocTracked(owned_allocs_, r_tiles_cap * sizeof(int32_t)));
+      r9700_moe_sc_.tile_off       = static_cast<int32_t*>(AllocTracked(owned_allocs_, r_tiles_cap * sizeof(int32_t)));
+      r9700_moe_sc_.tile_cnt       = static_cast<int32_t*>(AllocTracked(owned_allocs_, r_tiles_cap * sizeof(int32_t)));
+      r9700_moe_sc_.total_tiles    = static_cast<int32_t*>(AllocTracked(owned_allocs_, sizeof(int32_t)));
+      r9700_moe_sc_.unsort_pos     = static_cast<int32_t*>(AllocTracked(owned_allocs_, P_r * sizeof(int32_t)));
+      r9700_moe_sc_.sorted_tok     = static_cast<int32_t*>(AllocTracked(owned_allocs_, r_tiles_cap * sizeof(int32_t)));
+      r9700_moe_sc_.sorted_lat_out = alloc_f(P_r * cfg_.moe_latent_size);
+      d_r9700_moe_h_               = alloc_f(P_r * 4096);
+      d_r9700_pq8_.i8              = static_cast<int8_t*>(AllocTracked(owned_allocs_, P_r * 4096));
+      d_r9700_pq8_.sc              = alloc_f(P_r * (4096 / 32));
+      d_pair_on_r9700_             = static_cast<uint8_t*>(AllocTracked(owned_allocs_, P_r));
+      d_igpu_exp_ids_              = static_cast<int32_t*>(AllocTracked(owned_allocs_, P_r * sizeof(int32_t)));
+    }
+    if (!split_route_save_path_.empty()) {
+      d_route_counts_ = static_cast<uint32_t*>(AllocTracked(owned_allocs_, 40ULL * cfg_.n_expert * sizeof(uint32_t), true));
+    }
   }
 
-  // Grouped-Expert Planar MXFP4 iu8 WMMA MoE scratch
+  // Grouped-Expert Planar MXFP4 iu8 WMMA MoE scratch (on iGPU dev_expert_ when split_r9700_ is active!)
+  if (split_r9700_) {
+    HIP_CHECK(hipSetDevice(dev_expert_));
+  }
+  auto& moe_allocs = split_r9700_ ? expert_allocs_ : owned_allocs_;
+  auto alloc_moe_f = [&](size_t n) -> float* {
+    return static_cast<float*>(AllocTracked(moe_allocs, n * sizeof(float)));
+  };
   const size_t P_max = B * cfg_.n_expert_used;
   const size_t T_max = (P_max + 31) / 32 + cfg_.n_expert;
-  moe_sc_.exp_cnt        = static_cast<int32_t*>(AllocTracked(owned_allocs_, cfg_.n_expert * sizeof(int32_t)));
-  moe_sc_.exp_off        = static_cast<int32_t*>(AllocTracked(owned_allocs_, cfg_.n_expert * sizeof(int32_t)));
-  moe_sc_.exp_cur        = static_cast<int32_t*>(AllocTracked(owned_allocs_, cfg_.n_expert * sizeof(int32_t)));
-  moe_sc_.tile_exp       = static_cast<int32_t*>(AllocTracked(owned_allocs_, T_max * sizeof(int32_t)));
-  moe_sc_.tile_off       = static_cast<int32_t*>(AllocTracked(owned_allocs_, T_max * sizeof(int32_t)));
-  moe_sc_.tile_cnt       = static_cast<int32_t*>(AllocTracked(owned_allocs_, T_max * sizeof(int32_t)));
-  moe_sc_.total_tiles    = static_cast<int32_t*>(AllocTracked(owned_allocs_, sizeof(int32_t)));
-  moe_sc_.unsort_pos     = static_cast<int32_t*>(AllocTracked(owned_allocs_, P_max * sizeof(int32_t)));
-  moe_sc_.sorted_tok     = static_cast<int32_t*>(AllocTracked(owned_allocs_, P_max * sizeof(int32_t)));
-  moe_sc_.sorted_lat_q8  = static_cast<BlockQ8_1*>(AllocTracked(owned_allocs_, P_max * (cfg_.moe_latent_size / 32) * sizeof(BlockQ8_1)));
+  const size_t sorted_tok_cap = std::max<size_t>(P_max, static_cast<size_t>(kTreeMaxRows) * cfg_.n_expert_used * static_cast<size_t>(kTreeMaxRows));
+  moe_sc_.exp_cnt        = static_cast<int32_t*>(AllocTracked(moe_allocs, cfg_.n_expert * sizeof(int32_t)));
+  moe_sc_.exp_off        = static_cast<int32_t*>(AllocTracked(moe_allocs, cfg_.n_expert * sizeof(int32_t)));
+  moe_sc_.exp_cur        = static_cast<int32_t*>(AllocTracked(moe_allocs, cfg_.n_expert * sizeof(int32_t)));
+  moe_sc_.tile_exp       = static_cast<int32_t*>(AllocTracked(moe_allocs, T_max * sizeof(int32_t)));
+  moe_sc_.tile_off       = static_cast<int32_t*>(AllocTracked(moe_allocs, T_max * sizeof(int32_t)));
+  moe_sc_.tile_cnt       = static_cast<int32_t*>(AllocTracked(moe_allocs, T_max * sizeof(int32_t)));
+  moe_sc_.total_tiles    = static_cast<int32_t*>(AllocTracked(moe_allocs, sizeof(int32_t)));
+  moe_sc_.unsort_pos     = static_cast<int32_t*>(AllocTracked(moe_allocs, P_max * sizeof(int32_t)));
+  moe_sc_.sorted_tok     = static_cast<int32_t*>(AllocTracked(moe_allocs, sorted_tok_cap * sizeof(int32_t)));
+  moe_sc_.sorted_lat_q8  = static_cast<BlockQ8_1*>(AllocTracked(moe_allocs, P_max * (cfg_.moe_latent_size / 32) * sizeof(BlockQ8_1)));
   if (opts_.moe_bf16) {
-    moe_sc_.sorted_lat_bf16 = static_cast<uint16_t*>(AllocTracked(owned_allocs_, P_max * cfg_.moe_latent_size * sizeof(uint16_t)));
-    moe_sc_.sorted_h_bf16   = static_cast<uint16_t*>(AllocTracked(owned_allocs_, P_max * 4096 * sizeof(uint16_t)));
+    moe_sc_.sorted_lat_bf16 = static_cast<uint16_t*>(AllocTracked(moe_allocs, P_max * cfg_.moe_latent_size * sizeof(uint16_t)));
+    moe_sc_.sorted_h_bf16   = static_cast<uint16_t*>(AllocTracked(moe_allocs, P_max * 4096 * sizeof(uint16_t)));
   } else {
-    moe_sc_.sorted_lat_pq8.i8 = static_cast<int8_t*>(AllocTracked(owned_allocs_, P_max * cfg_.moe_latent_size));
-    moe_sc_.sorted_lat_pq8.sc = alloc_f(P_max * (cfg_.moe_latent_size / 32));
-    moe_sc_.sorted_h_pq8.i8   = static_cast<int8_t*>(AllocTracked(owned_allocs_, P_max * 4096));
-    moe_sc_.sorted_h_pq8.sc   = alloc_f(P_max * (4096 / 32));
+    moe_sc_.sorted_lat_pq8.i8 = static_cast<int8_t*>(AllocTracked(moe_allocs, P_max * cfg_.moe_latent_size));
+    moe_sc_.sorted_lat_pq8.sc = alloc_moe_f(P_max * (cfg_.moe_latent_size / 32));
+    moe_sc_.sorted_h_pq8.i8   = static_cast<int8_t*>(AllocTracked(moe_allocs, P_max * 4096));
+    moe_sc_.sorted_h_pq8.sc   = alloc_moe_f(P_max * (4096 / 32));
   }
-  moe_sc_.sorted_lat_out = alloc_f(P_max * cfg_.moe_latent_size);
+  moe_sc_.sorted_lat_out = alloc_moe_f(P_max * cfg_.moe_latent_size);
+  if (split_r9700_) {
+    d_expert_moe_h_  = alloc_moe_f(static_cast<size_t>(kTreeMaxRows) * cfg_.n_expert_used * 4096);
+    const size_t epq = std::max<size_t>(B * cfg_.moe_latent_size, static_cast<size_t>(kTreeMaxRows) * cfg_.n_expert_used * 4096);
+    d_expert_pq8_.i8 = static_cast<int8_t*>(AllocTracked(moe_allocs, epq));
+    d_expert_pq8_.sc = alloc_moe_f(epq / 32);
+    d_expert_lat_    = alloc_moe_f(B * cfg_.moe_latent_size);
+    d_expert_ids_    = static_cast<int32_t*>(AllocTracked(moe_allocs, B * cfg_.n_expert_used * sizeof(int32_t)));
+    d_expert_w_      = alloc_moe_f(B * cfg_.n_expert_used);
+    HIP_CHECK(hipHostMalloc(reinterpret_cast<void**>(&h_split_pf_lat_), B * cfg_.moe_latent_size * sizeof(float), hipHostMallocDefault));
+    HIP_CHECK(hipHostMalloc(reinterpret_cast<void**>(&h_split_pf_ids_), B * cfg_.n_expert_used * sizeof(int32_t), hipHostMallocDefault));
+    HIP_CHECK(hipHostMalloc(reinterpret_cast<void**>(&h_split_pf_w_),   B * cfg_.n_expert_used * sizeof(float), hipHostMallocDefault));
+    // Coherent mapped host buffers for reading prompts: the iGPU works in them directly
+    auto& sb = split_pf_buf_;
+    HIP_CHECK(hipHostMalloc(reinterpret_cast<void**>(&sb.h_lat_f32),  B * cfg_.moe_latent_size * sizeof(float),    hipHostMallocMapped | hipHostMallocCoherent));
+    HIP_CHECK(hipHostMalloc(reinterpret_cast<void**>(&sb.h_lat_bf16), B * cfg_.moe_latent_size * sizeof(uint16_t), hipHostMallocMapped | hipHostMallocCoherent));
+    HIP_CHECK(hipHostMalloc(reinterpret_cast<void**>(&sb.h_ids),      B * cfg_.n_expert_used   * sizeof(int32_t),  hipHostMallocMapped | hipHostMallocCoherent));
+    HIP_CHECK(hipHostMalloc(reinterpret_cast<void**>(&sb.h_w),        B * cfg_.n_expert_used   * sizeof(float),    hipHostMallocMapped | hipHostMallocCoherent));
+    HIP_CHECK(hipHostGetDevicePointer(reinterpret_cast<void**>(&sb.d_igpu_lat_f32),  sb.h_lat_f32,  0));
+    HIP_CHECK(hipHostGetDevicePointer(reinterpret_cast<void**>(&sb.d_igpu_lat_bf16), sb.h_lat_bf16, 0));
+    HIP_CHECK(hipHostGetDevicePointer(reinterpret_cast<void**>(&sb.d_igpu_ids),      sb.h_ids,      0));
+    HIP_CHECK(hipHostGetDevicePointer(reinterpret_cast<void**>(&sb.d_igpu_w),        sb.h_w,        0));
+    HIP_CHECK(hipSetDevice(dev_dense_));
+  }
 
-  if (!d_logits_ || !d_bf16_w_ || !d_x_q8_ || !dsa_sc_.scores || !dsa_sc_.keep_ids[1] || !d_mqa_splitk_ || !moe_sc_.sorted_lat_out) {
+  if (!d_logits_ || !d_bf16_w_ || !d_x_q8_ || !dsa_sc_.scores || !dsa_sc_.keep_ids[1] ||
+      !dsa_sc_.split_hist || !dsa_sc_.split_cnt || !dsa_sc_.split_state ||
+      !d_mqa_splitk_ || !moe_sc_.sorted_lat_out) {
     if (err) *err = "OOM allocating activation scratch";
     return false;
   }
 
   if (!opts_.mmproj_path.empty()) {
     if (!vision_.Load(opts_.mmproj_path, stream_, blas_, err)) {
+      Unload();
+      return false;
+    }
+  }
+
+
+  if (split_r9700_ && split_hot_experts_gb_ > 0.0) {
+    if (!BuildHotExpertCache(err)) {
       Unload();
       return false;
     }
@@ -917,6 +1238,19 @@ bool NemoEngine::Load(const std::string& gguf_path, const EngineOptions& opts, s
                opts_.num_slots, opts_.max_context, kv_pool_tokens_, kv_total_pages_, kKvPageSize,
                kv_bytes_per_tok,
                static_cast<double>(static_cast<size_t>(kv_pool_tokens_) * kv_bytes_per_tok) / (1024.0 * 1024.0 * 1024.0));
+  if (split_r9700_) {
+    size_t r_free = 0, r_tot = 0;
+    (void)hipMemGetInfo(&r_free, &r_tot);
+    std::fprintf(stderr,
+                 "[tobu-nemochonk] SPLIT_R9700 ACTIVE: dense/KV/GDP on dev %d (%.2f GiB weights, %.2f GiB free / %.2f GiB VRAM) + MXFP4 routed experts on dev %d (%.2f GiB weights), pf_bf16=%d, pf_i2r_bf16=%d, pf_ov=%d, hot=%d/layer (%.2f GiB, dyn_lb=%d, exact_red=%d)\n",
+                 dev_dense_, static_cast<double>(weight_bytes_gpu_) / (1024.0 * 1024.0 * 1024.0),
+                 static_cast<double>(r_free) / (1024.0 * 1024.0 * 1024.0),
+                 static_cast<double>(r_tot)  / (1024.0 * 1024.0 * 1024.0),
+                 dev_expert_, static_cast<double>(weight_bytes_expert_) / (1024.0 * 1024.0 * 1024.0),
+                 split_pf_bf16_ ? 1 : 0, split_pf_i2r_bf16_ ? 1 : 0, split_pf_overlap_ ? 1 : 0,
+                 hot_experts_per_layer_, static_cast<double>(hot_cache_bytes_) / (1024.0 * 1024.0 * 1024.0),
+                 split_dynamic_lb_ ? 1 : 0, split_exact_reduce_ ? 1 : 0);
+  }
   return true;
 }
 
@@ -949,11 +1283,11 @@ void NemoEngine::LoadActiveSlotMeta(int sid) {
   has_cached_sampled_ = sl.has_cached_sampled;
   cached_sampled_tok_ = sl.cached_sampled_tok;
   rng_ = sl.rng;
-  UpdateCompactDraftCtx();
 }
 
 void NemoEngine::UpdateCompactDraftCtx() {
   compact_ctx_count_ = 0;
+  compact_ctx_slot_ = active_slot_;
   if (compact_draft_rows_ <= 0 || compact_draft_q4_.w == nullptr || d_compact_id_map_ == nullptr) {
     compact_use_for_slot_ = false;
     return;
@@ -1105,6 +1439,7 @@ void NemoEngine::Reset() {
   draft_prior_dev_ = nullptr;
   last_lm_head_used_screen_ = false;
   compact_ctx_count_ = 0;
+  compact_ctx_slot_ = -1;
   compact_use_for_slot_ = (compact_draft_rows_ > 0);
   if (active_slot_ >= 0 && active_slot_ < static_cast<int>(slots_.size())) {
     slots_[active_slot_].lookup.Clear();
@@ -1202,7 +1537,7 @@ void NemoEngine::RunLmHead(const float* h_f32, const BlockQ8_1* h_q8, const Plan
     LaunchLmHeadCauchyScreen(output_.pq8, output_draft_q4_.piq4, pq, head_sc_,
                              out_logits, static_cast<int>(cfg_.n_vocab), n_tokens,
                              static_cast<int>(cfg_.n_embd), screen_margin, stream_,
-                             head_ran_pick_);
+                             head_ran_pick_, head_ran_pick_ ? &head_margins_ : nullptr);
     last_lm_head_used_screen_ = true;
     return;
   }
@@ -1422,32 +1757,65 @@ void NemoEngine::RunGdpBlock(const DevLayer& l, const float* x, const BlockQ8_1*
     {
       ProfScope ps(this, ProfPhase::GDP_STEP);
       if (batch != nullptr) {
-        const size_t q_str = static_cast<size_t>(cfg_.ssm_n_group) * cfg_.ssm_state_size;
-        const size_t k_str = q_str * cfg_.ssm_householder;
-        const size_t v_str = static_cast<size_t>(cfg_.ssm_inner_size) * cfg_.ssm_householder;
-        const size_t g_str = cfg_.ssm_inner_size;
-        const size_t a_str = cfg_.ssm_n_group;
-        const size_t b_str = static_cast<size_t>(cfg_.ssm_n_group) * cfg_.ssm_householder;
-        const GdpBankMap canon_map{};
-        const TreeFork no_fork{};
-        for (int bi = 0; bi < batch->count; ++bi) {
-          PlanarActQ8 row_pq8{
-              d_x_pq8_.i8 + static_cast<size_t>(bi) * g_str,
-              d_x_pq8_.sc + static_cast<size_t>(bi) * (g_str / 32)};
-          LaunchGdpFusedDecode(d_q_ + bi * q_str, d_k_ + bi * k_str, d_v_ + bi * v_str,
-                               d_gate_ + bi * g_str, d_alpha_ + bi * a_str, d_beta_ + bi * b_str,
-                               static_cast<const float*>(l.ssm_conv1d.ptr),
-                               static_cast<const float*>(l.ssm_a.ptr),
-                               static_cast<const float*>(l.ssm_dt_b.ptr),
-                               static_cast<const float*>(l.ssm_norm.ptr),
-                               cfg_.ssm_decay_min, cfg_.rms_eps,
-                               batch->gdp_conv_base[bi], batch->gdp_state_base[bi],
-                               rb_conv_all_, rb_gdp_all_,
-                               l.gdp_idx, static_cast<int>(gdp_state_.size()),
-                               canon_map, no_fork, false,
-                               wo_uses_pq8 ? nullptr : (d_buf_a_ + bi * g_str),
-                               wo_uses_pq8 ? &row_pq8 : nullptr,
-                               1, cfg_.ssm_n_group, stream_);
+        if (batch->all_single) {
+          BatchGdpArgs bargs{};
+          bargs.count = batch->count;
+          for (int bi = 0; bi < batch->count; ++bi) {
+            bargs.conv_base[bi]  = batch->gdp_conv_base[bi];
+            bargs.state_base[bi] = batch->gdp_state_base[bi];
+          }
+          LaunchGdpFusedDecodeBatched(d_q_, d_k_, d_v_, d_gate_, d_alpha_, d_beta_,
+                                      static_cast<const float*>(l.ssm_conv1d.ptr),
+                                      static_cast<const float*>(l.ssm_a.ptr),
+                                      static_cast<const float*>(l.ssm_dt_b.ptr),
+                                      static_cast<const float*>(l.ssm_norm.ptr),
+                                      cfg_.ssm_decay_min, cfg_.rms_eps,
+                                      bargs, l.gdp_idx,
+                                      wo_uses_pq8 ? nullptr : d_buf_a_,
+                                      wo_uses_pq8 ? &d_x_pq8_ : nullptr,
+                                      cfg_.ssm_n_group, stream_);
+        } else {
+          const int gdp_cnt = static_cast<int>(gdp_state_.size());
+          const size_t q_str = l.wq.rows;
+          const size_t k_str = l.wk.rows;
+          const size_t v_str = l.wv.rows;
+          const size_t g_str = l.wg.rows;
+          const size_t a_str = l.ssm_alpha.rows;
+          const size_t b_str = l.ssm_beta.rows;
+          const size_t o_str = cfg_.ssm_inner_size;
+          const GdpBankMap canon_map{};
+          for (int bi = 0; bi < batch->count; ++bi) {
+            const int off = batch->row_offset[bi];
+            const int rc  = batch->row_count[bi];
+            const bool snaps = (rc > 1);
+            float* snap_mat_g = snaps
+                ? (rb_gdp_all_ + static_cast<size_t>(batch->snap_mat_off[bi]) * gdp_cnt * gdp_layer_elems_)
+                : rb_gdp_all_;
+            float* snap_conv_g = snaps
+                ? (rb_conv_all_ + static_cast<size_t>(batch->snap_conv_off[bi]) * gdp_cnt * cfg_.GdpChannels())
+                : rb_conv_all_;
+            PlanarActQ8 out_pq8_g{
+                d_x_pq8_.i8 + static_cast<size_t>(off) * o_str,
+                d_x_pq8_.sc + static_cast<size_t>(off) * (o_str / 32)};
+            LaunchGdpFusedDecode(d_q_ + static_cast<size_t>(off) * q_str,
+                                 d_k_ + static_cast<size_t>(off) * k_str,
+                                 d_v_ + static_cast<size_t>(off) * v_str,
+                                 d_gate_ + static_cast<size_t>(off) * g_str,
+                                 d_alpha_ + static_cast<size_t>(off) * a_str,
+                                 d_beta_ + static_cast<size_t>(off) * b_str,
+                                 static_cast<const float*>(l.ssm_conv1d.ptr),
+                                 static_cast<const float*>(l.ssm_a.ptr),
+                                 static_cast<const float*>(l.ssm_dt_b.ptr),
+                                 static_cast<const float*>(l.ssm_norm.ptr),
+                                 cfg_.ssm_decay_min, cfg_.rms_eps,
+                                 batch->gdp_conv_base[bi], batch->gdp_state_base[bi],
+                                 snap_conv_g, snap_mat_g,
+                                 l.gdp_idx, gdp_cnt,
+                                 canon_map, batch->fork[bi], snaps,
+                                 wo_uses_pq8 ? nullptr : (d_buf_a_ + static_cast<size_t>(off) * o_str),
+                                 wo_uses_pq8 ? &out_pq8_g : nullptr,
+                                 rc, cfg_.ssm_n_group, stream_);
+          }
         }
       } else {
         LaunchGdpFusedDecode(d_q_, d_k_, d_v_, d_gate_, d_alpha_, d_beta_,
@@ -1609,13 +1977,27 @@ void NemoEngine::RunMqaDsaBlock(const DevLayer& l, const float* x, const BlockQ8
                     d_idx_k_, n_tokens, cfg_.indexer_head_dim, cfg_.ln_eps, stream_);
 
     if (batch != nullptr) {
-      const size_t kv_str = cfg_.head_dim;
-      const size_t ix_str = cfg_.indexer_head_dim;
-      for (int bi = 0; bi < batch->count; ++bi) {
-        LaunchKvAppend(d_k_ + bi * kv_str, d_v_ + bi * kv_str, d_idx_k_ + bi * ix_str,
-                       kv_k_[l.attn_idx], kv_v_[l.attn_idx], idx_k_[l.attn_idx],
-                       1, batch->pos[bi], cfg_.head_dim, cfg_.indexer_head_dim, stream_,
-                       batch->page_table[bi]);
+      if (batch->all_single) {
+        BatchKvArgs kv_args{};
+        kv_args.count = batch->count;
+        for (int bi = 0; bi < batch->count; ++bi) {
+          kv_args.pos[bi]        = batch->pos[bi];
+          kv_args.page_table[bi] = batch->page_table[bi];
+        }
+        LaunchKvAppendBatched(d_k_, d_v_, d_idx_k_,
+                              kv_k_[l.attn_idx], kv_v_[l.attn_idx], idx_k_[l.attn_idx],
+                              kv_args, cfg_.head_dim, cfg_.indexer_head_dim, stream_);
+      } else {
+        for (int bi = 0; bi < batch->count; ++bi) {
+          const int off = batch->row_offset[bi];
+          const int rc  = batch->row_count[bi];
+          LaunchKvAppend(d_k_ + static_cast<size_t>(off) * cfg_.head_dim,
+                         d_v_ + static_cast<size_t>(off) * cfg_.head_dim,
+                         d_idx_k_ + static_cast<size_t>(off) * cfg_.indexer_head_dim,
+                         kv_k_[l.attn_idx], kv_v_[l.attn_idx], idx_k_[l.attn_idx],
+                         rc, batch->pos[bi], cfg_.head_dim, cfg_.indexer_head_dim, stream_,
+                         batch->page_table[bi]);
+        }
       }
     } else {
       LaunchKvAppend(d_k_, d_v_, d_idx_k_,
@@ -1626,45 +2008,103 @@ void NemoEngine::RunMqaDsaBlock(const DevLayer& l, const float* x, const BlockQ8
   }
 
   if (batch != nullptr) {
-    bool any_sparse = false;
-    for (int bi = 0; bi < batch->count; ++bi) {
-      if (batch->pos[bi] + 1 > static_cast<int>(cfg_.indexer_top_k)) {
-        any_sparse = true;
-        break;
+    if (batch->all_single) {
+      BatchKvArgs dsa_args{};
+      BatchMqaArgs mqa_args{};
+      dsa_args.count = batch->count;
+      mqa_args.count = batch->count;
+      bool any_sparse = false;
+      for (int bi = 0; bi < batch->count; ++bi) {
+        dsa_args.pos[bi]        = batch->pos[bi];
+        dsa_args.page_table[bi] = batch->page_table[bi];
+        mqa_args.pos[bi]        = batch->pos[bi];
+        mqa_args.page_table[bi] = batch->page_table[bi];
+        const bool sp = (batch->pos[bi] + 1 > static_cast<int>(cfg_.indexer_top_k));
+        mqa_args.use_topk[bi]   = sp ? 1u : 0u;
+        if (sp) any_sparse = true;
       }
-    }
-    if (any_sparse) {
-      ProfScope ps(this, ProfPhase::DSA_IDX_PROJ);
-      LaunchLayerNorm(x,
-                      static_cast<const float*>(l.idx_q_norm.ptr),
-                      static_cast<const float*>(l.idx_q_norm_b.ptr),
-                      d_buf_a_, n_tokens, cfg_.n_embd, cfg_.ln_eps, stream_);
-      RunLinear(l.idx_attn_q_b, d_buf_a_, nullptr, d_idx_q_, n_tokens);
-      RunLinear(l.idx_proj, x, nullptr, d_idx_w_, n_tokens, false, xpq);
-    }
-    const size_t q_str  = static_cast<size_t>(cfg_.n_head) * cfg_.head_dim;
-    const size_t iq_str = static_cast<size_t>(cfg_.indexer_n_head) * cfg_.indexer_head_dim;
-    const size_t iw_str = cfg_.indexer_n_head;
-    const float w_scale = 1.0f / std::sqrt(static_cast<float>(cfg_.indexer_n_head * cfg_.indexer_head_dim));
-    for (int bi = 0; bi < batch->count; ++bi) {
-      const int p = batch->pos[bi];
-      const int n_kv_b = p + 1;
-      const int32_t* topk_b = nullptr;
-      if (n_kv_b > static_cast<int>(cfg_.indexer_top_k)) {
-        ProfScope ps(this, ProfPhase::DSA_IDX_SCORE);
-        LaunchStreamingDsaTopK(d_idx_q_ + bi * iq_str, idx_k_[l.attn_idx], d_idx_w_ + bi * iw_str,
-                               dsa_sc_, d_idx_topk_, 1, p, n_kv_b, cfg_.indexer_top_k,
-                               cfg_.indexer_n_head, cfg_.indexer_head_dim, w_scale, stream_,
-                               TreeFork{}, batch->page_table[bi]);
-        topk_b = d_idx_topk_;
+      if (any_sparse) {
+        {
+          ProfScope ps(this, ProfPhase::DSA_IDX_PROJ);
+          LaunchLayerNorm(x,
+                          static_cast<const float*>(l.idx_q_norm.ptr),
+                          static_cast<const float*>(l.idx_q_norm_b.ptr),
+                          d_buf_a_, n_tokens, cfg_.n_embd, cfg_.ln_eps, stream_);
+          RunLinear(l.idx_attn_q_b, d_buf_a_, nullptr, d_idx_q_, n_tokens);
+          RunLinear(l.idx_proj, x, nullptr, d_idx_w_, n_tokens, false, xpq);
+        }
+        {
+          ProfScope ps(this, ProfPhase::DSA_IDX_SCORE);
+          const float w_scale = 1.0f / std::sqrt(static_cast<float>(cfg_.indexer_n_head * cfg_.indexer_head_dim));
+          LaunchStreamingDsaTopKBatched(d_idx_q_, idx_k_[l.attn_idx], d_idx_w_,
+                                        dsa_sc_, d_idx_topk_, dsa_args, cfg_.indexer_top_k,
+                                        cfg_.indexer_n_head, cfg_.indexer_head_dim, w_scale, stream_);
+        }
       }
       {
         ProfScope ps(this, ProfPhase::MQA_ATTN);
-        LaunchMqaAttention(d_q_ + bi * q_str, kv_k_[l.attn_idx], kv_v_[l.attn_idx], topk_b,
-                           d_buf_a_ + bi * q_str, d_mqa_splitk_,
-                           1, p, n_kv_b, cfg_.indexer_top_k,
-                           cfg_.n_head, cfg_.head_dim, stream_,
-                           TreeFork{}, batch->page_table[bi], kv_pool_tokens_);
+        LaunchMqaAttentionBatched(d_q_, kv_k_[l.attn_idx], kv_v_[l.attn_idx],
+                                  any_sparse ? d_idx_topk_ : nullptr, d_buf_a_, d_mqa_splitk_,
+                                  mqa_args, cfg_.indexer_top_k,
+                                  cfg_.n_head, cfg_.head_dim, stream_);
+      }
+    } else {
+      bool any_sparse = false;
+      for (int bi = 0; bi < batch->count; ++bi) {
+        if (batch->pos[bi] + batch->row_count[bi] > static_cast<int>(cfg_.indexer_top_k)) {
+          any_sparse = true;
+          break;
+        }
+      }
+      if (any_sparse) {
+        {
+          ProfScope ps(this, ProfPhase::DSA_IDX_PROJ);
+          LaunchLayerNorm(x,
+                          static_cast<const float*>(l.idx_q_norm.ptr),
+                          static_cast<const float*>(l.idx_q_norm_b.ptr),
+                          d_buf_a_, n_tokens, cfg_.n_embd, cfg_.ln_eps, stream_);
+          RunLinear(l.idx_attn_q_b, d_buf_a_, nullptr, d_idx_q_, n_tokens);
+          RunLinear(l.idx_proj, x, nullptr, d_idx_w_, n_tokens, false, xpq);
+        }
+        {
+          ProfScope ps(this, ProfPhase::DSA_IDX_SCORE);
+          const float w_scale = 1.0f / std::sqrt(static_cast<float>(cfg_.indexer_n_head * cfg_.indexer_head_dim));
+          const size_t iq_str = static_cast<size_t>(cfg_.indexer_n_head) * cfg_.indexer_head_dim;
+          const size_t iw_str = static_cast<size_t>(cfg_.indexer_n_head);
+          for (int bi = 0; bi < batch->count; ++bi) {
+            const int off = batch->row_offset[bi];
+            const int rc  = batch->row_count[bi];
+            const int n_kv_g = batch->pos[bi] + rc;
+            if (n_kv_g > static_cast<int>(cfg_.indexer_top_k)) {
+              LaunchStreamingDsaTopK(d_idx_q_ + static_cast<size_t>(off) * iq_str,
+                                     idx_k_[l.attn_idx],
+                                     d_idx_w_ + static_cast<size_t>(off) * iw_str,
+                                     dsa_sc_,
+                                     d_idx_topk_ + static_cast<size_t>(off) * cfg_.indexer_top_k,
+                                     rc, batch->pos[bi], n_kv_g, cfg_.indexer_top_k,
+                                     cfg_.indexer_n_head, cfg_.indexer_head_dim, w_scale, stream_,
+                                     batch->fork[bi], batch->page_table[bi]);
+            }
+          }
+        }
+      }
+      {
+        ProfScope ps(this, ProfPhase::MQA_ATTN);
+        const size_t q_str = static_cast<size_t>(cfg_.n_head) * cfg_.head_dim;
+        for (int bi = 0; bi < batch->count; ++bi) {
+          const int off = batch->row_offset[bi];
+          const int rc  = batch->row_count[bi];
+          const int n_kv_g = batch->pos[bi] + rc;
+          const int32_t* topk_g = (n_kv_g > static_cast<int>(cfg_.indexer_top_k))
+                                      ? (d_idx_topk_ + static_cast<size_t>(off) * cfg_.indexer_top_k)
+                                      : nullptr;
+          LaunchMqaAttention(d_q_ + static_cast<size_t>(off) * q_str,
+                             kv_k_[l.attn_idx], kv_v_[l.attn_idx], topk_g,
+                             d_buf_a_ + static_cast<size_t>(off) * q_str, d_mqa_splitk_,
+                             rc, batch->pos[bi], n_kv_g, cfg_.indexer_top_k,
+                             cfg_.n_head, cfg_.head_dim, stream_, batch->fork[bi],
+                             batch->page_table[bi], kv_pool_tokens_);
+        }
       }
     }
   } else {
@@ -1706,9 +2146,761 @@ void NemoEngine::RunMqaDsaBlock(const DevLayer& l, const float* x, const BlockQ8
   }
 }
 
+void NemoEngine::DumpRouteCounts() {
+  if (!d_route_counts_ || split_route_save_path_.empty()) return;
+  const size_t n_entries = 40ULL * cfg_.n_expert;
+  std::vector<uint32_t> counts(n_entries, 0);
+  (void)hipSetDevice(dev_dense_);
+  (void)hipStreamSynchronize(stream_);
+  if (hipMemcpy(counts.data(), d_route_counts_, n_entries * sizeof(uint32_t), hipMemcpyDeviceToHost) != hipSuccess) {
+    return;
+  }
+  std::ofstream ofs(split_route_save_path_, std::ios::binary | std::ios::trunc);
+  if (ofs) {
+    ofs.write(reinterpret_cast<const char*>(counts.data()), static_cast<std::streamsize>(n_entries * sizeof(uint32_t)));
+    ofs.close();
+  }
+  uint64_t total = 0, top133 = 0, top200 = 0;
+  for (int m = 0; m < 40; ++m) {
+    std::vector<uint32_t> row(counts.begin() + m * cfg_.n_expert, counts.begin() + (m + 1) * cfg_.n_expert);
+    std::sort(row.begin(), row.end(), std::greater<uint32_t>());
+    for (uint32_t e = 0; e < cfg_.n_expert; ++e) {
+      total += row[e];
+      if (e < 133) top133 += row[e];
+      if (e < 200) top200 += row[e];
+    }
+  }
+  std::fprintf(stderr,
+               "[SPLIT_ROUTES] Saved %s (%llu total expert activations; top-133=%.1f%%, top-200=%.1f%% coverage)\n",
+               split_route_save_path_.c_str(), static_cast<unsigned long long>(total),
+               total ? (100.0 * static_cast<double>(top133) / static_cast<double>(total)) : 0.0,
+               total ? (100.0 * static_cast<double>(top200) / static_cast<double>(total)) : 0.0);
+}
+
+void NemoEngine::FreeHotExpertCache() {
+  for (auto& l : layers_) {
+    l.hot_up_exps = PlanarMxfp4{};
+    l.hot_down_exps = PlanarMxfp4{};
+    l.d_hot_map = nullptr;
+    l.hot_count = 0;
+  }
+  if (!hot_allocs_.empty() || hot_pool_ != nullptr) {
+    (void)hipSetDevice(dev_dense_);
+    if (hot_pool_ != nullptr) {
+      for (void* p : hot_allocs_) {
+        if (p) (void)hipFreeAsync(p, stream_);
+      }
+      (void)hipStreamSynchronize(stream_);
+      (void)hipMemPoolTrimTo(hot_pool_, 0);
+      (void)hipMemPoolDestroy(hot_pool_);
+      hot_pool_ = nullptr;
+    } else {
+      for (void* p : hot_allocs_) {
+        if (p) (void)hipFree(p);
+      }
+    }
+    hot_allocs_.clear();
+    hipMemPool_t def_pool = nullptr;
+    if (hipDeviceGetDefaultMemPool(&def_pool, dev_dense_) == hipSuccess && def_pool != nullptr) {
+      (void)hipMemPoolTrimTo(def_pool, 0);
+    }
+  }
+  hot_cache_bytes_ = 0;
+  hot_experts_per_layer_ = 0;
+}
+
+SplitVramInfo NemoEngine::GetSplitVramInfo() const {
+  SplitVramInfo info{};
+  info.hot_bytes = hot_cache_bytes_;
+  info.hot_experts_per_layer = hot_experts_per_layer_;
+  info.target_gb = split_hot_experts_gb_;
+  info.split_enabled = split_r9700_;
+  size_t free_b = 0, total_b = 0;
+  (void)hipSetDevice(split_r9700_ ? dev_dense_ : opts_.device_id);
+  if (hipMemGetInfo(&free_b, &total_b) == hipSuccess) {
+    info.vram_free = free_b;
+    info.vram_total = total_b;
+  }
+  return info;
+}
+
+bool NemoEngine::BuildHotExpertCache(std::string* err) {
+  FreeHotExpertCache();
+  if (!split_r9700_ || split_hot_experts_gb_ <= 0.0) return true;
+
+  std::vector<uint32_t> moe_layers;
+  size_t per_exp_bytes = 0;
+  for (uint32_t il = 0; il < cfg_.n_layer; ++il) {
+    const auto& l = layers_[il];
+    if (!l.is_draft && l.has_moe && l.ffn_up_exps.pmx.w != nullptr && l.ffn_down_exps.pmx.w != nullptr) {
+      if (per_exp_bytes == 0) {
+        const size_t up_w  = 4096ULL * static_cast<size_t>(l.ffn_up_exps.pmx.stride);
+        const size_t up_sc = (4096ULL / 32ULL) * (static_cast<size_t>(cfg_.moe_latent_size) / 32ULL) * 32ULL;
+        const size_t dn_w  = static_cast<size_t>(cfg_.moe_latent_size) * static_cast<size_t>(l.ffn_down_exps.pmx.stride);
+        const size_t dn_sc = (static_cast<size_t>(cfg_.moe_latent_size) / 32ULL) * (4096ULL / 32ULL) * 32ULL;
+        per_exp_bytes = up_w + up_sc + dn_w + dn_sc;
+      }
+      moe_layers.push_back(il);
+    }
+  }
+  const int n_trunk_moe = static_cast<int>(moe_layers.size());
+  if (n_trunk_moe == 0 || per_exp_bytes == 0) return true;
+
+  (void)hipSetDevice(dev_dense_);
+  size_t free_b = 0, total_b = 0;
+  if (hipMemGetInfo(&free_b, &total_b) != hipSuccess) {
+    if (err) *err = "hipMemGetInfo failed in BuildHotExpertCache";
+    return false;
+  }
+  const size_t safety_b = 1024ULL * 1024ULL * 1024ULL;
+  const size_t req_b = static_cast<size_t>(split_hot_experts_gb_ * 1024.0 * 1024.0 * 1024.0);
+  const size_t avail_b = (free_b > safety_b) ? (free_b - safety_b) : 0;
+  const size_t budget_b = std::min(req_b, avail_b);
+  const size_t per_k_all_layers = per_exp_bytes * static_cast<size_t>(n_trunk_moe);
+  const int K = std::min<int>(static_cast<int>(cfg_.n_expert), static_cast<int>(budget_b / per_k_all_layers));
+  if (K <= 0) {
+    std::fprintf(stderr,
+                 "[SPLIT_HOT] Skipping hot-expert cache: requested=%.2f GiB, free=%.2f GiB\n",
+                 split_hot_experts_gb_, static_cast<double>(free_b) / (1024.0 * 1024.0 * 1024.0));
+    return true;
+  }
+
+  // Load real per-layer routing counts (supports both 40*512 indexed by il and legacy 36*512 indexed by il-4).
+  std::vector<uint32_t> route_stats;
+  int route_stats_layers = 0;
+  if (!split_route_file_path_.empty()) {
+    std::ifstream ifs(split_route_file_path_, std::ios::binary | std::ios::ate);
+    if (ifs) {
+      auto sz = static_cast<size_t>(ifs.tellg());
+      ifs.seekg(0, std::ios::beg);
+      if (sz == 40ULL * cfg_.n_expert * sizeof(uint32_t)) {
+        route_stats.resize(40ULL * cfg_.n_expert, 0);
+        ifs.read(reinterpret_cast<char*>(route_stats.data()), static_cast<std::streamsize>(sz));
+        route_stats_layers = 40;
+      } else if (sz == 36ULL * cfg_.n_expert * sizeof(uint32_t)) {
+        route_stats.resize(36ULL * cfg_.n_expert, 0);
+        ifs.read(reinterpret_cast<char*>(route_stats.data()), static_cast<std::streamsize>(sz));
+        route_stats_layers = 36;
+      }
+    }
+    if (route_stats_layers == 0) {
+      std::fprintf(stderr, "[SPLIT_HOT] %s: not readable or not 36 or 40 x %u counts; the router bias picks the hot experts instead\n",
+                   split_route_file_path_.c_str(), cfg_.n_expert);
+    }
+  }
+
+  // Compute blended per-layer expert scores: normalized route frequency + router-bias prior (fixes tie-breaking!).
+  std::vector<std::vector<double>> layer_scores(n_trunk_moe, std::vector<double>(cfg_.n_expert, 0.0));
+  std::vector<std::vector<int>> layer_orders(n_trunk_moe, std::vector<int>(cfg_.n_expert, 0));
+  for (int mi = 0; mi < n_trunk_moe; ++mi) {
+    const uint32_t il = moe_layers[mi];
+    const auto& l = layers_[il];
+    std::vector<float> bias(cfg_.n_expert, 0.0f);
+    if (l.ffn_exp_probs_b.ptr != nullptr) {
+      (void)hipMemcpy(bias.data(), l.ffn_exp_probs_b.ptr, cfg_.n_expert * sizeof(float), hipMemcpyDeviceToHost);
+    }
+    const uint32_t* cnts = nullptr;
+    if (route_stats_layers == 40 && il < 40) {
+      cnts = route_stats.data() + static_cast<size_t>(il) * cfg_.n_expert;
+    } else if (route_stats_layers == 36 && il >= 4 && il < 40) {
+      cnts = route_stats.data() + static_cast<size_t>(il - 4) * cfg_.n_expert;
+    }
+    uint64_t lsum = 0;
+    if (cnts) {
+      for (uint32_t e = 0; e < cfg_.n_expert; ++e) lsum += cnts[e];
+    }
+    for (uint32_t e = 0; e < cfg_.n_expert; ++e) {
+      double sig_b = 1.0 / (1.0 + std::exp(-static_cast<double>(bias[e])));
+      double freq = (cnts && lsum > 0) ? (static_cast<double>(cnts[e]) / static_cast<double>(lsum)) : 0.0;
+      layer_scores[mi][e] = (lsum > 0) ? (freq + 1e-3 * sig_b) : sig_b;
+      layer_orders[mi][e] = static_cast<int>(e);
+    }
+    std::stable_sort(layer_orders[mi].begin(), layer_orders[mi].end(), [&](int a, int b) {
+      return layer_scores[mi][a] > layer_scores[mi][b];
+    });
+  }
+
+
+  const auto& ref_l = layers_[moe_layers[0]];
+  const size_t up_w_e  = 4096ULL * static_cast<size_t>(ref_l.ffn_up_exps.pmx.stride);
+  const size_t up_sc_e = (4096ULL / 32ULL) * (static_cast<size_t>(cfg_.moe_latent_size) / 32ULL) * 32ULL;
+  const size_t dn_w_e  = static_cast<size_t>(cfg_.moe_latent_size) * static_cast<size_t>(ref_l.ffn_down_exps.pmx.stride);
+  const size_t dn_sc_e = (static_cast<size_t>(cfg_.moe_latent_size) / 32ULL) * (4096ULL / 32ULL) * 32ULL;
+
+  uint8_t* st_up_w  = nullptr;
+  uint8_t* st_up_sc = nullptr;
+  uint8_t* st_dn_w  = nullptr;
+  uint8_t* st_dn_sc = nullptr;
+  HIP_CHECK(hipHostMalloc(reinterpret_cast<void**>(&st_up_w),  static_cast<size_t>(K) * up_w_e,  hipHostMallocDefault));
+  HIP_CHECK(hipHostMalloc(reinterpret_cast<void**>(&st_up_sc), static_cast<size_t>(K) * up_sc_e, hipHostMallocDefault));
+  HIP_CHECK(hipHostMalloc(reinterpret_cast<void**>(&st_dn_w),  static_cast<size_t>(K) * dn_w_e,  hipHostMallocDefault));
+  HIP_CHECK(hipHostMalloc(reinterpret_cast<void**>(&st_dn_sc), static_cast<size_t>(K) * dn_sc_e, hipHostMallocDefault));
+
+  // A memory pool of its own for the hot experts: freeing them gives the memory back to the driver at once.
+  (void)hipSetDevice(dev_dense_);
+  hipMemPoolProps pool_props{};
+  pool_props.allocType = hipMemAllocationTypePinned;
+  pool_props.handleTypes = hipMemHandleTypeNone;
+  pool_props.location.type = hipMemLocationTypeDevice;
+  pool_props.location.id = dev_dense_;
+  if (hipMemPoolCreate(&hot_pool_, &pool_props) == hipSuccess && hot_pool_ != nullptr) {
+    uint64_t zero_thresh = 0;
+    (void)hipMemPoolSetAttribute(hot_pool_, hipMemPoolAttrReleaseThreshold, &zero_thresh);
+  } else {
+    hot_pool_ = nullptr;
+  }
+
+  auto alloc_hot = [&](size_t bytes) -> void* {
+    void* p = nullptr;
+    hipError_t rc = hot_pool_
+        ? hipMallocFromPoolAsync(&p, bytes, hot_pool_, stream_)
+        : hipMalloc(&p, bytes);
+    if (rc != hipSuccess || !p) return nullptr;
+    hot_allocs_.push_back(p);
+    return p;
+  };
+
+  auto t0 = std::chrono::steady_clock::now();
+  uint64_t cov_num = 0, cov_den = 0;
+  for (int mi = 0; mi < n_trunk_moe; ++mi) {
+    const uint32_t il = moe_layers[mi];
+    auto& l = layers_[il];
+    const int kl = K;
+    const auto& order = layer_orders[mi];
+
+    if (route_stats_layers > 0) {
+      const uint32_t* cnts = (route_stats_layers == 40 && il < 40)
+          ? (route_stats.data() + static_cast<size_t>(il) * cfg_.n_expert)
+          : ((il >= 4 && il < 40) ? (route_stats.data() + static_cast<size_t>(il - 4) * cfg_.n_expert) : nullptr);
+      if (cnts) {
+        for (uint32_t e = 0; e < cfg_.n_expert; ++e) {
+          cov_den += cnts[order[e]];
+          if (static_cast<int>(e) < kl) cov_num += cnts[order[e]];
+        }
+      }
+    }
+
+    std::vector<int16_t> h_map(cfg_.n_expert, static_cast<int16_t>(-1));
+    for (int c = 0; c < kl; ++c) h_map[order[c]] = static_cast<int16_t>(c);
+
+    (void)hipSetDevice(dev_expert_);
+    for (int c = 0; c < kl; ++c) {
+      const size_t e = static_cast<size_t>(order[c]);
+      (void)hipMemcpyAsync(st_up_w  + static_cast<size_t>(c) * up_w_e,  l.ffn_up_exps.pmx.w    + e * up_w_e,  up_w_e,  hipMemcpyDeviceToHost, expert_stream_);
+      (void)hipMemcpyAsync(st_up_sc + static_cast<size_t>(c) * up_sc_e, l.ffn_up_exps.pmx.sc   + e * up_sc_e, up_sc_e, hipMemcpyDeviceToHost, expert_stream_);
+      (void)hipMemcpyAsync(st_dn_w  + static_cast<size_t>(c) * dn_w_e,  l.ffn_down_exps.pmx.w  + e * dn_w_e,  dn_w_e,  hipMemcpyDeviceToHost, expert_stream_);
+      (void)hipMemcpyAsync(st_dn_sc + static_cast<size_t>(c) * dn_sc_e, l.ffn_down_exps.pmx.sc + e * dn_sc_e, dn_sc_e, hipMemcpyDeviceToHost, expert_stream_);
+    }
+    (void)hipStreamSynchronize(expert_stream_);
+
+    (void)hipSetDevice(dev_dense_);
+    void* d_uw  = alloc_hot(static_cast<size_t>(kl) * up_w_e);
+    void* d_usc = alloc_hot(static_cast<size_t>(kl) * up_sc_e);
+    void* d_dw  = alloc_hot(static_cast<size_t>(kl) * dn_w_e);
+    void* d_dsc = alloc_hot(static_cast<size_t>(kl) * dn_sc_e);
+    auto* d_hm  = static_cast<int16_t*>(alloc_hot(cfg_.n_expert * sizeof(int16_t)));
+    if (hot_pool_) (void)hipStreamSynchronize(stream_);
+    if (!d_uw || !d_usc || !d_dw || !d_dsc || !d_hm) {
+      (void)hipHostFree(st_up_w); (void)hipHostFree(st_up_sc);
+      (void)hipHostFree(st_dn_w); (void)hipHostFree(st_dn_sc);
+      FreeHotExpertCache();
+      if (err) *err = "OOM allocating R9700 hot-expert cache at layer " + std::to_string(il);
+      return false;
+    }
+    if (hipMemcpy(d_uw,  st_up_w,  static_cast<size_t>(kl) * up_w_e,  hipMemcpyHostToDevice) != hipSuccess ||
+        hipMemcpy(d_usc, st_up_sc, static_cast<size_t>(kl) * up_sc_e, hipMemcpyHostToDevice) != hipSuccess ||
+        hipMemcpy(d_dw,  st_dn_w,  static_cast<size_t>(kl) * dn_w_e,  hipMemcpyHostToDevice) != hipSuccess ||
+        hipMemcpy(d_dsc, st_dn_sc, static_cast<size_t>(kl) * dn_sc_e, hipMemcpyHostToDevice) != hipSuccess ||
+        hipMemcpy(d_hm,  h_map.data(), cfg_.n_expert * sizeof(int16_t), hipMemcpyHostToDevice) != hipSuccess) {
+      (void)hipHostFree(st_up_w); (void)hipHostFree(st_up_sc);
+      (void)hipHostFree(st_dn_w); (void)hipHostFree(st_dn_sc);
+      FreeHotExpertCache();
+      if (err) *err = "hipMemcpy failed uploading R9700 hot-expert cache";
+      return false;
+    }
+    l.hot_up_exps   = PlanarMxfp4{static_cast<uint8_t*>(d_uw), static_cast<uint8_t*>(d_usc), l.ffn_up_exps.pmx.stride};
+    l.hot_down_exps = PlanarMxfp4{static_cast<uint8_t*>(d_dw), static_cast<uint8_t*>(d_dsc), l.ffn_down_exps.pmx.stride, l.ffn_down_exps.pmx.col};
+    l.d_hot_map     = d_hm;
+    l.hot_count     = kl;
+    hot_cache_bytes_ += static_cast<size_t>(kl) * per_exp_bytes + cfg_.n_expert * sizeof(int16_t);
+  }
+
+  (void)hipHostFree(st_up_w);
+  (void)hipHostFree(st_up_sc);
+  (void)hipHostFree(st_dn_w);
+  (void)hipHostFree(st_dn_sc);
+  hot_experts_per_layer_ = K;
+
+  double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  size_t free_after = 0, total_after = 0;
+  (void)hipMemGetInfo(&free_after, &total_after);
+  std::fprintf(stderr,
+               "[SPLIT_HOT] Cached %d/%u hot experts/layer (across %d layers) = %.2f GiB (req=%.2f GiB, source=%s%s, free_after=%.2f GiB, %.2fs)\n",
+               K, cfg_.n_expert, n_trunk_moe,
+               static_cast<double>(hot_cache_bytes_) / (1024.0 * 1024.0 * 1024.0),
+               split_hot_experts_gb_,
+               (route_stats_layers > 0) ? split_route_file_path_.c_str() : "router_bias",
+               (route_stats_layers > 0 && cov_den > 0)
+                   ? (std::string(", route_cov=") + std::to_string(static_cast<int>(1000.0 * cov_num / cov_den) / 10.0) + "%").c_str()
+                   : "",
+               static_cast<double>(free_after) / (1024.0 * 1024.0 * 1024.0),
+               elapsed_s);
+  return true;
+}
+
+void NemoEngine::DumpSplitProf() {
+  if (split_prof_host_ && split_prof_count_ > 0) {
+    const uint32_t cnt = std::min<uint32_t>(split_prof_count_, kSplitProfCap);
+    struct Acc {
+      uint64_t n{0};
+      double r2i{0}, dense{0}, r_idle{0}, i2r{0}, i_idle{0}, i_moe{0};
+      double r_exps{0}, i_exps{0};
+    };
+    Acc by_nt[kTreeMaxRows + 1]{};
+    for (uint32_t idx = 0; idx < cnt; ++idx) {
+      const auto& r = split_prof_host_[idx];
+      if (r.n_tokens < 1 || r.n_tokens > kTreeMaxRows) continue;
+      if (r.r_send_end < r.r_send_beg || r.r_wait_beg < r.r_send_end ||
+          r.r_wait_end < r.r_wait_beg || r.r_recv_end < r.r_wait_end) continue;
+      auto& a = by_nt[r.n_tokens];
+      a.n++;
+      a.r2i    += static_cast<double>(r.r_send_end - r.r_send_beg) * 0.01;  // 100 MHz -> us
+      a.dense  += static_cast<double>(r.r_wait_beg - r.r_send_end) * 0.01;
+      a.r_idle += static_cast<double>(r.r_wait_end - r.r_wait_beg) * 0.01;
+      a.i2r    += static_cast<double>(r.r_recv_end - r.r_wait_end) * 0.01;
+      a.r_exps += static_cast<double>(r.r9700_exps);
+      a.i_exps += static_cast<double>(r.igpu_exps);
+      if (r.i_wait_end >= r.i_wait_beg && r.i_sig_end >= r.i_wait_end) {
+        a.i_idle += static_cast<double>(r.i_wait_end - r.i_wait_beg) * 0.01;
+        a.i_moe  += static_cast<double>(r.i_sig_end - r.i_wait_end) * 0.01;
+      }
+    }
+    std::fprintf(stderr, "[SPLIT_PROF] Hardware RTC (100 MHz wall_clock64) per-layer breakdown (%u records):\n", cnt);
+    std::fprintf(stderr, "[SPLIT_PROF]  nt | samples | R2I_us | R9700_work | R9700_idle | I2R_us | iGPU_idle | iGPU_MoE | r_exp | i_exp | 28L_R9700_idle_ms | 28L_iGPU_MoE_ms\n");
+    for (int nt = 1; nt <= kTreeMaxRows; ++nt) {
+      const auto& a = by_nt[nt];
+      if (a.n == 0) continue;
+      const double d = static_cast<double>(a.n);
+      std::fprintf(stderr,
+                   "[SPLIT_PROF]  %2d | %7llu | %6.1f | %10.1f | %10.1f | %6.1f | %9.1f | %8.1f | %5.1f | %5.1f | %17.2f | %15.2f\n",
+                   nt, static_cast<unsigned long long>(a.n),
+                   a.r2i / d, a.dense / d, a.r_idle / d, a.i2r / d,
+                   a.i_idle / d, a.i_moe / d,
+                   a.r_exps / d, a.i_exps / d,
+                   (a.r_idle / d) * 28.0 / 1000.0,
+                   (a.i_moe / d) * 28.0 / 1000.0);
+    }
+  }
+  if (pf_prof_layers_ > 0) {
+    const double d = static_cast<double>(pf_prof_layers_);
+    std::fprintf(stderr,
+                 "[SPLIT_PROF_PF] %llu MoE prefill layers: avg D2H=%.2f ms, avg iGPU+H2D=%.2f ms, total_D2H=%.1f ms, total_iGPU+H2D=%.1f ms\n",
+                 static_cast<unsigned long long>(pf_prof_layers_),
+                 pf_prof_d2h_ms_ / d, pf_prof_igpu_ms_ / d,
+                 pf_prof_d2h_ms_, pf_prof_igpu_ms_);
+  }
+}
+
+uint64_t NemoEngine::SplitMoeEnqueueSend(uint32_t il, const DevLayer& l, const float* routed,
+                                         const BlockQ8_1* routed_q8,
+                                         const PlanarActQ8* routed_pq8,
+                                         int n_tokens, bool use_hot, hipStream_t s) {
+  RunLinearOn(s, blas_, d_x_q8_moe_, d_x_pq8_moe_, nullptr, nullptr,
+              l.ffn_gate_inp, routed, routed_q8, routed_pq8, d_router_logits_, n_tokens);
+  LaunchMoeRouteTopK(d_router_logits_,
+                     static_cast<const float*>(l.ffn_exp_probs_b.ptr),
+                     cfg_.router_bias_on_logits, cfg_.expert_weights_scale, cfg_.expert_weights_norm,
+                     d_exp_ids_, d_exp_w_,
+                     n_tokens, cfg_.n_expert, cfg_.n_expert_used, s);
+  if (d_route_counts_ && !l.is_draft && il < 40) {
+    LaunchRecordRouteCounts(d_exp_ids_, d_route_counts_ + static_cast<size_t>(il) * cfg_.n_expert,
+                            n_tokens * cfg_.n_expert_used, s);
+  }
+  RunLinearOn(s, blas_, d_x_q8_moe_, d_x_pq8_moe_, nullptr, nullptr,
+              l.ffn_latent_down, routed, routed_q8, routed_pq8, d_lat_, n_tokens);
+  LaunchQuantizePlanarQ8(d_lat_, d_x_pq8_moe_, n_tokens, cfg_.moe_latent_size, s);
+  const uint64_t seq = ++split_seq_;
+  SplitProfRec* prof_d = nullptr;
+  if (split_prof_ && seq >= 1 && seq <= static_cast<uint64_t>(kSplitProfCap)) {
+    const uint32_t pidx = static_cast<uint32_t>(seq - 1);
+    split_prof_host_[pidx].n_tokens = static_cast<uint32_t>(n_tokens);
+    split_prof_host_[pidx].layer_id = il;
+    split_prof_host_[pidx].r9700_exps = 0;
+    split_prof_host_[pidx].igpu_exps = 0;
+    split_prof_count_ = pidx + 1;
+    prof_d = split_prof_dense_ + pidx;
+  }
+  const int32_t* ids_to_send = d_exp_ids_;
+  if (use_hot && l.hot_count > 0 && l.d_hot_map != nullptr) {
+    // Hardware-fitted RTC curve: R9700 dense window scales with n_tokens + MQA/DSA sparse context!
+    static constexpr float kDenseUs[9] = {0.0f, 245.0f, 255.0f, 270.0f, 285.0f, 310.0f, 340.0f, 370.0f, 400.0f};
+    const int nt_c = std::max(1, std::min(8, n_tokens));
+    float t_dense = kDenseUs[nt_c];
+    if (!l.is_recr) t_dense += 20.0f + (pos_ > 2048 ? 55.0f : 0.0f);
+    LaunchSplitPartitionRoutes(d_exp_ids_, l.d_hot_map, r9700_moe_sc_,
+                               d_pair_on_r9700_, d_igpu_exp_ids_,
+                               n_tokens, cfg_.n_expert_used, cfg_.n_expert,
+                               split_dynamic_lb_, split_exact_reduce_,
+                               std::max(0.0f, t_dense - lb_dense_sub_us_), 6.9f, lb_igpu_exp_us_, 12.0f,
+                               prof_d, s);
+    ids_to_send = d_igpu_exp_ids_;
+  }
+  SplitMoeSlot* slot_d = split_slots_dense_ + (seq & (kSplitRingSlots - 1));
+  LaunchSplitSendMoeInput(d_x_pq8_moe_, ids_to_send, d_exp_w_,
+                          slot_d, split_flags_dense_ + 0, seq,
+                          n_tokens, cfg_.n_expert_used, cfg_.moe_latent_size,
+                          prof_d, s);
+  return seq;
+}
+
+void NemoEngine::SplitMoeDispatchIgpu(const DevLayer& l, int n_tokens, uint64_t seq, bool use_hot) {
+  (void)hipSetDevice(dev_expert_);
+  SplitProfRec* prof_e = (split_prof_ && seq >= 1 && seq <= static_cast<uint64_t>(kSplitProfCap))
+                             ? (split_prof_expert_ + (seq - 1))
+                             : nullptr;
+  SplitMoeSlot* slot_e = split_slots_expert_ + (seq & (kSplitRingSlots - 1));
+  LaunchSplitWaitFlag(split_flags_expert_ + 0, seq, prof_e, expert_stream_,
+                      split_flags_expert_ + kSplitErrFlagIdx);
+  PlanarActQ8 lat_pq8_e{const_cast<int8_t*>(slot_e->lat_i8), const_cast<float*>(slot_e->lat_sc)};
+  const bool use_dedup = (n_tokens >= 2 && cfg_.n_expert <= 512 && n_tokens * cfg_.n_expert_used <= 80);
+  if (use_dedup) {
+    PlanarActQ8 h_pq8;
+    h_pq8.i8 = reinterpret_cast<int8_t*>(d_expert_moe_h_);
+    h_pq8.sc = d_expert_moe_h_ + (static_cast<size_t>(n_tokens) * cfg_.n_expert_used * 4096 + 3) / 4;
+    LaunchMoeDecodeDedupRoutes(slot_e->exp_ids, moe_sc_, n_tokens, cfg_.n_expert_used, cfg_.n_expert, expert_stream_);
+    LaunchMoePlanarUpActGrouped(lat_pq8_e, l.ffn_up_exps.pmx, moe_sc_, h_pq8,
+                                n_tokens, cfg_.n_expert_used, 4096, cfg_.moe_latent_size,
+                                cfg_.relu_clamp, expert_stream_);
+    if (use_hot && l.hot_count > 0) {
+      if (split_exact_reduce_) {
+        // Write to fast local LPDDR5X first, then 0-ULP left-prefix FMA reduce + contiguous post-prefix pack!
+        LaunchMoePlanarDownGroupedPairOut(h_pq8, l.ffn_down_exps.pmx, moe_sc_,
+                                          moe_sc_.sorted_lat_out,
+                                          n_tokens, cfg_.n_expert_used, cfg_.moe_latent_size, 4096, expert_stream_);
+        LaunchSplitIgpuExactPrefixPack(moe_sc_.sorted_lat_out, slot_e->exp_ids, slot_e->exp_w,
+                                       slot_e, n_tokens, cfg_.n_expert_used, cfg_.moe_latent_size, expert_stream_);
+      } else {
+        LaunchMoePlanarDownGroupedPairOut(h_pq8, l.ffn_down_exps.pmx, moe_sc_,
+                                          moe_sc_.sorted_lat_out,
+                                          n_tokens, cfg_.n_expert_used, cfg_.moe_latent_size, 4096, expert_stream_);
+        LaunchMoeReduceSlotsMasked(moe_sc_.sorted_lat_out, slot_e->exp_w,
+                                   slot_e->exp_ids, nullptr, slot_e->lat_out,
+                                   n_tokens, cfg_.n_expert_used, cfg_.moe_latent_size, expert_stream_);
+      }
+    } else {
+      LaunchMoePlanarDownGroupedReduce(h_pq8, l.ffn_down_exps.pmx, moe_sc_,
+                                       slot_e->exp_w, slot_e->lat_out,
+                                       n_tokens, cfg_.n_expert_used, cfg_.moe_latent_size, 4096, expert_stream_);
+    }
+  } else {
+    LaunchMoePlanarUpAct(lat_pq8_e, l.ffn_up_exps.pmx,
+                         slot_e->exp_ids, d_expert_moe_h_,
+                         n_tokens, cfg_.n_expert_used, 4096, cfg_.moe_latent_size,
+                         cfg_.relu_clamp, expert_stream_);
+    LaunchQuantizePlanarQ8(d_expert_moe_h_, d_expert_pq8_, n_tokens * cfg_.n_expert_used, 4096, expert_stream_);
+    LaunchMoePlanarDownReduce(d_expert_pq8_, l.ffn_down_exps.pmx,
+                              slot_e->exp_ids, slot_e->exp_w, slot_e->lat_out,
+                              n_tokens, cfg_.n_expert_used, cfg_.moe_latent_size, 4096, expert_stream_, moe_sc_.sorted_lat_out);
+  }
+  LaunchSplitSignalFlag(split_flags_expert_ + 8, seq, prof_e, expert_stream_);
+  (void)hipSetDevice(dev_dense_);
+}
+
+void NemoEngine::SplitMoeEnqueueFinish(const DevLayer& l, float* out_moe,
+                                       int n_tokens, uint64_t seq, bool use_hot, hipStream_t s) {
+  SplitProfRec* prof_d = (split_prof_ && seq >= 1 && seq <= static_cast<uint64_t>(kSplitProfCap))
+                             ? (split_prof_dense_ + (seq - 1))
+                             : nullptr;
+  const SplitMoeSlot* slot_d = split_slots_dense_ + (seq & (kSplitRingSlots - 1));
+  if (use_hot && l.hot_count > 0 && l.hot_up_exps.w != nullptr && l.hot_down_exps.w != nullptr) {
+    // Execute R9700-assigned cached hot experts in parallel with iGPU's cold experts!
+    PlanarActQ8 rh_pq8;
+    rh_pq8.i8 = reinterpret_cast<int8_t*>(d_r9700_moe_h_);
+    rh_pq8.sc = d_r9700_moe_h_ + (static_cast<size_t>(n_tokens) * cfg_.n_expert_used * 4096 + 3) / 4;
+    LaunchMoePlanarUpActGrouped(d_x_pq8_moe_, l.hot_up_exps, r9700_moe_sc_, rh_pq8,
+                                n_tokens, cfg_.n_expert_used, 4096, cfg_.moe_latent_size,
+                                cfg_.relu_clamp, s);
+    LaunchMoePlanarDownGroupedPairOut(rh_pq8, l.hot_down_exps, r9700_moe_sc_,
+                                      r9700_moe_sc_.sorted_lat_out,
+                                      n_tokens, cfg_.n_expert_used, cfg_.moe_latent_size, 4096, s);
+    if (split_exact_reduce_) {
+      // 0-ULP bit-exact 0..k_used-1 summation order across both GPUs!
+      LaunchSplitWaitRecvExactReduce(slot_d, r9700_moe_sc_.sorted_lat_out,
+                                     d_pair_on_r9700_, d_exp_w_,
+                                     d_lat_, split_flags_dense_ + 8, seq,
+                                     n_tokens, cfg_.n_expert_used, cfg_.moe_latent_size,
+                                     prof_d, s, split_flags_dense_ + kSplitErrFlagIdx);
+    } else {
+      LaunchMoeReduceSlotsMasked(r9700_moe_sc_.sorted_lat_out, d_exp_w_,
+                                 nullptr, d_pair_on_r9700_, d_lat_,
+                                 n_tokens, cfg_.n_expert_used, cfg_.moe_latent_size, s);
+      LaunchSplitWaitRecvAddF32(slot_d, d_lat_, split_flags_dense_ + 8, seq,
+                                n_tokens * cfg_.moe_latent_size, prof_d, s,
+                                split_flags_dense_ + kSplitErrFlagIdx);
+    }
+  } else {
+    LaunchSplitWaitRecvF32(slot_d, d_lat_, split_flags_dense_ + 8, seq,
+                           n_tokens * cfg_.moe_latent_size, prof_d, s,
+                           split_flags_dense_ + kSplitErrFlagIdx);
+  }
+  LaunchRmsNorm(d_lat_, static_cast<const float*>(l.ffn_routed_norm.ptr),
+                d_moe_norm_, n_tokens, cfg_.moe_latent_size, cfg_.rms_eps, s);
+  RunLinearOn(s, blas_, d_x_q8_, d_x_pq8_, d_bf16_w_, d_bf16_x_,
+              l.ffn_latent_up, d_moe_norm_, nullptr, nullptr, out_moe, n_tokens);
+}
+
+// Scratch of the card for reading prompts, in a list of its own: all of it or nothing.
+bool NemoEngine::AllocPfCard(size_t batch) {
+  const size_t all = batch * cfg_.n_expert_used;
+  pf_card_slots_ = static_cast<int>(static_cast<double>(all) * pf_card_share_) + 1;
+  const size_t sl = static_cast<size_t>(pf_card_slots_), tl = sl / 128 + 513;
+  bool ok = true;
+  pf_card_bytes_ = 0;
+  auto get = [&](size_t bytes) -> void* {
+    void* q = ok ? AllocTracked(pf_card_allocs_, bytes) : nullptr;
+    ok = ok && q != nullptr;
+    pf_card_bytes_ += bytes;
+    return q;
+  };
+  auto i32 = [&](size_t n) { return static_cast<int32_t*>(get(n * sizeof(int32_t))); };
+  auto& c = pf_card_sc_;
+  c.exp_cnt = i32(512); c.exp_off = i32(512); c.exp_cur = i32(512); c.total_tiles = i32(1);
+  c.tile_exp = i32(tl); c.tile_off = i32(tl); c.tile_cnt = i32(tl);
+  c.unsort_pos = i32(all); c.sorted_tok = i32(sl);
+  c.sorted_lat_bf16 = static_cast<uint16_t*>(get(sl * 768 * sizeof(uint16_t)));
+  c.sorted_h_bf16   = static_cast<uint16_t*>(get(sl * 4096 * sizeof(uint16_t)));
+  c.sorted_lat_out  = static_cast<float*>(get(sl * 768 * sizeof(float)));
+  d_pf_card_of_ = static_cast<int16_t*>(get(512 * sizeof(int16_t)));
+  d_pf_ids_igpu_ = i32(all); d_pf_ids_card_ = i32(all);
+  d_pf_card_lat_ = static_cast<float*>(get(batch * 768 * sizeof(float)));
+  ok = ok && hipEventCreateWithFlags(&ev_pf_card_ready_, hipEventDisableTiming) == hipSuccess;
+  if (!ok) FreePfCard();
+  return ok;
+}
+
+void NemoEngine::FreePfCard() {
+  for (void* q : pf_card_allocs_) (void)hipFree(q);
+  pf_card_allocs_.clear();
+  if (ev_pf_card_ready_) { (void)hipEventDestroy(ev_pf_card_ready_); ev_pf_card_ready_ = nullptr; }
+  pf_card_sc_ = MoeGroupedScratch{};
+  d_pf_card_of_ = nullptr; d_pf_ids_igpu_ = d_pf_ids_card_ = nullptr; d_pf_card_lat_ = nullptr;
+  pf_card_now_ = false; pf_card_slots_ = 0;
+}
+
+void NemoEngine::SplitPrefillEnqueueBegin(uint32_t il, const DevLayer& l, const float* routed,
+                                          const BlockQ8_1* routed_q8, const PlanarActQ8* routed_pq8, int n_tokens) {
+  const bool r2i_bf16 = split_pf_bf16_ && opts_.moe_bf16 && cfg_.moe_latent_size == 768 && moe_sc_.sorted_h_bf16 != nullptr;
+  const bool i2r_bf16 = split_pf_i2r_bf16_ && opts_.moe_bf16 && cfg_.moe_latent_size == 768 && moe_sc_.sorted_h_bf16 != nullptr;
+  pf_card_now_ = pf_card_share_ > 0.0f && r2i_bf16 && !l.is_draft && l.hot_count > 0 && l.d_hot_map != nullptr &&
+                 l.hot_up_exps.w != nullptr && l.hot_down_exps.col;
+  const size_t pairs = static_cast<size_t>(n_tokens) * cfg_.n_expert_used;
+  const size_t lat_n = static_cast<size_t>(n_tokens) * cfg_.moe_latent_size;
+
+  // Card: router and latent projection on stream_. The sequence number goes into d_pf_seq_ first, so that the copy stream can
+  // release the flag on the same DMA queue as the data (PCIe keeps posted writes in order).
+  const uint64_t pseq = ++split_seq_;
+  LaunchSplitSignalFlag(d_pf_seq_, pseq, nullptr, stream_);
+  RunLinearOn(stream_, blas_, d_x_q8_moe_, d_x_pq8_moe_, d_bf16_w_, d_bf16_x_,
+              l.ffn_gate_inp, routed, routed_q8, routed_pq8, d_router_logits_, n_tokens);
+  LaunchMoeRouteTopK(d_router_logits_,
+                     static_cast<const float*>(l.ffn_exp_probs_b.ptr),
+                     cfg_.router_bias_on_logits, cfg_.expert_weights_scale, cfg_.expert_weights_norm,
+                     d_exp_ids_, d_exp_w_,
+                     n_tokens, cfg_.n_expert, cfg_.n_expert_used, stream_);
+  if (d_route_counts_ && !l.is_draft && il < 40) {
+    LaunchRecordRouteCounts(d_exp_ids_, d_route_counts_ + static_cast<size_t>(il) * cfg_.n_expert,
+                            static_cast<int>(pairs), stream_);
+  }
+  RunLinearOn(stream_, blas_, d_x_q8_moe_, d_x_pq8_moe_, d_bf16_w_, d_bf16_x_,
+              l.ffn_latent_down, routed, routed_q8, routed_pq8, d_lat_, n_tokens);
+  if (r2i_bf16) LaunchF32ToBf16(d_lat_, d_split_pf_lat_bf16_, static_cast<int>(lat_n), stream_);
+  if (pf_card_now_) {
+    const int cap = static_cast<int>(static_cast<double>(pairs) * pf_card_share_);
+    pf_card_rows_ = std::min(cap + 1, pf_card_slots_);
+    LaunchPfCardSplit(d_exp_ids_, l.d_hot_map, pf_card_sc_, d_pf_card_of_, d_pf_ids_igpu_, d_pf_ids_card_, static_cast<int>(pairs),
+                      cfg_.n_expert, cap, stream_);
+  }
+  (void)hipEventRecord(ev_pf_r2i_ready_, stream_);
+  if (pf_card_now_) {  // reads the input before the way back overwrites it
+    LaunchPfCardPrepare(d_pf_ids_card_, d_split_pf_lat_bf16_, pf_card_sc_, static_cast<int>(pairs), cfg_.n_expert_used, l.hot_count, pf_card_rows_, stream_);
+    (void)hipEventRecord(ev_pf_card_ready_, stream_);
+  }
+
+  // Card -> host memory that the iGPU reads directly
+  auto& sb = split_pf_buf_;
+  (void)hipStreamWaitEvent(r9700_xfer_stream_, ev_pf_r2i_ready_, 0);
+  if (r2i_bf16) {
+    (void)hipMemcpyAsync(sb.h_lat_bf16, d_split_pf_lat_bf16_, lat_n * sizeof(uint16_t), hipMemcpyDeviceToHost, r9700_xfer_stream_);
+  } else {
+    (void)hipMemcpyAsync(sb.h_lat_f32, d_lat_, lat_n * sizeof(float), hipMemcpyDeviceToHost, r9700_xfer_stream_);
+  }
+  (void)hipMemcpyAsync(sb.h_ids, pf_card_now_ ? d_pf_ids_igpu_ : d_exp_ids_, pairs * sizeof(int32_t), hipMemcpyDeviceToHost, r9700_xfer_stream_);
+  (void)hipMemcpyAsync(sb.h_w, d_exp_w_, pairs * sizeof(float), hipMemcpyDeviceToHost, r9700_xfer_stream_);
+  (void)hipMemcpyAsync(split_flags_host_ + 16, d_pf_seq_, sizeof(uint64_t), hipMemcpyDeviceToHost, r9700_xfer_stream_);
+  if (split_prof_) (void)hipEventRecord(ev_pf_d2h_done_, r9700_xfer_stream_);
+
+  // iGPU: experts, straight from and into the mapped host buffer
+  (void)hipSetDevice(dev_expert_);
+  LaunchSplitWaitFlag(split_flags_expert_ + 16, pseq, nullptr, expert_stream_, split_flags_expert_ + kSplitErrFlagIdx);
+  if (opts_.moe_bf16 && cfg_.moe_latent_size == 768 && moe_sc_.sorted_h_bf16 != nullptr) {
+    if (r2i_bf16) {
+      LaunchMoeGroupedPrepareBf16FromBf16(sb.d_igpu_ids, sb.d_igpu_lat_bf16, moe_sc_,
+                                          n_tokens, cfg_.n_expert_used, cfg_.n_expert, cfg_.moe_latent_size, expert_stream_, pf_card_now_);
+    } else {
+      LaunchMoeGroupedPrepareBf16(sb.d_igpu_ids, sb.d_igpu_lat_f32, moe_sc_,
+                                  n_tokens, cfg_.n_expert_used, cfg_.n_expert, cfg_.moe_latent_size, expert_stream_);
+    }
+    LaunchMoeGroupedBf16W1(moe_sc_.sorted_lat_bf16, l.ffn_up_exps.pmx,
+                           moe_sc_, moe_sc_.sorted_h_bf16,
+                           n_tokens, cfg_.n_expert_used, cfg_.n_expert, cfg_.relu_clamp, expert_stream_);
+    LaunchMoeGroupedBf16W2(moe_sc_.sorted_h_bf16, l.ffn_down_exps.pmx,
+                           moe_sc_, moe_sc_.sorted_lat_out,
+                           n_tokens, cfg_.n_expert_used, cfg_.n_expert, expert_stream_);
+    if (i2r_bf16) {
+      LaunchMoeGroupedReduceBf16(moe_sc_.sorted_lat_out, moe_sc_.unsort_pos, sb.d_igpu_w, sb.d_igpu_lat_bf16,
+                                 n_tokens, cfg_.n_expert_used, cfg_.moe_latent_size, expert_stream_);
+    } else {
+      LaunchMoeGroupedReduce(moe_sc_.sorted_lat_out, moe_sc_.unsort_pos, sb.d_igpu_w, sb.d_igpu_lat_f32,
+                             n_tokens, cfg_.n_expert_used, cfg_.moe_latent_size, expert_stream_);
+    }
+  } else {
+    LaunchQuantizePlanarQ8(sb.d_igpu_lat_f32, d_expert_pq8_, n_tokens, cfg_.moe_latent_size, expert_stream_);
+    LaunchMoeGroupedPreparePlanar(sb.d_igpu_ids, d_expert_pq8_, moe_sc_,
+                                  n_tokens, cfg_.n_expert_used, cfg_.n_expert, cfg_.moe_latent_size, expert_stream_);
+    LaunchMoeGroupedPlanarMxfp4Wmma(moe_sc_.sorted_lat_pq8, l.ffn_up_exps.pmx,
+                                    moe_sc_, nullptr, &moe_sc_.sorted_h_pq8,
+                                    n_tokens, cfg_.n_expert_used, cfg_.n_expert,
+                                    4096, cfg_.moe_latent_size, true, cfg_.relu_clamp, expert_stream_);
+    LaunchMoeGroupedPlanarMxfp4Wmma(moe_sc_.sorted_h_pq8, l.ffn_down_exps.pmx,
+                                    moe_sc_, moe_sc_.sorted_lat_out, nullptr,
+                                    n_tokens, cfg_.n_expert_used, cfg_.n_expert,
+                                    cfg_.moe_latent_size, 4096, false, 0.0f, expert_stream_);
+    LaunchMoeGroupedReduce(moe_sc_.sorted_lat_out, moe_sc_.unsort_pos, sb.d_igpu_w, sb.d_igpu_lat_f32,
+                           n_tokens, cfg_.n_expert_used, cfg_.moe_latent_size, expert_stream_);
+  }
+  LaunchSplitSignalFlag(split_flags_expert_ + 24, pseq, nullptr, expert_stream_);
+  (void)hipSetDevice(dev_dense_);
+
+  // Host memory -> card, once the iGPU is done
+  LaunchSplitWaitFlag(split_flags_dense_ + 24, pseq, nullptr, r9700_xfer_stream_, split_flags_dense_ + kSplitErrFlagIdx);
+  if (pf_card_now_) (void)hipStreamWaitEvent(r9700_xfer_stream_, ev_pf_card_ready_, 0);
+  if (i2r_bf16) {
+    (void)hipMemcpyAsync(d_split_pf_lat_bf16_, sb.h_lat_bf16, lat_n * sizeof(uint16_t), hipMemcpyHostToDevice, r9700_xfer_stream_);
+  } else {
+    (void)hipMemcpyAsync(d_lat_, sb.h_lat_f32, lat_n * sizeof(float), hipMemcpyHostToDevice, r9700_xfer_stream_);
+  }
+  (void)hipEventRecord(ev_pf_h2d_done_, r9700_xfer_stream_);
+}
+
+void NemoEngine::SplitPrefillFinish(const DevLayer& l, float* out_moe, int n_tokens) {
+  const bool i2r_bf16 = split_pf_i2r_bf16_ && opts_.moe_bf16 && cfg_.moe_latent_size == 768 && moe_sc_.sorted_h_bf16 != nullptr;
+  const int lat_n = n_tokens * cfg_.moe_latent_size;
+  if (pf_card_now_) {  // after attention, before waiting for the iGPU
+    LaunchMoeGroupedBf16W1Slots(pf_card_sc_.sorted_lat_bf16, l.hot_up_exps, pf_card_sc_, pf_card_sc_.sorted_h_bf16, pf_card_rows_, l.hot_count, cfg_.relu_clamp, stream_);
+    LaunchMoeGroupedBf16W2Slots(pf_card_sc_.sorted_h_bf16, l.hot_down_exps, pf_card_sc_, pf_card_sc_.sorted_lat_out, pf_card_rows_, l.hot_count, stream_);
+    LaunchMoeGroupedReduce(pf_card_sc_.sorted_lat_out, pf_card_sc_.unsort_pos, d_exp_w_, d_pf_card_lat_, n_tokens, cfg_.n_expert_used, cfg_.moe_latent_size, stream_);
+  }
+  (void)hipStreamWaitEvent(stream_, ev_pf_h2d_done_, 0);
+  if (i2r_bf16) LaunchBf16ToF32(d_split_pf_lat_bf16_, d_lat_, lat_n, stream_);
+  if (pf_card_now_) LaunchPfCardAdd(d_lat_, d_pf_card_lat_, lat_n, stream_);
+  LaunchRmsNorm(d_lat_, static_cast<const float*>(l.ffn_routed_norm.ptr), d_moe_norm_, n_tokens, cfg_.moe_latent_size, cfg_.rms_eps, stream_);
+  RunLinearOn(stream_, blas_, d_x_q8_, d_x_pq8_, d_bf16_w_, d_bf16_x_,
+              l.ffn_latent_up, d_moe_norm_, nullptr, nullptr, out_moe, n_tokens);
+  if (split_prof_) {
+    (void)hipEventSynchronize(ev_pf_h2d_done_);
+    float ms_d2h = 0.0f, ms_rest = 0.0f;
+    if (hipEventElapsedTime(&ms_d2h, ev_pf_r2i_ready_, ev_pf_d2h_done_) == hipSuccess) pf_prof_d2h_ms_ += static_cast<double>(ms_d2h);
+    if (hipEventElapsedTime(&ms_rest, ev_pf_d2h_done_, ev_pf_h2d_done_) == hipSuccess) pf_prof_igpu_ms_ += static_cast<double>(ms_rest);
+    pf_prof_layers_++;
+  }
+}
+
 void NemoEngine::RunRoutedMoe(const DevLayer& l, const float* routed, const BlockQ8_1* routed_q8,
                               const PlanarActQ8* routed_pq8,
                               float* out_moe, int n_tokens, hipStream_t s, bool profile_phases) {
+  const uint32_t il = static_cast<uint32_t>(&l - layers_.data());
+  if (split_r9700_) {
+    if (n_tokens <= kTreeMaxRows) {
+      const bool use_hot = (n_tokens >= 2 && l.hot_count > 0);
+      const uint64_t seq = SplitMoeEnqueueSend(il, l, routed, routed_q8, routed_pq8, n_tokens, use_hot, s);
+      SplitMoeDispatchIgpu(l, n_tokens, seq, use_hot);
+      SplitMoeEnqueueFinish(l, out_moe, n_tokens, seq, use_hot, s);
+      return;
+    }
+    if (n_tokens >= 128 && (split_pf_bf16_ || split_pf_i2r_bf16_ || split_pf_overlap_)) {
+      SplitPrefillEnqueueBegin(il, l, routed, routed_q8, routed_pq8, n_tokens);
+      SplitPrefillFinish(l, out_moe, n_tokens);
+      return;
+    }
+    // Short pieces of a prompt (9 to 127 tokens), and reading without the switches above: one step after the other
+    {
+      int pidx = profile_phases ? ProfBegin(ProfPhase::MOE_ROUTER_LATENT) : -1;
+      RunLinearOn(s, blas_, d_x_q8_, d_x_pq8_, d_bf16_w_, d_bf16_x_, l.ffn_gate_inp, routed, routed_q8, routed_pq8, d_router_logits_, n_tokens);
+      LaunchMoeRouteTopK(d_router_logits_,
+                         static_cast<const float*>(l.ffn_exp_probs_b.ptr),
+                         cfg_.router_bias_on_logits, cfg_.expert_weights_scale, cfg_.expert_weights_norm,
+                         d_exp_ids_, d_exp_w_,
+                         n_tokens, cfg_.n_expert, cfg_.n_expert_used, s);
+      if (d_route_counts_ && !l.is_draft && il < 40) {
+        LaunchRecordRouteCounts(d_exp_ids_, d_route_counts_ + static_cast<size_t>(il) * cfg_.n_expert,
+                                n_tokens * cfg_.n_expert_used, s);
+      }
+      RunLinearOn(s, blas_, d_x_q8_, d_x_pq8_, d_bf16_w_, d_bf16_x_, l.ffn_latent_down, routed, routed_q8, routed_pq8, d_lat_, n_tokens);
+      if (profile_phases) ProfEnd(pidx);
+    }
+    const size_t lat_bytes = static_cast<size_t>(n_tokens) * cfg_.moe_latent_size * sizeof(float);
+    const size_t ids_bytes = static_cast<size_t>(n_tokens) * cfg_.n_expert_used * sizeof(int32_t);
+    const size_t w_bytes   = static_cast<size_t>(n_tokens) * cfg_.n_expert_used * sizeof(float);
+    (void)hipMemcpyAsync(h_split_pf_lat_, d_lat_, lat_bytes, hipMemcpyDeviceToHost, s);
+    (void)hipMemcpyAsync(h_split_pf_ids_, d_exp_ids_, ids_bytes, hipMemcpyDeviceToHost, s);
+    (void)hipMemcpyAsync(h_split_pf_w_,   d_exp_w_,   w_bytes,   hipMemcpyDeviceToHost, s);
+    (void)hipStreamSynchronize(s);
+
+    (void)hipSetDevice(dev_expert_);
+    (void)hipMemcpyAsync(d_expert_lat_, h_split_pf_lat_, lat_bytes, hipMemcpyHostToDevice, expert_stream_);
+    (void)hipMemcpyAsync(d_expert_ids_, h_split_pf_ids_, ids_bytes, hipMemcpyHostToDevice, expert_stream_);
+    (void)hipMemcpyAsync(d_expert_w_,   h_split_pf_w_,   w_bytes,   hipMemcpyHostToDevice, expert_stream_);
+    if (opts_.moe_bf16 && cfg_.moe_latent_size == 768 && moe_sc_.sorted_h_bf16 != nullptr) {
+      LaunchMoeGroupedPrepareBf16(d_expert_ids_, d_expert_lat_, moe_sc_,
+                                  n_tokens, cfg_.n_expert_used, cfg_.n_expert, cfg_.moe_latent_size, expert_stream_);
+      LaunchMoeGroupedBf16W1(moe_sc_.sorted_lat_bf16, l.ffn_up_exps.pmx,
+                             moe_sc_, moe_sc_.sorted_h_bf16,
+                             n_tokens, cfg_.n_expert_used, cfg_.n_expert, cfg_.relu_clamp, expert_stream_);
+      LaunchMoeGroupedBf16W2(moe_sc_.sorted_h_bf16, l.ffn_down_exps.pmx,
+                             moe_sc_, moe_sc_.sorted_lat_out,
+                             n_tokens, cfg_.n_expert_used, cfg_.n_expert, expert_stream_);
+      LaunchMoeGroupedReduce(moe_sc_.sorted_lat_out, moe_sc_.unsort_pos, d_expert_w_, d_expert_lat_,
+                             n_tokens, cfg_.n_expert_used, cfg_.moe_latent_size, expert_stream_);
+    } else {
+      LaunchQuantizePlanarQ8(d_expert_lat_, d_expert_pq8_, n_tokens, cfg_.moe_latent_size, expert_stream_);
+      LaunchMoeGroupedPreparePlanar(d_expert_ids_, d_expert_pq8_, moe_sc_,
+                                    n_tokens, cfg_.n_expert_used, cfg_.n_expert, cfg_.moe_latent_size, expert_stream_);
+      LaunchMoeGroupedPlanarMxfp4Wmma(moe_sc_.sorted_lat_pq8, l.ffn_up_exps.pmx,
+                                      moe_sc_, nullptr, &moe_sc_.sorted_h_pq8,
+                                      n_tokens, cfg_.n_expert_used, cfg_.n_expert,
+                                      4096, cfg_.moe_latent_size, true, cfg_.relu_clamp, expert_stream_);
+      LaunchMoeGroupedPlanarMxfp4Wmma(moe_sc_.sorted_h_pq8, l.ffn_down_exps.pmx,
+                                      moe_sc_, moe_sc_.sorted_lat_out, nullptr,
+                                      n_tokens, cfg_.n_expert_used, cfg_.n_expert,
+                                      cfg_.moe_latent_size, 4096, false, 0.0f, expert_stream_);
+      LaunchMoeGroupedReduce(moe_sc_.sorted_lat_out, moe_sc_.unsort_pos, d_expert_w_, d_expert_lat_,
+                             n_tokens, cfg_.n_expert_used, cfg_.moe_latent_size, expert_stream_);
+    }
+    (void)hipMemcpyAsync(h_split_pf_lat_, d_expert_lat_, lat_bytes, hipMemcpyDeviceToHost, expert_stream_);
+    (void)hipStreamSynchronize(expert_stream_);
+    (void)hipSetDevice(dev_dense_);
+
+    (void)hipMemcpyAsync(d_lat_, h_split_pf_lat_, lat_bytes, hipMemcpyHostToDevice, s);
+    {
+      int pidx = profile_phases ? ProfBegin(ProfPhase::MOE_ROUTER_LATENT) : -1;
+      LaunchRmsNorm(d_lat_, static_cast<const float*>(l.ffn_routed_norm.ptr),
+                    d_moe_norm_, n_tokens, cfg_.moe_latent_size, cfg_.rms_eps, s);
+      RunLinearOn(s, blas_, d_x_q8_, d_x_pq8_, d_bf16_w_, d_bf16_x_, l.ffn_latent_up, d_moe_norm_, nullptr, nullptr, out_moe, n_tokens);
+      if (profile_phases) ProfEnd(pidx);
+    }
+    return;
+  }
+
   bool is_secondary = (s != stream_);
   hipblasHandle_t blas = is_secondary ? blas_moe_ : blas_;
   BlockQ8_1* q8_sc     = is_secondary ? d_x_q8_moe_ : d_x_q8_;
@@ -1988,6 +3180,7 @@ void NemoEngine::ForwardTrunkChunkDev(const int32_t* d_ids, int n_tokens, int po
                                       bool screen_logits, double screen_margin,
                                       const TreeFork& fork,
                                       const BatchSlotSlice* batch) {
+  fence_.Check("trunk");
   if (n_tokens > kTreeMaxRows && !gdp_map_.Canonical()) {
     CanonicalizeGdpBank();
   }
@@ -2026,11 +3219,25 @@ void NemoEngine::ForwardTrunkChunkDev(const int32_t* d_ids, int n_tokens, int po
     }
   }
 
+
   for (uint32_t il = 0; il < cfg_.n_layer; ++il) {
     const auto& l = layers_[il];
-    bool do_overlap = opts_.overlap_moe && l.has_moe && (moe_stream_ != nullptr) && (n_tokens <= kTreeMaxRows);
+    const bool do_split_overlap = split_r9700_ && l.has_moe && (n_tokens <= kTreeMaxRows);
+    const bool do_split_pf_overlap = split_r9700_ && l.has_moe && (n_tokens >= 128) && split_pf_overlap_;
+    const bool do_overlap = !split_r9700_ && opts_.overlap_moe && l.has_moe && (moe_stream_ != nullptr) && (n_tokens <= kTreeMaxRows);
+    const bool use_hot_layer = do_split_overlap && (n_tokens >= 2 && l.hot_count > 0);
+    uint64_t split_seq_layer = 0;
 
-    if (do_overlap) {
+    if (do_split_overlap) {
+      split_seq_layer = SplitMoeEnqueueSend(il, l, d_shortcut_, sc_q8_opt,
+                                            hc_write_q8 ? &d_shortcut_pq8_ : nullptr,
+                                            n_tokens, use_hot_layer, stream_);
+      SplitMoeDispatchIgpu(l, n_tokens, split_seq_layer, use_hot_layer);
+    } else if (do_split_pf_overlap) {
+      SplitPrefillEnqueueBegin(il, l, d_shortcut_, sc_q8_opt,
+                               hc_write_q8 ? &d_shortcut_pq8_ : nullptr,
+                               n_tokens);
+    } else if (do_overlap) {
       (void)hipEventRecord(ev_moe_start_, stream_);
       (void)hipStreamWaitEvent(moe_stream_, ev_moe_start_, 0);
       RunRoutedMoe(l, d_shortcut_, sc_q8_opt, &d_shortcut_pq8_, d_moe_out_, n_tokens, moe_stream_, false);
@@ -2042,6 +3249,7 @@ void NemoEngine::ForwardTrunkChunkDev(const int32_t* d_ids, int n_tokens, int po
     } else {
       RunMqaDsaBlock(l, d_x_, q8_opt, hc_write_q8 ? &d_x_pq8_ : nullptr, d_cur_, n_tokens, pos_start, fork, batch);
     }
+
     auto finish_layer_mix = [&](const void* mix_p, const void* write_p, const float* upd_p,
                                 const float* upd_extra_p = nullptr) {
       ProfScope ps(this, ProfPhase::EMBED_HC);
@@ -2094,7 +3302,15 @@ void NemoEngine::ForwardTrunkChunkDev(const int32_t* d_ids, int n_tokens, int po
       }
       const float* moe_extra = nullptr;
       if (l.has_moe) {
-        if (do_overlap) {
+        if (do_split_overlap) {
+          RunSharedExpert(l, d_x_, q8_opt, hc_write_q8 ? &d_x_pq8_ : nullptr, d_buf_b_, n_tokens);
+          SplitMoeEnqueueFinish(l, d_moe_out_, n_tokens, split_seq_layer, use_hot_layer, stream_);
+          moe_extra = d_buf_b_;
+        } else if (do_split_pf_overlap) {
+          RunSharedExpert(l, d_x_, q8_opt, hc_write_q8 ? &d_x_pq8_ : nullptr, d_buf_b_, n_tokens);
+          SplitPrefillFinish(l, d_moe_out_, n_tokens);
+          moe_extra = d_buf_b_;
+        } else if (do_overlap) {
           RunSharedExpert(l, d_x_, q8_opt, hc_write_q8 ? &d_x_pq8_ : nullptr, d_buf_b_, n_tokens);
           (void)hipStreamWaitEvent(stream_, ev_moe_done_, 0);
           moe_extra = d_buf_b_;
@@ -2156,7 +3372,10 @@ void NemoEngine::ForwardTrunkChunkDev(const int32_t* d_ids, int n_tokens, int po
 void NemoEngine::ForwardMtpBatch(const int32_t* next_ids_host, const float* h_prev_dev,
                                  int n_tokens, int pos_start,
                                  float* h_next_dev, bool compute_draft_tok, int32_t* out_draft_tok_host,
-                                 const TreeFork& fork, const int32_t* page_table_override) {
+                                 const TreeFork& fork, const int32_t* page_table_override,
+                                 const BatchKvArgs* batch_kv,
+                                 const BatchSlotSlice* batch_slot) {
+  fence_.Check("draft");
   ProfScope ps_mtp(this, ProfPhase::MTP_DRAFT);
   const auto& l = layers_[cfg_.n_layer];  // blk.40
   (void)hipMemcpyAsync(d_tok_ids_, next_ids_host, n_tokens * sizeof(int32_t), hipMemcpyHostToDevice, stream_);
@@ -2189,34 +3408,52 @@ void NemoEngine::ForwardMtpBatch(const int32_t* next_ids_host, const float* h_pr
                     static_cast<const float*>(l.idx_k_norm.ptr),
                     static_cast<const float*>(l.idx_k_norm_b.ptr),
                     d_idx_k_, n_tokens, cfg_.indexer_head_dim, cfg_.ln_eps, stream_);
-    LaunchKvAppend(d_k_, d_v_, d_idx_k_,
-                   kv_k_[l.attn_idx], kv_v_[l.attn_idx], idx_k_[l.attn_idx],
-                   n_tokens, pos_start, cfg_.head_dim, cfg_.indexer_head_dim, stream_,
-                   page_table_override != nullptr ? page_table_override : d_page_table_);
+    if (batch_kv != nullptr) {
+      LaunchKvAppendBatched(d_k_, d_v_, d_idx_k_,
+                            kv_k_[l.attn_idx], kv_v_[l.attn_idx], idx_k_[l.attn_idx],
+                            *batch_kv, cfg_.head_dim, cfg_.indexer_head_dim, stream_);
+    } else {
+      LaunchKvAppend(d_k_, d_v_, d_idx_k_,
+                     kv_k_[l.attn_idx], kv_v_[l.attn_idx], idx_k_[l.attn_idx],
+                     n_tokens, pos_start, cfg_.head_dim, cfg_.indexer_head_dim, stream_,
+                     page_table_override != nullptr ? page_table_override : d_page_table_);
+    }
     return;
   }
 
-  // Overlap blk.40 Routed-MoE on moe_stream_ concurrently with MQA+DSA+SharedExpert (exact FP32 order!)
-  const bool mtp_overlap = (opts_.overlap_moe && l.has_moe && l.ffn_pre_exp_norm.ptr != nullptr &&
+  // Overlap blk.40 Routed-MoE on moe_stream_ (with the card: on the iGPU) concurrently with MQA+DSA+SharedExpert (exact FP32 order!)
+  const bool mtp_split = (split_r9700_ && l.has_moe && l.ffn_pre_exp_norm.ptr != nullptr &&
+                          n_tokens <= kTreeMaxRows && (compute_draft_tok || h_next_dev != nullptr));
+  const bool mtp_overlap = (!split_r9700_ && opts_.overlap_moe && l.has_moe && l.ffn_pre_exp_norm.ptr != nullptr &&
                             moe_stream_ != nullptr && n_tokens <= kTreeMaxRows &&
                             (compute_draft_tok || h_next_dev != nullptr));
-  if (mtp_overlap) {
+  if (mtp_split || mtp_overlap) {
     LaunchRmsNorm(d_x_, static_cast<const float*>(l.ffn_pre_exp_norm.ptr), d_shortcut_, n_tokens, cfg_.n_embd, cfg_.rms_eps, stream_);
     const PlanarActQ8* rpq = nullptr;
     if (l.ffn_latent_down.pq8.w != nullptr || l.ffn_latent_down.piq4.w != nullptr) {
       LaunchQuantizePlanarQ8(d_shortcut_, d_shortcut_pq8_, n_tokens, cfg_.n_embd, stream_);
       rpq = &d_shortcut_pq8_;
     }
-    (void)hipEventRecord(ev_moe_start_, stream_);
-    (void)hipStreamWaitEvent(moe_stream_, ev_moe_start_, 0);
-    RunRoutedMoe(l, d_shortcut_, nullptr, rpq, d_moe_out_, n_tokens, moe_stream_, false);
-    (void)hipEventRecord(ev_moe_done_, moe_stream_);
+    uint64_t mtp_seq = 0;
+    if (mtp_split) {
+      mtp_seq = SplitMoeEnqueueSend(cfg_.n_layer, l, d_shortcut_, nullptr, rpq, n_tokens, false, stream_);
+      SplitMoeDispatchIgpu(l, n_tokens, mtp_seq, false);
+    } else {
+      (void)hipEventRecord(ev_moe_start_, stream_);
+      (void)hipStreamWaitEvent(moe_stream_, ev_moe_start_, 0);
+      RunRoutedMoe(l, d_shortcut_, nullptr, rpq, d_moe_out_, n_tokens, moe_stream_, false);
+      (void)hipEventRecord(ev_moe_done_, moe_stream_);
+    }
 
-    RunMqaDsaBlock(l, d_cur_, nullptr, nullptr, d_buf_a_, n_tokens, pos_start, fork);
+    RunMqaDsaBlock(l, d_cur_, nullptr, nullptr, d_buf_a_, n_tokens, pos_start, fork, batch_slot);
     LaunchAddInplace(d_x_, d_buf_a_, n_tokens * cfg_.n_embd, stream_);
     LaunchRmsNorm(d_x_, static_cast<const float*>(l.ffn_norm.ptr), d_cur_, n_tokens, cfg_.n_embd, cfg_.rms_eps, stream_);
     RunSharedExpert(l, d_cur_, nullptr, nullptr, d_buf_b_, n_tokens);
-    (void)hipStreamWaitEvent(stream_, ev_moe_done_, 0);
+    if (mtp_split) {
+      SplitMoeEnqueueFinish(l, d_moe_out_, n_tokens, mtp_seq, false, stream_);
+    } else {
+      (void)hipStreamWaitEvent(stream_, ev_moe_done_, 0);
+    }
     LaunchAddInplace(d_moe_out_, d_buf_b_, n_tokens * cfg_.n_embd, stream_);
     LaunchAddInplace(d_x_, d_moe_out_, n_tokens * cfg_.n_embd, stream_);
     if (h_next_dev != nullptr) {
@@ -2234,7 +3471,7 @@ void NemoEngine::ForwardMtpBatch(const int32_t* next_ids_host, const float* h_pr
   }
 
   // Attention residual (populates blk.40 KV + DSA indexer cache at pos_start .. pos_start + n_tokens - 1!)
-  RunMqaDsaBlock(l, d_cur_, nullptr, nullptr, d_buf_a_, n_tokens, pos_start, fork);
+  RunMqaDsaBlock(l, d_cur_, nullptr, nullptr, d_buf_a_, n_tokens, pos_start, fork, batch_slot);
   (void)hipMemcpyAsync(d_shortcut_, d_x_, static_cast<size_t>(n_tokens) * cfg_.n_embd * sizeof(float),
                        hipMemcpyDeviceToDevice, stream_);
   LaunchAddInplace(d_shortcut_, d_buf_a_, n_tokens * cfg_.n_embd, stream_);  // residual = x + attn
@@ -2264,6 +3501,7 @@ void NemoEngine::ForwardMtpBatch(const int32_t* next_ids_host, const float* h_pr
 
 void NemoEngine::ForwardMtpStepDev(const int32_t* d_tok_in, const float* h_prev_dev, int pos,
                                    float* h_next_dev, int32_t* d_tok_out) {
+  fence_.Check("draft step");
   ProfScope ps_mtp(this, ProfPhase::MTP_DRAFT);
   const auto& l = layers_[cfg_.n_layer];  // blk.40
   LaunchEmbedLookup(tok_embd_.ptr, tok_embd_.type, d_tok_in, d_x_, 1, cfg_.n_embd, stream_);
@@ -2273,23 +3511,35 @@ void NemoEngine::ForwardMtpStepDev(const int32_t* d_tok_in, const float* h_prev_
   RunLinear(l.nextn_eh_proj, d_concat_, nullptr, d_x_, 1);
 
   LaunchRmsNorm(d_x_, static_cast<const float*>(l.attn_norm.ptr), d_cur_, 1, cfg_.n_embd, cfg_.rms_eps, stream_);
-  if (opts_.overlap_moe && l.has_moe && l.ffn_pre_exp_norm.ptr != nullptr && moe_stream_ != nullptr) {
+  const bool mtp_step_split = (split_r9700_ && l.has_moe && l.ffn_pre_exp_norm.ptr != nullptr);
+  const bool mtp_step_overlap = (!split_r9700_ && opts_.overlap_moe && l.has_moe && l.ffn_pre_exp_norm.ptr != nullptr && moe_stream_ != nullptr);
+  if (mtp_step_split || mtp_step_overlap) {
     LaunchRmsNorm(d_x_, static_cast<const float*>(l.ffn_pre_exp_norm.ptr), d_shortcut_, 1, cfg_.n_embd, cfg_.rms_eps, stream_);
     const PlanarActQ8* rpq = nullptr;
     if (l.ffn_latent_down.pq8.w != nullptr || l.ffn_latent_down.piq4.w != nullptr) {
       LaunchQuantizePlanarQ8(d_shortcut_, d_shortcut_pq8_, 1, cfg_.n_embd, stream_);
       rpq = &d_shortcut_pq8_;
     }
-    (void)hipEventRecord(ev_moe_start_, stream_);
-    (void)hipStreamWaitEvent(moe_stream_, ev_moe_start_, 0);
-    RunRoutedMoe(l, d_shortcut_, nullptr, rpq, d_moe_out_, 1, moe_stream_, false);
-    (void)hipEventRecord(ev_moe_done_, moe_stream_);
+    uint64_t mtp_seq = 0;
+    if (mtp_step_split) {
+      mtp_seq = SplitMoeEnqueueSend(cfg_.n_layer, l, d_shortcut_, nullptr, rpq, 1, false, stream_);
+      SplitMoeDispatchIgpu(l, 1, mtp_seq, false);
+    } else {
+      (void)hipEventRecord(ev_moe_start_, stream_);
+      (void)hipStreamWaitEvent(moe_stream_, ev_moe_start_, 0);
+      RunRoutedMoe(l, d_shortcut_, nullptr, rpq, d_moe_out_, 1, moe_stream_, false);
+      (void)hipEventRecord(ev_moe_done_, moe_stream_);
+    }
 
     RunMqaDsaBlock(l, d_cur_, nullptr, nullptr, d_buf_a_, 1, pos);
     LaunchAddInplace(d_x_, d_buf_a_, cfg_.n_embd, stream_);
     LaunchRmsNorm(d_x_, static_cast<const float*>(l.ffn_norm.ptr), d_cur_, 1, cfg_.n_embd, cfg_.rms_eps, stream_);
     RunSharedExpert(l, d_cur_, nullptr, nullptr, d_buf_b_, 1);
-    (void)hipStreamWaitEvent(stream_, ev_moe_done_, 0);
+    if (mtp_step_split) {
+      SplitMoeEnqueueFinish(l, d_moe_out_, 1, mtp_seq, false, stream_);
+    } else {
+      (void)hipStreamWaitEvent(stream_, ev_moe_done_, 0);
+    }
     LaunchAddInplace(d_moe_out_, d_buf_b_, cfg_.n_embd, stream_);
     LaunchAddInplace(d_x_, d_moe_out_, cfg_.n_embd, stream_);
     LaunchRmsNorm(d_x_, static_cast<const float*>(l.nextn_shared_head_norm.ptr),
@@ -2333,6 +3583,7 @@ void NemoEngine::ForwardMtpStep(int32_t tok, const float* h_prev_dev, int pos,
 }
 
 DraftPair NemoEngine::ProposeDraftOne(int step, int32_t tok, const float* h_in_dev, int pos, float* h_out_dev) {
+  if (compact_ctx_slot_ != active_slot_) UpdateCompactDraftCtx();
   ForwardMtpBatch(&tok, h_in_dev, 1, pos, h_out_dev, false, nullptr);
   ProfScope ps_mtp(this, ProfPhase::MTP_HEAD);
   const float beta = std::max(0.25f, 0.7f - 0.1f * static_cast<float>(step));
@@ -2371,6 +3622,7 @@ DraftPair NemoEngine::ProposeDraftOne(int step, int32_t tok, const float* h_in_d
 
 std::pair<DraftPair, DraftPair> NemoEngine::ProposeDraftPair(int32_t t0, int32_t t1, const float* h0_dev, int pos,
                                                              float* h_out_2_dev) {
+  if (compact_ctx_slot_ != active_slot_) UpdateCompactDraftCtx();
   // Copy shared h0 into both rows of h_out_2_dev, then run batched m=2 sibling draft with TreeFork::Siblings()!
   (void)hipMemcpyAsync(h_out_2_dev, h0_dev, cfg_.n_embd * sizeof(float), hipMemcpyDeviceToDevice, stream_);
   (void)hipMemcpyAsync(h_out_2_dev + cfg_.n_embd, h0_dev, cfg_.n_embd * sizeof(float), hipMemcpyDeviceToDevice, stream_);
@@ -2409,6 +3661,38 @@ std::pair<DraftPair, DraftPair> NemoEngine::ProposeDraftPair(int32_t t0, int32_t
   (void)hipMemcpyAsync(out, d_draft_pairs_, 2 * sizeof(DraftPair), hipMemcpyDeviceToHost, stream_);
   (void)hipStreamSynchronize(stream_);
   return {out[0], out[1]};
+}
+
+void NemoEngine::ProposeDraftMultiSlot(int step, const int32_t* toks_host, const float* h_in_dev,
+                                       const BatchSlotSlice& mtp_batch, float* h_out_dev,
+                                       DraftPair* out_pairs_host) {
+  const int M = mtp_batch.count;
+  if (M <= 0 || M > kTreeMaxRows) return;
+  ForwardMtpBatch(toks_host, h_in_dev, M, /*pos_start=*/0, h_out_dev, false, nullptr,
+                  TreeFork{}, nullptr, nullptr, &mtp_batch);
+  ProfScope ps_mtp(this, ProfPhase::MTP_HEAD);
+  const float beta = std::max(0.25f, 0.7f - 0.1f * static_cast<float>(step));
+  // Strict tenant isolation: in multi-slot batches score ONLY the shared static compact Latin table
+  // (never merge tenant A's ctx_extra IDs into tenant B's draft head — zero cross-tenant side-channel!).
+  if (M <= 4 && compact_draft_rows_ > 0 && compact_draft_q4_.w != nullptr &&
+      output_draft_q4_.piq4.w != nullptr && d_compact_id_map_ != nullptr) {
+    LaunchQuantizePlanarQ8(h_out_dev, d_x_pq8_, M, static_cast<int>(cfg_.n_embd), stream_);
+    LaunchDraftHeadCompact(compact_draft_q4_, output_draft_q4_.piq4, d_x_pq8_,
+                           nullptr, 0, nullptr, compact_tail_start_, 0,
+                           d_compact_id_map_, d_logits_batch_,
+                           compact_draft_rows_, static_cast<int>(cfg_.n_vocab),
+                           static_cast<int>(cfg_.n_embd), stream_, M);
+    LaunchDraftRankTop2(d_logits_batch_, d_draft_rank_tmp_, d_draft_pairs_, M,
+                        compact_draft_rows_, beta, stream_, d_compact_id_map_);
+  } else {
+    const DevTensor& draft_head = (output_draft_q4_.ptr != nullptr) ? output_draft_q4_ : output_;
+    RunLinear(draft_head, h_out_dev, nullptr, d_logits_batch_, M);
+    LaunchDraftRankTop2(d_logits_batch_, d_draft_rank_tmp_, d_draft_pairs_, M,
+                        static_cast<int>(cfg_.n_vocab), beta, stream_);
+  }
+  (void)hipMemcpyAsync(out_pairs_host, d_draft_pairs_, static_cast<size_t>(M) * sizeof(DraftPair),
+                       hipMemcpyDeviceToHost, stream_);
+  (void)hipStreamSynchronize(stream_);
 }
 
 void NemoEngine::SaveGdpSlot(int /*slot*/) {}
@@ -2490,7 +3774,7 @@ bool NemoEngine::SyncPrompt(const std::vector<int32_t>& ids, double* out_us) {
     }
     slots_[active_slot_].lookup_streak = 0;
   }
-  UpdateCompactDraftCtx();
+  if (active_slot_ == compact_ctx_slot_) compact_ctx_slot_ = -1;
   SaveActiveSlotMeta();
 
   auto t1 = std::chrono::steady_clock::now();
@@ -2560,7 +3844,7 @@ int NemoEngine::AppendTokensChunk(int slot_id, const int32_t* ids, int n_ids,
     slots_[active_slot_].lookup.Append(ids, static_cast<size_t>(n_ids));
     if (compute_logits) slots_[active_slot_].lookup_streak = 0;
   }
-  UpdateCompactDraftCtx();
+  if (active_slot_ == compact_ctx_slot_) compact_ctx_slot_ = -1;
   SaveActiveSlotMeta();
   if (out_us) {
     *out_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
@@ -3082,7 +4366,10 @@ StepStats NemoEngine::DecodeGreedy(int max_tokens, int draft_depth_override) {
         total_drafted_ += static_cast<uint64_t>(take);
         skipped_mtp_draft = true;
       } else if (UseAdaptiveTree()) {
-        const int adapt_depth = std::min({kTreeMaxRows - 1, max_extra, ctx_left - 1});
+        const int cap_d = (split_r9700_ && draft_depth_override > 0) ? draft_depth_override : (kTreeMaxRows - 1);
+        const int adapt_depth = mtp_cap_depth_
+            ? std::min({rem, kTreeMaxRows - 1, max_extra, ctx_left - 1})
+            : std::min({cap_d, kTreeMaxRows - 1, max_extra, ctx_left - 1});
         w = PlanAdaptiveTree(first_tok, propose_one, propose_pair, sl_cur.deciles, lm,
                              sl_cur.lookup_streak, adapt_depth, tree_budget, pos_,
                              allow_pair, plan_meta, skipped_mtp_draft);
@@ -3172,6 +4459,7 @@ StepStats NemoEngine::DecodeGreedy(int max_tokens, int draft_depth_override) {
           break;
         }
       }
+
 
       cached_next_tok = preds[cur];
       has_cached_next = !st.stopped;
@@ -3536,7 +4824,9 @@ double NemoEngine::HeadMargin(const SampleParams& sp) const {
   return std::max(wide, cut - pen - 0.1);
 }
 
-void NemoEngine::RunVerifyHead(int rows, bool screen, double margin, bool any_sampled) {
+void NemoEngine::RunVerifyHead(int rows, bool screen, double margin, bool any_sampled, const double* row_margins) {
+  static_assert(HeadRowMargins::kRows == kTreeMaxRows);
+  for (int r = 0; r < kTreeMaxRows; ++r) head_margins_.m[r] = (row_margins && head_row_cut_ && r < rows) ? row_margins[r] : margin;
   head_ran_pick_ = screen && any_sampled && head_cut_ == 2 &&
                    head_sc_.picks != nullptr && head_picks_host_ != nullptr;
   RunLmHead(d_h_prev_chunk_, has_legacy_q8_1_ ? d_x_q8_ : nullptr, &d_x_pq8_, rows, d_logits_batch_, screen, margin);
@@ -3551,17 +4841,30 @@ bool NemoEngine::FetchHeadPicks(int rows) {
   if (hipMemcpyAsync(head_picks_host_, head_sc_.picks, n, hipMemcpyDeviceToHost, stream_) != hipSuccess) return false;
   if (hipStreamSynchronize(stream_) != hipSuccess) return false;
   std::fill(std::begin(head_row_sorted_), std::end(head_row_sorted_), false);
+  bool any = false;
   for (int r = 0; r < rows; ++r) {
     const uint32_t k = head_picks_host_[2 * r + 1];
-    if (k == 0 || k > static_cast<uint32_t>(HeadScreenScratch::kPickCap)) return false;  // take the full scores
+    head_row_ok_[r] = k > 0 && k <= static_cast<uint32_t>(HeadScreenScratch::kPickCap);  // otherwise the full scores of this row
+    if (!head_row_ok_[r] && !head_row_cut_) return false;
+    any = any || head_row_ok_[r];
   }
-  head_picks_ok_ = true;
-  return true;
+  head_picks_ok_ = any;
+  return any;
+}
+
+// One row whose list did not fit: only this row travels in full.
+float* NemoEngine::HeadRowFull(int row) {
+  const size_t vocab = cfg_.n_vocab;
+  head_row_full_.resize(vocab);
+  (void)hipMemcpyAsync(head_row_full_.data(), d_logits_batch_ + static_cast<size_t>(row) * vocab,
+                       vocab * sizeof(float), hipMemcpyDeviceToHost, stream_);
+  (void)hipStreamSynchronize(stream_);
+  return head_row_full_.data();
 }
 
 const HeadPick* NemoEngine::HeadRowPicks(int row, int& n) {
   n = 0;
-  if (!head_picks_ok_) return nullptr;
+  if (!head_picks_ok_ || !head_row_ok_[row]) return nullptr;
   auto* p = reinterpret_cast<HeadPick*>(head_picks_host_ + HeadScreenScratch::kPickHead) +
             static_cast<size_t>(row) * HeadScreenScratch::kPickCap;
   n = static_cast<int>(head_picks_host_[2 * row + 1]);
@@ -3720,7 +5023,9 @@ StepStats NemoEngine::DecodeCycle(int max_tokens_left, int draft_depth_override,
       total_drafted_ += static_cast<uint64_t>(take);
       skipped_mtp_draft = true;
     } else if (UseAdaptiveTree()) {
-      const int adapt_depth = std::min({kTreeMaxRows - 1, max_extra_cyc, ctx_left - 1});
+      const int adapt_depth = mtp_cap_depth_
+          ? std::min({rem, kTreeMaxRows - 1, max_extra_cyc, ctx_left - 1})
+          : std::min({kTreeMaxRows - 1, max_extra_cyc, ctx_left - 1});
       w = PlanAdaptiveTree(first_tok, propose_one, propose_pair, sl_cur.deciles, lm,
                            sl_cur.lookup_streak, adapt_depth, tree_budget, pos_,
                            allow_pair, plan_meta, skipped_mtp_draft);
@@ -3820,17 +5125,19 @@ StepStats NemoEngine::DecodeCycle(int max_tokens_left, int draft_depth_override,
       }
 
       while (true) {
-        float* lk = picked ? nullptr : host_logits_buf_.data() + static_cast<size_t>(cur) * vocab;
         int n_pick = 0;
         HeadPick* pk = picked ? const_cast<HeadPick*>(HeadRowPicks(cur, n_pick)) : nullptr;
+        const bool listed = pk != nullptr;
+        float* lk = listed ? nullptr
+                  : picked ? HeadRowFull(cur) : host_logits_buf_.data() + static_cast<size_t>(cur) * vocab;
         if (has_pen) {
-          if (picked) ApplyPresenceToPicks(pk, n_pick, sp, tokens_, turn_gen_start_, committed_ids, depth_acc + 1);
+          if (listed) ApplyPresenceToPicks(pk, n_pick, sp, tokens_, turn_gen_start_, committed_ids, depth_acc + 1);
           else ApplyPenaltiesToSlice(lk, vocab, sp, tokens_, turn_gen_start_, committed_ids, depth_acc + 1);
         }
         int32_t draw = 0;
         if (greedy) {
-          draw = picked ? ArgmaxPicks(pk, n_pick) : ArgmaxCpu(lk, vocab);
-        } else if (picked) {
+          draw = listed ? ArgmaxPicks(pk, n_pick) : ArgmaxCpu(lk, vocab);
+        } else if (listed) {
           int32_t am = 0;
           BuildFilteredProbsFromPicks(pk, n_pick, sp, cands, am);
           draw = SampleFromCands(cands, rng_);
@@ -3859,6 +5166,7 @@ StepStats NemoEngine::DecodeCycle(int max_tokens_left, int draft_depth_override,
         if (draw == cfg_.eos_token_id) { st.stopped = true; break; }
       }
     }
+
 
     cached_sampled_tok_ = next_cached;
     has_cached_sampled_ = !st.stopped;
@@ -4127,6 +5435,30 @@ bool NemoEngine::DecodeBatchStep(const std::vector<int32_t>& slot_ids,
   bool all_can_screen = true;
   double min_margin = 0.0;
 
+  // Pre-batch GPU argmax for all greedy penalty-free slots into a single sync instead of B serial syncs!
+  int32_t pre_toks[kTreeMaxRows]{};
+  bool    has_pre_tok[kTreeMaxRows]{};
+  int     n_gpu_argmax = 0;
+  for (int i = 0; i < k_req; ++i) {
+    int sid = slot_ids[i];
+    if (sid < 0 || sid >= static_cast<int>(slots_.size())) continue;
+    auto& sl = slots_[sid];
+    if (!sl.has_logits || max_lefts[i] <= 0 || sl.pos >= static_cast<int>(opts_.max_context)) continue;
+    if (sl.has_cached_sampled) continue;
+    const SampleParams& sp = sps[i];
+    if (sp.temperature <= 1e-5f && !HasPenalties(sp)) {
+      LaunchArgmax(sl.d_logits, d_argmax_vals_, d_argmax_ids_, d_argmax_ + i,
+                   static_cast<int>(cfg_.n_vocab), stream_);
+      has_pre_tok[i] = true;
+      ++n_gpu_argmax;
+    }
+  }
+  if (n_gpu_argmax > 0) {
+    (void)hipMemcpyAsync(pre_toks, d_argmax_, static_cast<size_t>(k_req) * sizeof(int32_t),
+                         hipMemcpyDeviceToHost, stream_);
+    (void)hipStreamSynchronize(stream_);
+  }
+
   for (int i = 0; i < k_req; ++i) {
     int sid = slot_ids[i];
     if (sid < 0 || sid >= static_cast<int>(slots_.size())) {
@@ -4149,7 +5481,7 @@ bool NemoEngine::DecodeBatchStep(const std::vector<int32_t>& slot_ids,
         sl.rng.seed((static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd()));
       }
     }
-    int32_t tok = SampleSlotToken(sl, sp);
+    int32_t tok = has_pre_tok[i] ? pre_toks[i] : SampleSlotToken(sl, sp);
     if (tok == cfg_.eos_token_id) {
       outs[i].token = tok;
       outs[i].stopped = true;
@@ -4188,14 +5520,25 @@ bool NemoEngine::DecodeBatchStep(const std::vector<int32_t>& slot_ids,
 
   if (batch.count > 0) {
     ++total_cycles_;
-    // Keep blk.40 MTP KV synced (keys-only ~0.05 ms/slot) so any slot can seamlessly switch to B=1 PlanTree2!
+    // Keep blk.40 MTP KV synced in 1 batched pass (reads blk.40 weights ONCE across all B slots!)
     if (HasMtp() && opts_.draft_depth > 0) {
+      int32_t mtp_ids[kTreeMaxRows]{};
+      BatchKvArgs mtp_kv{};
       for (int bi = 0; bi < batch.count; ++bi) {
         auto& sl = slots_[batch.slot_ids[bi]];
         if (sl.has_prev_h && sl.pos > 0) {
-          ForwardMtpBatch(&run_toks[bi], sl.d_h_last, 1, sl.pos - 1, nullptr, false, nullptr,
-                          TreeFork{}, sl.d_page_table);
+          int mi = mtp_kv.count++;
+          mtp_ids[mi]           = run_toks[bi];
+          mtp_kv.pos[mi]        = sl.pos - 1;
+          mtp_kv.page_table[mi] = sl.d_page_table;
+          (void)hipMemcpyAsync(d_h_prev_chunk_ + static_cast<size_t>(mi) * cfg_.n_embd,
+                               sl.d_h_last, cfg_.n_embd * sizeof(float),
+                               hipMemcpyDeviceToDevice, stream_);
         }
+      }
+      if (mtp_kv.count > 0) {
+        ForwardMtpBatch(mtp_ids, d_h_prev_chunk_, mtp_kv.count, /*pos_start=*/0,
+                        nullptr, false, nullptr, TreeFork{}, nullptr, &mtp_kv);
       }
     }
 
@@ -4226,6 +5569,589 @@ bool NemoEngine::DecodeBatchStep(const std::vector<int32_t>& slot_ids,
       (void)run_out_idx[bi];
     }
   }
+
+  LoadActiveSlotMeta(active_slot_);
+  if (out_us) {
+    *out_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+  }
+  return true;
+}
+
+bool NemoEngine::DecodeBatchSpecStep(const std::vector<int32_t>& slot_ids,
+                                     const std::vector<int32_t>& max_lefts,
+                                     const std::vector<SampleParams>& sps,
+                                     const std::vector<int32_t>& budget_hints,
+                                     const std::vector<uint8_t>& prio_flags,
+                                     std::vector<BatchSpecOut>& outs,
+                                     double* out_us) {
+  auto t0 = std::chrono::steady_clock::now();
+  const int k_req = static_cast<int>(slot_ids.size());
+  outs.assign(static_cast<size_t>(k_req), BatchSpecOut{});
+  if (k_req <= 0 || k_req > kTreeMaxRows ||
+      static_cast<int>(max_lefts.size()) != k_req ||
+      static_cast<int>(sps.size()) != k_req ||
+      static_cast<int>(budget_hints.size()) != k_req ||
+      static_cast<int>(prio_flags.size()) != k_req) {
+    return false;
+  }
+
+  CanonicalizeGdpBank();
+  SaveActiveSlotMeta();
+  draft_prior_dev_ = nullptr;
+  last_lm_head_used_screen_ = false;
+
+  // Phase 1: Pre-batch GPU argmax for greedy penalty-free slots without cached token (1 single sync!)
+  int32_t pre_toks[kTreeMaxRows]{};
+  bool    has_pre_tok[kTreeMaxRows]{};
+  int     n_gpu_argmax = 0;
+  for (int i = 0; i < k_req; ++i) {
+    int sid = slot_ids[i];
+    if (sid < 0 || sid >= static_cast<int>(slots_.size())) continue;
+    auto& sl = slots_[sid];
+    if (!sl.has_logits || max_lefts[i] <= 0 || sl.pos >= static_cast<int>(opts_.max_context)) continue;
+    const SampleParams& sp = sps[i];
+    if (sl.has_cached_sampled && !sp.reseed) continue;
+    if (sp.temperature <= 1e-5f && !HasPenalties(sp)) {
+      LaunchArgmax(sl.d_logits, d_argmax_vals_, d_argmax_ids_, d_argmax_ + i,
+                   static_cast<int>(cfg_.n_vocab), stream_);
+      has_pre_tok[i] = true;
+      ++n_gpu_argmax;
+    }
+  }
+  if (n_gpu_argmax > 0) {
+    (void)hipMemcpyAsync(pre_toks, d_argmax_, static_cast<size_t>(k_req) * sizeof(int32_t),
+                         hipMemcpyDeviceToHost, stream_);
+    (void)hipStreamSynchronize(stream_);
+  }
+
+  struct ActiveGroup {
+    int req_idx{0};
+    int slot_id{0};
+    int32_t first_tok{0};
+    int max_budget{1};
+    int row_budget{1};
+    bool prio{false};
+    bool greedy{true};
+    bool has_pen{false};
+    bool ran_step0_mtp{false};
+    bool skipped_mtp{false};
+    int32_t step0_tok{-1};
+    float step0_conf{0.0f};
+    int32_t alt_tok{-1};
+    float alt_conf{0.0f};
+    float last_conf{0.0f};
+    LookupMatch lm{};
+    TreeWindow win{};
+  };
+
+  ActiveGroup grp[kTreeMaxRows]{};
+  int G = 0;
+  bool all_can_screen = true;
+  double min_margin = 0.0;
+  const bool can_spec = (HasMtp() && opts_.draft_depth > 0 && opts_.max_batch >= 24);
+
+  for (int i = 0; i < k_req; ++i) {
+    int sid = slot_ids[i];
+    if (sid < 0 || sid >= static_cast<int>(slots_.size())) {
+      outs[i].status = -1;
+      outs[i].stopped = true;
+      continue;
+    }
+    auto& sl = slots_[sid];
+    if (!sl.has_logits || max_lefts[i] <= 0 || sl.pos >= static_cast<int>(opts_.max_context)) {
+      outs[i].stopped = true;
+      continue;
+    }
+    const SampleParams& sp = sps[i];
+    if (sp.reseed) {
+      sl.turn_gen_start = sl.tokens.size();
+      sl.has_cached_sampled = false;
+      if (sp.seed != 0) {
+        sl.rng.seed(sp.seed);
+      } else {
+        std::random_device rd;
+        sl.rng.seed((static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd()));
+      }
+    }
+    int32_t tok = 0;
+    if (sl.has_cached_sampled) {
+      tok = sl.cached_sampled_tok;
+      sl.has_cached_sampled = false;
+    } else if (has_pre_tok[i]) {
+      tok = pre_toks[i];
+    } else {
+      tok = SampleSlotToken(sl, sp);
+    }
+    if (tok == cfg_.eos_token_id) {
+      outs[i].tokens[0] = tok;
+      outs[i].n_tokens = 1;
+      outs[i].stopped = true;
+      continue;
+    }
+    if (sl.pos + 1 > static_cast<int>(opts_.max_context)) {
+      outs[i].tokens[0] = tok;
+      outs[i].n_tokens = 1;
+      outs[i].stopped = true;
+      continue;
+    }
+    if (!EnsureSlotPages(sid, sl.pos + 1)) {
+      sl.cached_sampled_tok = tok;
+      sl.has_cached_sampled = true;
+      outs[i].status = -3;
+      outs[i].stopped = false;
+      continue;
+    }
+    const bool greedy = (sp.temperature <= 1e-5f);
+    const bool has_pen = HasPenalties(sp);
+    if (sp.repeat_penalty != 1.0f || sp.frequency_penalty != 0.0f) all_can_screen = false;
+    double m = HeadMargin(sp);
+    if (m < min_margin) min_margin = m;
+
+    auto& g = grp[G++];
+    g.req_idx   = i;
+    g.slot_id   = sid;
+    g.first_tok = tok;
+    g.prio      = (prio_flags[i] != 0);
+    g.greedy    = greedy;
+    g.has_pen   = has_pen;
+    const int ctx_left = static_cast<int>(opts_.max_context) - sl.pos;
+    int def_cap = mtp_cap_depth_ ? std::min(opts_.draft_depth + 1, kTreeMaxRows - 1) : 5;
+    int cap = (budget_hints[i] > 0) ? std::min(budget_hints[i], kTreeMaxRows - 1) : def_cap;
+    if (!can_spec || !sl.has_prev_h || sl.pos <= 0) cap = 1;
+    g.max_budget = std::max(1, std::min({max_lefts[i], ctx_left, cap}));
+    g.row_budget = 1;
+    g.win.tokens[0] = tok;
+    g.win.count = 1;
+  }
+
+  if (G == 0) {
+    LoadActiveSlotMeta(active_slot_);
+    if (out_us) *out_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    return true;
+  }
+
+  // Phase 2: Priority-aware row budget allocation (sum <= kTreeMaxRows = 8, zero starvation!)
+  //   B=2 equal -> 4+4; B=2 (1 prio) -> 5+3; B=3 equal -> 3+3+2; B=3 (1 prio) -> 4+2+2;
+  //   B=4 equal -> 2+2+2+2; B=4 (1 prio) -> 5+1+1+1!
+  int spare = kTreeMaxRows - G;
+  while (spare > 0) {
+    int best_g = -1;
+    float best_score = -1.0f;
+    for (int gi = 0; gi < G; ++gi) {
+      auto& g = grp[gi];
+      if (g.row_budget >= g.max_budget) continue;
+      auto& sl = slots_[g.slot_id];
+      if (!EnsureSlotPages(g.slot_id, sl.pos + g.row_budget + 1)) continue;
+      const float ema = std::max(0.20f, sl.deciles.Step0Ema());
+      // Marginal expected token value decays with depth; priority slots get 3.5x weight so
+      // 1 interactive + 3 batch allocates 5+1+1+1 and 1 interactive + 1 batch allocates 5+3!
+      const float pw = g.prio ? 3.5f : 1.0f;
+      const float depth_decay = std::pow(ema, static_cast<float>(g.row_budget));
+      const float sc = pw * depth_decay;
+      if (sc > best_score) {
+        best_score = sc;
+        best_g = gi;
+      }
+    }
+    if (best_g < 0) break;
+    grp[best_g].row_budget += 1;
+    --spare;
+  }
+
+  // Ensure KV pages for final row_budget of every group
+  for (int gi = 0; gi < G; ++gi) {
+    auto& g = grp[gi];
+    auto& sl = slots_[g.slot_id];
+    while (g.row_budget > 1 && !EnsureSlotPages(g.slot_id, sl.pos + g.row_budget)) {
+      g.row_budget -= 1;
+    }
+  }
+
+  ++total_cycles_;
+
+  // Phase 3: Batched Multi-Slot Drafting (amortizes blk.40 + compact IQ4 head across all slots!)
+  const size_t E = cfg_.n_embd;
+  float* d_h_slot = d_h_prev_chunk_;                         // [0..7] per-group latest MTP hidden
+  float* d_h_in   = d_h_prev_chunk_ + static_cast<size_t>(kTreeMaxRows) * E;      // [8..15] packed input
+  float* d_h_out  = d_h_prev_chunk_ + static_cast<size_t>(2 * kTreeMaxRows) * E;  // [16..23] packed output
+
+  // Step 3a: Free CPU Prompt-Lookup Pre-Pass (strictly per-slot tenant isolated!)
+  for (int gi = 0; gi < G; ++gi) {
+    auto& g = grp[gi];
+    if (g.row_budget < 2) continue;
+    auto& sl = slots_[g.slot_id];
+    if (UsePromptLookup()) {
+      g.lm = sl.lookup.Query(g.first_tok, g.row_budget - 1, cfg_.eos_token_id);
+      if (g.lm.match_len >= 5 && g.lm.cand_len >= 2 && sl.lookup_streak >= 1) {
+        const int take = std::min(g.lm.cand_len, g.row_budget - 1);
+        for (int k = 0; k < take; ++k) g.win.Append(g.lm.cands[k]);
+        outs[g.req_idx].drafted += take;
+        total_drafted_ += static_cast<uint64_t>(take);
+        g.skipped_mtp = true;
+      }
+    }
+  }
+
+  // Step 3b: Batched MTP Step 0 across all groups needing MTP (max 4 groups with row_budget >= 2!)
+  if (can_spec) {
+    int step0_grps[kTreeMaxRows]{};
+    int32_t step0_toks[kTreeMaxRows]{};
+    BatchSlotSlice mtp_b{};
+    mtp_b.all_single = true;
+    for (int gi = 0; gi < G; ++gi) {
+      auto& g = grp[gi];
+      if (g.row_budget < 2 || g.skipped_mtp) continue;
+      auto& sl = slots_[g.slot_id];
+      if (!sl.has_prev_h || sl.pos <= 0) continue;
+      int m = mtp_b.count++;
+      step0_grps[m] = gi;
+      step0_toks[m] = g.first_tok;
+      mtp_b.slot_ids[m]   = g.slot_id;
+      mtp_b.pos[m]        = sl.pos - 1;
+      mtp_b.page_table[m] = sl.d_page_table;
+      (void)hipMemcpyAsync(d_h_in + static_cast<size_t>(m) * E, sl.d_h_last,
+                           E * sizeof(float), hipMemcpyDeviceToDevice, stream_);
+    }
+    if (mtp_b.count > 0) {
+      mtp_b.total_rows = mtp_b.count;
+      DraftPair dps[kTreeMaxRows]{};
+      ProposeDraftMultiSlot(/*step=*/0, step0_toks, d_h_in, mtp_b, d_h_out, dps);
+      for (int m = 0; m < mtp_b.count; ++m) {
+        auto& g = grp[step0_grps[m]];
+        g.ran_step0_mtp = true;
+        outs[g.req_idx].drafted += 1;
+        total_drafted_ += 1;
+        g.step0_tok  = dps[m].first;
+        g.step0_conf = dps[m].primary;
+        g.last_conf  = dps[m].primary;
+        if (dps[m].first >= 0 && dps[m].primary >= 0.12f) {
+          g.win.Append(dps[m].first);
+          if (dps[m].second >= 0 && dps[m].second != dps[m].first && dps[m].alternate >= 0.15f) {
+            g.alt_tok  = dps[m].second;
+            g.alt_conf = dps[m].alternate;
+          }
+          (void)hipMemcpyAsync(d_h_slot + static_cast<size_t>(step0_grps[m]) * E,
+                               d_h_out + static_cast<size_t>(m) * E,
+                               E * sizeof(float), hipMemcpyDeviceToDevice, stream_);
+        }
+      }
+    }
+
+    // Step 3c: Batched MTP Depth 2..max_step Extension for slots with row_budget >= 3
+    const int max_ext_step = mtp_cap_depth_ ? std::min(opts_.draft_depth, kTreeMaxRows - 2) : 4;
+    for (int step = 1; step < max_ext_step; ++step) {
+      int ext_grps[kTreeMaxRows]{};
+      int32_t ext_toks[kTreeMaxRows]{};
+      BatchSlotSlice ext_b{};
+      ext_b.all_single = true;
+      for (int gi = 0; gi < G; ++gi) {
+        auto& g = grp[gi];
+        if (!g.ran_step0_mtp || g.skipped_mtp) continue;
+        // Reserve 1 slot for optional depth-1 alt sibling if row_budget >= 4 and alt_tok >= 0
+        const int reserve_alt = (step >= 2 && g.alt_tok >= 0 && g.row_budget >= 4) ? 1 : 0;
+        if (g.win.count + reserve_alt >= g.row_budget) continue;
+        if (g.win.count <= step) continue;  // previous step didn't extend
+        if (g.last_conf < 0.22f) continue;
+        auto& sl = slots_[g.slot_id];
+        if (sl.pos - 1 + step >= static_cast<int>(opts_.max_context)) continue;
+        int m = ext_b.count++;
+        ext_grps[m] = gi;
+        ext_toks[m] = g.win.tokens[g.win.count - 1];
+        ext_b.slot_ids[m]   = g.slot_id;
+        ext_b.pos[m]        = sl.pos - 1 + step;
+        ext_b.page_table[m] = sl.d_page_table;
+        (void)hipMemcpyAsync(d_h_in + static_cast<size_t>(m) * E,
+                             d_h_slot + static_cast<size_t>(gi) * E,
+                             E * sizeof(float), hipMemcpyDeviceToDevice, stream_);
+      }
+      if (ext_b.count == 0) break;
+      ext_b.total_rows = ext_b.count;
+      DraftPair dps[kTreeMaxRows]{};
+      ProposeDraftMultiSlot(step, ext_toks, d_h_in, ext_b, d_h_out, dps);
+      for (int m = 0; m < ext_b.count; ++m) {
+        auto& g = grp[ext_grps[m]];
+        outs[g.req_idx].drafted += 1;
+        total_drafted_ += 1;
+        g.last_conf = dps[m].primary;
+        if (dps[m].first >= 0 && dps[m].primary >= 0.12f) {
+          g.win.Append(dps[m].first);
+          (void)hipMemcpyAsync(d_h_slot + static_cast<size_t>(ext_grps[m]) * E,
+                               d_h_out + static_cast<size_t>(m) * E,
+                               E * sizeof(float), hipMemcpyDeviceToDevice, stream_);
+        }
+      }
+    }
+
+    // Add free depth-1 alternate sibling branch where budget remains (0 extra draft cost!)
+    for (int gi = 0; gi < G; ++gi) {
+      auto& g = grp[gi];
+      if (g.ran_step0_mtp && !g.skipped_mtp && g.alt_tok >= 0 && g.win.count < g.row_budget) {
+        g.win.Add(/*parent=*/0, g.alt_tok);
+      }
+      // Opportunistically merge prompt-lookup candidates if spare row budget remains
+      if (!g.skipped_mtp && g.lm.match_len >= 3 && g.lm.cand_len > 0 && g.win.count < g.row_budget) {
+        int lu_add = MergeLookupIntoTree(g.win, g.lm, g.row_budget, slots_[g.slot_id].lookup_streak);
+        outs[g.req_idx].drafted += lu_add;
+        total_drafted_ += static_cast<uint64_t>(lu_add);
+      }
+    }
+
+    // Step 3d: Keys-only blk.40 KV catch-up for groups that did NOT run Step 0 MTP (AR or lookup-only)
+    int32_t kv_ids[kTreeMaxRows]{};
+    BatchKvArgs mtp_kv{};
+    for (int gi = 0; gi < G; ++gi) {
+      auto& g = grp[gi];
+      if (g.ran_step0_mtp) continue;
+      auto& sl = slots_[g.slot_id];
+      if (sl.has_prev_h && sl.pos > 0) {
+        int mi = mtp_kv.count++;
+        kv_ids[mi]           = g.first_tok;
+        mtp_kv.pos[mi]       = sl.pos - 1;
+        mtp_kv.page_table[mi] = sl.d_page_table;
+        (void)hipMemcpyAsync(d_h_in + static_cast<size_t>(mi) * E, sl.d_h_last,
+                             E * sizeof(float), hipMemcpyDeviceToDevice, stream_);
+      }
+    }
+    if (mtp_kv.count > 0) {
+      ForwardMtpBatch(kv_ids, d_h_in, mtp_kv.count, /*pos_start=*/0,
+                      nullptr, false, nullptr, TreeFork{}, nullptr, &mtp_kv);
+    }
+  }
+
+  // Phase 4: Single Joint Trunk Forward + Batched LM Head across ALL total_rows <= 8!
+  BatchSlotSlice batch{};
+  batch.count = G;
+  batch.all_single = true;
+  int32_t run_toks[kTreeMaxRows]{};
+  int cur_row = 0;
+  int cur_mat_off = 0;
+  int cur_conv_off = 0;
+  for (int gi = 0; gi < G; ++gi) {
+    auto& g = grp[gi];
+    auto& sl = slots_[g.slot_id];
+    const int rc = g.win.count;
+    batch.slot_ids[gi]       = g.slot_id;
+    batch.row_offset[gi]     = cur_row;
+    batch.row_count[gi]      = rc;
+    batch.pos[gi]            = sl.pos;
+    batch.fork[gi]           = g.win.fork;
+    batch.gdp_conv_base[gi]  = sl.gdp_conv[0];
+    batch.gdp_state_base[gi] = sl.gdp_state[0];
+    batch.page_table[gi]     = sl.d_page_table;
+    if (rc > 1) {
+      batch.all_single = false;
+      batch.snap_mat_off[gi]  = cur_mat_off;
+      batch.snap_conv_off[gi] = cur_conv_off;
+      cur_mat_off  += rc;
+      cur_conv_off += rc + 2;
+    }
+    for (int r = 0; r < rc; ++r) {
+      run_toks[cur_row + r] = g.win.tokens[r];
+    }
+    cur_row += rc;
+  }
+  batch.total_rows = cur_row;
+
+  ForwardTrunkChunk(run_toks, batch.total_rows, /*pos_start=*/0, /*compute_logits=*/false, 0,
+                    /*save_rb_slots=*/!batch.all_single, false, 0.0, TreeFork{}, &batch);
+  (void)hipMemcpyAsync(d_h_prev_chunk_, d_x_,
+                       static_cast<size_t>(batch.total_rows) * E * sizeof(float),
+                       hipMemcpyDeviceToDevice, stream_);
+  bool any_sampled = false;
+  for (int gi = 0; gi < G; ++gi) any_sampled = any_sampled || !(grp[gi].greedy && !grp[gi].has_pen);
+  double row_margins[kTreeMaxRows]{};
+  for (int gi = 0; gi < G; ++gi) {
+    for (int r = 0; r < batch.row_count[gi]; ++r) row_margins[batch.row_offset[gi] + r] = HeadMargin(sps[grp[gi].req_idx]);
+  }
+  RunVerifyHead(batch.total_rows, all_can_screen, min_margin, any_sampled, row_margins);
+
+  // Phase 5: Exact Per-Slot Tree Verification, KV Compaction, GDP Canonicalization & blk.40 Catch-up
+  const size_t vocab = cfg_.n_vocab;
+  int32_t greedy_preds[kTreeMaxRows]{};
+  int n_greedy_rows = 0;
+  for (int gi = 0; gi < G; ++gi) {
+    if (grp[gi].greedy && !grp[gi].has_pen) {
+      const int off = batch.row_offset[gi];
+      const int rc  = batch.row_count[gi];
+      for (int r = 0; r < rc; ++r) {
+        LaunchArgmax(d_logits_batch_ + static_cast<size_t>(off + r) * vocab,
+                     d_argmax_vals_, d_argmax_ids_, d_argmax_ + (off + r),
+                     static_cast<int>(vocab), stream_);
+        ++n_greedy_rows;
+      }
+    }
+  }
+  if (n_greedy_rows > 0) {
+    (void)hipMemcpyAsync(greedy_preds, d_argmax_, static_cast<size_t>(batch.total_rows) * sizeof(int32_t),
+                         hipMemcpyDeviceToHost, stream_);
+    (void)hipStreamSynchronize(stream_);
+  }
+
+  int32_t catchup_ids[kTreeMaxRows]{};
+  BatchKvArgs catchup_kv{};
+  float* d_catchup_h = d_h_prev_chunk_ + static_cast<size_t>(kTreeMaxRows) * E;
+  std::vector<CandProb> cands;
+  const bool picked = any_sampled && FetchHeadPicks(batch.total_rows);
+
+  for (int gi = 0; gi < G; ++gi) {
+    auto& g = grp[gi];
+    auto& sl = slots_[g.slot_id];
+    auto& o = outs[g.req_idx];
+    const int off = batch.row_offset[gi];
+    const int rc  = batch.row_count[gi];
+    const int max_extra = max_lefts[g.req_idx] - 1;
+    const SampleParams& sp = sps[g.req_idx];
+
+    int cur = 0;
+    int depth_acc = 0;
+    int8_t accepted_rows[kTreeMaxRows]{};
+    int32_t committed_ids[kTreeMaxRows]{};
+    accepted_rows[0] = 0;
+    committed_ids[0] = g.first_tok;
+    int32_t next_cached = 0;
+    bool hit_eos = false;
+
+    if (g.greedy && !g.has_pen) {
+      while (depth_acc < max_extra) {
+        int32_t pred = greedy_preds[off + cur];
+        int child = -1;
+        for (int r = cur + 1; r < rc; ++r) {
+          if (g.win.fork.Parent(r) == cur && g.win.tokens[r] == pred) { child = r; break; }
+        }
+        if (child < 0) break;
+        ++depth_acc;
+        accepted_rows[depth_acc] = static_cast<int8_t>(child);
+        committed_ids[depth_acc] = pred;
+        cur = child;
+        if (pred == cfg_.eos_token_id) { hit_eos = true; break; }
+      }
+      next_cached = greedy_preds[off + cur];
+    } else {
+      if (!picked) {
+        host_logits_buf_.resize(static_cast<size_t>(rc) * vocab);
+        (void)hipMemcpyAsync(host_logits_buf_.data(),
+                             d_logits_batch_ + static_cast<size_t>(off) * vocab,
+                             static_cast<size_t>(rc) * vocab * sizeof(float),
+                             hipMemcpyDeviceToHost, stream_);
+        (void)hipStreamSynchronize(stream_);
+      }
+      while (true) {
+        int n_pick = 0;
+        HeadPick* pk = picked ? const_cast<HeadPick*>(HeadRowPicks(off + cur, n_pick)) : nullptr;
+        const bool listed = pk != nullptr;
+        float* lk = listed ? nullptr
+                  : picked ? HeadRowFull(off + cur) : host_logits_buf_.data() + static_cast<size_t>(cur) * vocab;
+        if (g.has_pen) {
+          if (listed) ApplyPresenceToPicks(pk, n_pick, sp, sl.tokens, sl.turn_gen_start, committed_ids, depth_acc + 1);
+          else ApplyPenaltiesToSlice(lk, vocab, sp, sl.tokens, sl.turn_gen_start, committed_ids, depth_acc + 1);
+        }
+        int32_t draw = 0;
+        if (g.greedy) {
+          draw = listed ? ArgmaxPicks(pk, n_pick) : ArgmaxCpu(lk, vocab);
+        } else if (listed) {
+          int32_t am = 0;
+          BuildFilteredProbsFromPicks(pk, n_pick, sp, cands, am);
+          draw = SampleFromCands(cands, sl.rng);
+        } else {
+          int32_t am = 0;
+          BuildFilteredProbs(lk, vocab, sp, cands, am);
+          draw = SampleFromCands(cands, sl.rng);
+        }
+        int child = -1;
+        if (depth_acc < max_extra) {
+          for (int r = cur + 1; r < rc; ++r) {
+            if (g.win.fork.Parent(r) == cur && g.win.tokens[r] == draw) { child = r; break; }
+          }
+        }
+        if (child < 0) {
+          next_cached = draw;
+          break;
+        }
+        ++depth_acc;
+        accepted_rows[depth_acc] = static_cast<int8_t>(child);
+        committed_ids[depth_acc] = draw;
+        cur = child;
+        if (draw == cfg_.eos_token_id) { hit_eos = true; break; }
+      }
+    }
+
+    const int n_out = depth_acc + 1;
+    o.n_tokens = n_out;
+    for (int d = 0; d < n_out; ++d) o.tokens[d] = committed_ids[d];
+    o.accepted = depth_acc;
+    total_accepted_ += static_cast<uint64_t>(depth_acc);
+    o.stopped = hit_eos || (n_out >= max_lefts[g.req_idx]) ||
+                (sl.pos + n_out >= static_cast<int>(opts_.max_context));
+
+    // Commit winning hidden state & logits to slot
+    (void)hipMemcpyAsync(sl.d_h_last, d_h_prev_chunk_ + static_cast<size_t>(off + cur) * E,
+                         E * sizeof(float), hipMemcpyDeviceToDevice, stream_);
+    (void)hipMemcpyAsync(sl.d_logits, d_logits_batch_ + static_cast<size_t>(off + cur) * vocab,
+                         vocab * sizeof(float), hipMemcpyDeviceToDevice, stream_);
+
+    // Compact any off-spine accepted KV rows so slot KV remains contiguous
+    for (int d = 1; d <= depth_acc; ++d) {
+      int src = static_cast<int>(accepted_rows[d]);
+      if (src != d) {
+        for (uint32_t il = 0; il < cfg_.n_layer; ++il) {
+          if (!layers_[il].is_recr) {
+            int ai = layers_[il].attn_idx;
+            LaunchKvCopyRow(kv_k_[ai], kv_v_[ai], idx_k_[ai], sl.pos + d, sl.pos + src,
+                            cfg_.head_dim, cfg_.indexer_head_dim, stream_, sl.d_page_table);
+          }
+        }
+      }
+    }
+
+    // Canonicalize speculative group's GDP state immediately so every slot stays canonical!
+    if (rc > 1) {
+      const int gdp_cnt = static_cast<int>(gdp_state_.size());
+      GdpBankMap local_map{};
+      local_map.Commit(n_out, cur, g.win.fork);
+      float* snap_mat_g = rb_gdp_all_ + static_cast<size_t>(batch.snap_mat_off[gi]) * gdp_cnt * gdp_layer_elems_;
+      float* snap_conv_g = rb_conv_all_ + static_cast<size_t>(batch.snap_conv_off[gi]) * gdp_cnt * cfg_.GdpChannels();
+      LaunchGdpCanonicalize(sl.gdp_conv[0], sl.gdp_state[0], snap_conv_g, snap_mat_g,
+                            gdp_cnt, gdp_layer_elems_, static_cast<int>(cfg_.GdpChannels()),
+                            local_map, stream_);
+    }
+
+    // Queue blk.40 keys-only KV catch-up for all accepted draft tokens (1 batched pass below!)
+    if (can_spec && depth_acc > 0 && !o.stopped) {
+      for (int d = 1; d <= depth_acc && catchup_kv.count < kTreeMaxRows; ++d) {
+        int ci = catchup_kv.count++;
+        catchup_ids[ci]           = committed_ids[d];
+        catchup_kv.pos[ci]        = sl.pos + (d - 1);
+        catchup_kv.page_table[ci] = sl.d_page_table;
+        int prev_row = off + static_cast<int>(accepted_rows[d - 1]);
+        (void)hipMemcpyAsync(d_catchup_h + static_cast<size_t>(ci) * E,
+                             d_h_prev_chunk_ + static_cast<size_t>(prev_row) * E,
+                             E * sizeof(float), hipMemcpyDeviceToDevice, stream_);
+      }
+    }
+
+    // Update per-slot metadata, lookup index, and acceptance calibrator
+    for (int d = 0; d < n_out; ++d) sl.tokens.push_back(committed_ids[d]);
+    sl.lookup.Append(committed_ids, static_cast<size_t>(n_out));
+    UpdateLookupStreak(sl.lookup_streak, g.lm, committed_ids, depth_acc, g.skipped_mtp);
+    if (g.ran_step0_mtp && g.step0_tok >= 0) {
+      const int32_t target_at_0 = (depth_acc >= 1) ? committed_ids[1] : next_cached;
+      const bool hit0 = (target_at_0 == g.step0_tok);
+      sl.deciles.ObserveStep0(hit0);
+      sl.deciles.ObservePrimary(g.step0_conf, hit0);
+    }
+    sl.pos += n_out;
+    sl.has_logits = true;
+    sl.has_prev_h = true;
+    sl.cached_sampled_tok = next_cached;
+    sl.has_cached_sampled = !o.stopped;
+  }
+
+  // Batched blk.40 KV catch-up for all accepted draft tokens across all slots (1 pass!)
+  if (catchup_kv.count > 0) {
+    ForwardMtpBatch(catchup_ids, d_catchup_h, catchup_kv.count, /*pos_start=*/0,
+                    nullptr, false, nullptr, TreeFork{}, nullptr, &catchup_kv);
+  }
+  (void)hipStreamSynchronize(stream_);
 
   LoadActiveSlotMeta(active_slot_);
   if (out_us) {
@@ -4299,12 +6225,7 @@ bool NemoEngine::LoadSnapshot(int slot_id) {
   if (!EnsureSlotPages(active_slot_, snap.pos)) return false;
   pos_ = snap.pos;
   tokens_ = snap.tokens;
-  turn_gen_start_ = tokens_.size();
   has_logits_ = snap.has_logits;
-  has_prev_h_ = (pos_ > 0);
-  has_cached_sampled_ = false;
-  draft_prior_dev_ = nullptr;
-  last_lm_head_used_screen_ = false;
   gdp_map_.Reset();
   if (!snap.gdp_bytes.empty()) {
     (void)hipMemcpy(gdp_state_[0], snap.gdp_bytes.data(), snap.gdp_bytes.size(), hipMemcpyHostToDevice);
@@ -4339,19 +6260,31 @@ bool NemoEngine::LoadSnapshot(int slot_id) {
   if (has_logits_ && !snap.logits.empty()) {
     (void)hipMemcpy(d_logits_, snap.logits.data(), cfg_.n_vocab * sizeof(float), hipMemcpyHostToDevice);
   }
+  FinishStateRestore();
+  return true;
+}
+
+// Host-side bookkeeping after pos_/tokens_ were set back to an earlier state.
+void NemoEngine::FinishStateRestore() {
+  turn_gen_start_ = tokens_.size();
+  has_prev_h_ = (pos_ > 0);
+  has_cached_sampled_ = false;
+  draft_prior_dev_ = nullptr;
+  last_lm_head_used_screen_ = false;
   if (active_slot_ >= 0 && active_slot_ < static_cast<int>(slots_.size())) {
     slots_[active_slot_].lookup.Rebuild(tokens_);
     slots_[active_slot_].lookup_streak = 0;
     slots_[active_slot_].deciles.Reset();
   }
-  UpdateCompactDraftCtx();
+  if (active_slot_ == compact_ctx_slot_) compact_ctx_slot_ = -1;
   SaveActiveSlotMeta();
-  return true;
 }
 
 void NemoEngine::DropSnapshot(int slot_id) {
   snapshots_.erase(slot_id);
 }
+
+
 
 namespace {
 struct DiskSnapHdr {

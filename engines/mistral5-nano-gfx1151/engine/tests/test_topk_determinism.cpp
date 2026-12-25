@@ -98,6 +98,9 @@ struct GpuBufs {
       CheckHip(hipMalloc(&sc.keep_scores[i], static_cast<size_t>(DsaStreamScratch::kQBlk) * top_k * sizeof(float)), "sc.keep_scores");
       CheckHip(hipMalloc(&sc.keep_ids[i], static_cast<size_t>(DsaStreamScratch::kQBlk) * top_k * sizeof(int32_t)), "sc.keep_ids");
     }
+    CheckHip(hipMalloc(&sc.split_hist, static_cast<size_t>(DsaStreamScratch::kTopKMaxRows) * DsaStreamScratch::kTopKMaxSplit * DsaStreamScratch::kTopKRadixBin * sizeof(uint32_t)), "sc.split_hist");
+    CheckHip(hipMalloc(&sc.split_cnt, static_cast<size_t>(DsaStreamScratch::kTopKMaxRows) * DsaStreamScratch::kTopKMaxSplit * 2 * sizeof(uint32_t)), "sc.split_cnt");
+    CheckHip(hipMalloc(&sc.split_state, static_cast<size_t>(DsaStreamScratch::kTopKMaxRows) * 4 * sizeof(uint32_t)), "sc.split_state");
     CheckHip(hipMalloc(&d_q, static_cast<size_t>(max_q) * 4 * 128 * sizeof(float)), "d_q");
     CheckHip(hipMalloc(&d_k, static_cast<size_t>(max_kv) * 128 * sizeof(uint16_t)), "d_k");
     CheckHip(hipMalloc(&d_w, static_cast<size_t>(max_q) * 4 * sizeof(float)), "d_w");
@@ -113,6 +116,9 @@ struct GpuBufs {
     if (d_w) (void)hipFree(d_w);
     if (d_k) (void)hipFree(d_k);
     if (d_q) (void)hipFree(d_q);
+    if (sc.split_state) (void)hipFree(sc.split_state);
+    if (sc.split_cnt) (void)hipFree(sc.split_cnt);
+    if (sc.split_hist) (void)hipFree(sc.split_hist);
     for (int i = 0; i < 2; ++i) {
       if (sc.keep_ids[i]) (void)hipFree(sc.keep_ids[i]);
       if (sc.keep_scores[i]) (void)hipFree(sc.keep_scores[i]);
@@ -234,6 +240,90 @@ void RunCase(GpuBufs& g, const char* name, int n_tokens, int pos_start, int top_
   std::printf("[PASS] %s (n_tokens=%d n_kv=%d top_k=%d reps=%d)\n", name, n_tokens, n_kv, top_k, reps);
 }
 
+void RunBatchedCase(GpuBufs& g, const char* name, const std::vector<int>& slot_pos,
+                    int top_k, int reps, uint64_t seed, bool tie_heavy, bool pos_bias, bool wide_mag) {
+  const int B = static_cast<int>(slot_pos.size());
+  const int n_heads = 4;
+  const int idx_dim = 128;
+  const float w_scale = 1.0f / std::sqrt(static_cast<float>(n_heads * idx_dim));
+  int max_kv = 0;
+  for (int p : slot_pos) max_kv = std::max(max_kv, p + 1);
+
+  std::vector<float> h_q(static_cast<size_t>(B) * n_heads * idx_dim);
+  std::vector<uint16_t> h_k(static_cast<size_t>(max_kv) * idx_dim);
+  std::vector<float> h_w(static_cast<size_t>(B) * n_heads);
+  const float bias = pos_bias ? 0.35f : 0.0f;
+  for (float& x : h_q) x = SplitMixFloat(seed) + bias;
+  if (tie_heavy) {
+    std::vector<uint16_t> patterns(6 * idx_dim);
+    for (uint16_t& x : patterns) x = FloatToFp16(SplitMixFloat(seed) + bias);
+    for (int ik = 0; ik < max_kv; ++ik) {
+      int p = ik % 6;
+      std::memcpy(&h_k[static_cast<size_t>(ik) * idx_dim], &patterns[static_cast<size_t>(p) * idx_dim],
+                  static_cast<size_t>(idx_dim) * sizeof(uint16_t));
+    }
+  } else {
+    for (int ik = 0; ik < max_kv; ++ik) {
+      float k_scale = wide_mag ? std::exp(SplitMixFloat(seed) * 3.5f) : 1.0f;
+      for (int d = 0; d < idx_dim; ++d) {
+        h_k[static_cast<size_t>(ik) * idx_dim + d] = FloatToFp16((SplitMixFloat(seed) + bias) * k_scale);
+      }
+    }
+  }
+  for (float& x : h_w) x = 0.5f + std::fabs(SplitMixFloat(seed));
+
+  CheckHip(hipMemcpyAsync(g.d_q, h_q.data(), h_q.size() * sizeof(float), hipMemcpyHostToDevice, g.stream), "H2D bq");
+  CheckHip(hipMemcpyAsync(g.d_k, h_k.data(), h_k.size() * sizeof(uint16_t), hipMemcpyHostToDevice, g.stream), "H2D bk");
+  CheckHip(hipMemcpyAsync(g.d_w, h_w.data(), h_w.size() * sizeof(float), hipMemcpyHostToDevice, g.stream), "H2D bw");
+
+  // Compute independent per-slot CPU references via LaunchLightningIndexer (1-row at a time).
+  std::vector<std::vector<int32_t>> cpu_refs(static_cast<size_t>(B));
+  std::vector<float> h_row_scores(static_cast<size_t>(max_kv));
+  for (int b = 0; b < B; ++b) {
+    int n_kv = slot_pos[b] + 1;
+    if (n_kv <= top_k) continue;  // dense slot (untouched by batched sparse Top-K)
+    LaunchLightningIndexer(g.d_q + static_cast<size_t>(b) * n_heads * idx_dim,
+                           g.d_k,
+                           g.d_w + static_cast<size_t>(b) * n_heads,
+                           g.d_ref_scores, 1, slot_pos[b], n_kv, n_heads, idx_dim, w_scale, g.stream);
+    CheckHip(hipMemcpyAsync(h_row_scores.data(), g.d_ref_scores, static_cast<size_t>(n_kv) * sizeof(float),
+                            hipMemcpyDeviceToHost, g.stream), "D2H brow");
+    CheckHip(hipStreamSynchronize(g.stream), "sync brow");
+    cpu_refs[static_cast<size_t>(b)] = CpuRefTopK(h_row_scores.data(), n_kv, top_k);
+  }
+
+  BatchKvArgs bargs{};
+  bargs.count = B;
+  for (int b = 0; b < B; ++b) {
+    bargs.pos[b] = slot_pos[b];
+    bargs.page_table[b] = nullptr;  // linear KV
+  }
+
+  std::vector<int32_t> h_out(static_cast<size_t>(B) * top_k);
+  for (int r = 0; r < reps; ++r) {
+    CheckHip(hipMemsetAsync(g.d_out_topk, 0xFF, h_out.size() * sizeof(int32_t), g.stream), "memset bout");
+    LaunchStreamingDsaTopKBatched(g.d_q, g.d_k, g.d_w, g.sc, g.d_out_topk, bargs, top_k,
+                                  n_heads, idx_dim, w_scale, g.stream);
+    CheckHip(hipMemcpyAsync(h_out.data(), g.d_out_topk, h_out.size() * sizeof(int32_t),
+                            hipMemcpyDeviceToHost, g.stream), "D2H bout");
+    CheckHip(hipStreamSynchronize(g.stream), "sync bout");
+    for (int b = 0; b < B; ++b) {
+      if (slot_pos[b] + 1 <= top_k) continue;
+      const auto& exp = cpu_refs[static_cast<size_t>(b)];
+      for (int k = 0; k < top_k; ++k) {
+        int32_t got = h_out[static_cast<size_t>(b) * top_k + k];
+        if (got != exp[static_cast<size_t>(k)]) {
+          std::fprintf(stderr,
+                       "[FAIL] %s: batched mismatch at rep=%d/%d slot=%d (pos=%d) k=%d (got=%d exp=%d)\n",
+                       name, r, reps, b, slot_pos[b], k, got, exp[static_cast<size_t>(k)]);
+          std::exit(1);
+        }
+      }
+    }
+  }
+  std::printf("[PASS] %s (B=%d max_kv=%d top_k=%d reps=%d)\n", name, B, max_kv, top_k, reps);
+}
+
 }  // namespace
 
 int main() {
@@ -246,7 +336,7 @@ int main() {
 
   constexpr int kTopK = 2048;
   GpuBufs g;
-  g.Alloc(/*max_q=*/256, /*max_kv=*/10248, kTopK);
+  g.Alloc(/*max_q=*/256, /*max_kv=*/65544, kTopK);
 
   TreeFork linear{};
   // 1) Exact j_long_none regime: continuous wide-range positive scores across all 8 waves (n_kv=3125)
@@ -290,6 +380,24 @@ int main() {
   setenv("TOBU_NEMO_DSA_KSTEP", "1728", 1);
   RunCase(g, "TestHighOccupancyMultiSliceRace", 256, 3124, kTopK, 100, 0x89ABCDEF01234567ULL, false, true, true, linear);
   unsetenv("TOBU_NEMO_DSA_KSTEP");
+
+  // 10) Multi-WG 3-pass parallel radix Top-K (1-slot & 4-slot at 32K & 65K ctx, plus heavy ties)
+  RunCase(g, "TestMultiWgLong32K", 1, 32767, kTopK, 25, 0x9ABCDEF012345678ULL, false, true, true, linear);
+  RunCase(g, "TestMultiWgLong65K", 1, 65535, kTopK, 15, 0xABCDEF0123456789ULL, false, true, true, linear);
+  RunCase(g, "TestMultiWgLong4Rows32K", 4, 32764, kTopK, 15, 0xBCDEF0123456789AULL, false, true, true, linear);
+  RunCase(g, "TestMultiWgTieHeavy32K", 4, 32764, kTopK, 15, 0xCDEF0123456789ABULL, true, true, false, linear);
+  RunCase(g, "TestMultiWgZeroThresh32K", 2, 32766, kTopK, 15, 0xDEF0123456789ABCULL, false, false, false, linear);
+
+  // 11) Batched multi-slot LaunchStreamingDsaTopKBatched (mixed dense+sparse, 4x30K, 4x60K, ties)
+  RunBatchedCase(g, "TestBatchedMixed4Slots", {120, 1500, 30000, 60000}, kTopK, 20, 0x1111222233334444ULL, false, true, true);
+  RunBatchedCase(g, "TestBatched4x30K", {30000, 30500, 31000, 31500}, kTopK, 20, 0x2222333344445555ULL, false, true, true);
+  RunBatchedCase(g, "TestBatched4x60K", {58000, 59000, 60000, 61000}, kTopK, 10, 0x3333444455556666ULL, false, true, true);
+  RunBatchedCase(g, "TestBatched4xTieHeavy", {12000, 15000, 20000, 25000}, kTopK, 20, 0x4444555566667777ULL, true, true, false);
+  RunBatchedCase(g, "TestBatched4xShortCached", {2500, 3100, 4000, 5000}, kTopK, 25, 0x5555666677778888ULL, false, true, true);
+
+  // 12) Prefill FP16 WMMA Q-reuse (4x & 8x) + 3-pass 11+11+10-bit uncached k_topk_select_merge_row<false>
+  RunCase(g, "TestPrefillWmmaQReuse4x", 64, 8192, kTopK, 5, 0x6666777788889999ULL, false, true, true, linear);
+  RunCase(g, "TestPrefillWmmaQReuse8xMultiSlice", 256, 20000, kTopK, 3, 0x777788889999AAAAULL, false, true, true, linear);
 
   g.Free();
   std::printf("ALL GPU TOP-K DETERMINISM TESTS PASSED!\n");

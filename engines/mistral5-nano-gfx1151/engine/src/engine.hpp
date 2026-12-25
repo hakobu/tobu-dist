@@ -15,6 +15,7 @@
 #include "gguf.hpp"
 #include "kernels.hpp"
 #include "lookup.hpp"
+#include "split_fence.hpp"
 #include "vision.hpp"
 
 namespace tobu::nemo {
@@ -59,6 +60,12 @@ struct DevLayer {
   DevTensor ffn_latent_down, ffn_latent_up, ffn_routed_norm;
   DevTensor ffn_up_exps, ffn_down_exps;
   DevTensor ffn_up_shexp, ffn_down_shexp;
+
+  // Optional R9700 hot-expert cache (subset of ffn_up_exps / ffn_down_exps mirrored on dev_dense_)
+  PlanarMxfp4 hot_up_exps{};
+  PlanarMxfp4 hot_down_exps{};
+  int16_t*    d_hot_map{nullptr};  // [512] -> cache slot [0..hot_count-1] or -1
+  int         hot_count{0};
 };
 
 struct SlotSnapshot {
@@ -173,6 +180,24 @@ struct BatchStepOut {
   int32_t token{0};
 };
 
+struct BatchSpecOut {
+  int32_t status{0};   // 0 = ok, -1 = invalid slot, -3 = POOL_FULL
+  bool    stopped{false};
+  int32_t n_tokens{0};
+  int32_t tokens[kTreeMaxRows]{};
+  int32_t drafted{0};
+  int32_t accepted{0};
+};
+
+struct SplitVramInfo {
+  uint64_t hot_bytes{0};
+  int      hot_experts_per_layer{0};
+  uint64_t vram_free{0};
+  uint64_t vram_total{0};
+  double   target_gb{0.0};
+  bool     split_enabled{false};
+};
+
 class NemoEngine {
  public:
   NemoEngine() = default;
@@ -201,6 +226,8 @@ class NemoEngine {
   int  NumSlots() const { return opts_.num_slots; }
   int  ActiveSlot() const { return active_slot_; }
   bool SelectSlot(int slot_id);
+  SplitVramInfo GetSplitVramInfo() const;
+  SplitFence& Fence() { return fence_; }
   PoolInfo GetPoolInfo() const;
   int  SlotUsedPages(int slot_id) const;
   // Append a prefill chunk to slot_id (returns 0 ok, -1 err/max_ctx, -3 POOL_FULL)
@@ -211,6 +238,14 @@ class NemoEngine {
                        const std::vector<SampleParams>& sps,
                        std::vector<BatchStepOut>& outs,
                        double* out_us = nullptr);
+  // Joint multi-slot speculative draft + verify across k active slots (sum of rows <= kTreeMaxRows = 8)
+  bool DecodeBatchSpecStep(const std::vector<int32_t>& slot_ids,
+                           const std::vector<int32_t>& max_lefts,
+                           const std::vector<SampleParams>& sps,
+                           const std::vector<int32_t>& budget_hints,
+                           const std::vector<uint8_t>& prio_flags,
+                           std::vector<BatchSpecOut>& outs,
+                           double* out_us = nullptr);
 
   void Reset();
   // Prefill / synchronize prompt tokens (reuses matching prefix automatically!)
@@ -255,17 +290,47 @@ class NemoEngine {
   // Real sampling cutoff in the output head (TOBU_NEMO_HEAD_CUT): 0 = off, 1 = on, 2 = on and only the picked tokens
   // travel to the host (default).
   double HeadMargin(const SampleParams& sp) const;
-  void   RunVerifyHead(int rows, bool screen, double margin, bool any_sampled);
+  void   RunVerifyHead(int rows, bool screen, double margin, bool any_sampled, const double* row_margins = nullptr);
+  float* HeadRowFull(int row);
   bool   FetchHeadPicks(int rows);                    // true: head_picks_host_ holds this step's rows
   const HeadPick* HeadRowPicks(int row, int& n);      // sorted by id; nullptr: use the row's full scores
   void   RestoreFullLogits(const SampleParams& sp);   // host_logits_buf_ was cut by an earlier request: score again
   int       head_cut_{2};
   bool      head_picks_ok_{false}, head_ran_pick_{false};
   uint32_t* head_picks_host_{nullptr};                // pinned copy of head_sc_.picks
-  bool      head_row_sorted_[kTreeMaxRows]{};
+  bool      head_row_sorted_[kTreeMaxRows]{}, head_row_ok_[kTreeMaxRows]{};
+  bool      head_row_cut_{false};                     // TOBU_NEMO_HEAD_ROW_CUT (only with HEAD_CUT=2): every row its own margin, only a row that overflows travels in full
+  HeadRowMargins     head_margins_{};
+  std::vector<float> head_row_full_;
+  float     lb_igpu_exp_us_{14.0f}, lb_dense_sub_us_{0.0f};   // cost model of the split: TOBU_NEMO_SPLIT_LB_IGPU_US / _DENSE_SUB_US
+  // Reading prompts: share of the orders the card computes from its hot experts, 0 = none (TOBU_NEMO_SPLIT_PF_CARD)
+  float     pf_card_share_{0.0f};
+  int       pf_card_slots_{0}, pf_card_rows_{0};       // rows of the buffers; rows used by this block
+  size_t    pf_card_bytes_{0};
+  std::vector<void*> pf_card_allocs_;
+  bool AllocPfCard(size_t batch);
+  void FreePfCard();
+  bool      pf_card_now_{false};
+  MoeGroupedScratch pf_card_sc_{};
+  int16_t*  d_pf_card_of_{nullptr};
+  int32_t*  d_pf_ids_igpu_{nullptr};
+  int32_t*  d_pf_ids_card_{nullptr};
+  float*    d_pf_card_lat_{nullptr};
+  hipEvent_t ev_pf_card_ready_{nullptr};
   void RunRoutedMoe(const DevLayer& l, const float* routed, const BlockQ8_1* routed_q8,
                     const PlanarActQ8* routed_pq8,
                     float* out_moe, int n_tokens, hipStream_t s, bool profile_phases);
+  uint64_t SplitMoeEnqueueSend(uint32_t il, const DevLayer& l, const float* routed, const BlockQ8_1* routed_q8,
+                               const PlanarActQ8* routed_pq8, int n_tokens, bool use_hot, hipStream_t s);
+  void SplitMoeDispatchIgpu(const DevLayer& l, int n_tokens, uint64_t seq, bool use_hot);
+  void SplitMoeEnqueueFinish(const DevLayer& l, float* out_moe, int n_tokens, uint64_t seq, bool use_hot, hipStream_t s);
+  void SplitPrefillEnqueueBegin(uint32_t il, const DevLayer& l, const float* routed,
+                                const BlockQ8_1* routed_q8, const PlanarActQ8* routed_pq8,
+                                int n_tokens);
+  void SplitPrefillFinish(const DevLayer& l, float* out_moe, int n_tokens);
+  bool BuildHotExpertCache(std::string* err);
+  void DumpRouteCounts();
+  void DumpSplitProf();
   void RunSharedExpert(const DevLayer& l, const float* x_ffn, const BlockQ8_1* x_ffn_q8,
                        const PlanarActQ8* x_ffn_pq8,
                        float* out_shexp, int n_tokens);
@@ -276,8 +341,15 @@ class NemoEngine {
                    float* out_moe, int n_tokens);
   struct BatchSlotSlice {
     int count{0};
+    int total_rows{0};
+    bool all_single{true};
     int slot_ids[kTreeMaxRows]{};
+    int row_offset[kTreeMaxRows]{};
+    int row_count[kTreeMaxRows]{};
     int pos[kTreeMaxRows]{};
+    TreeFork fork[kTreeMaxRows]{};
+    int snap_mat_off[kTreeMaxRows]{};
+    int snap_conv_off[kTreeMaxRows]{};
     float* gdp_conv_base[kTreeMaxRows]{};
     float* gdp_state_base[kTreeMaxRows]{};
     const int32_t* page_table[kTreeMaxRows]{};
@@ -307,6 +379,7 @@ class NemoEngine {
   void LoadActiveSlotMeta(int sid);
   bool EnsureSlotPages(int sid, int needed_tokens);
   void FreeSlotPages(int sid);
+  void FinishStateRestore();
   int32_t SampleSlotToken(SlotState& sl, const SampleParams& sp);
 
   void RunMqaDsaBlock(const DevLayer& l, const float* x, const BlockQ8_1* x_q8,
@@ -333,7 +406,9 @@ class NemoEngine {
   void ForwardMtpBatch(const int32_t* next_ids_host, const float* h_prev_dev,
                        int n_tokens, int pos_start,
                        float* h_next_dev, bool compute_draft_tok, int32_t* out_draft_tok_host,
-                       const TreeFork& fork = {}, const int32_t* page_table_override = nullptr);
+                       const TreeFork& fork = {}, const int32_t* page_table_override = nullptr,
+                       const BatchKvArgs* batch_kv = nullptr,
+                       const BatchSlotSlice* batch_slot = nullptr);
   void ForwardMtpStepDev(const int32_t* d_tok_in, const float* h_prev_dev, int pos,
                          float* h_next_dev, int32_t* d_tok_out);
   void ForwardMtpStep(int32_t tok, const float* h_prev_dev, int pos,
@@ -341,6 +416,9 @@ class NemoEngine {
   DraftPair ProposeDraftOne(int step, int32_t tok, const float* h_in_dev, int pos, float* h_out_dev);
   std::pair<DraftPair, DraftPair> ProposeDraftPair(int32_t t0, int32_t t1, const float* h0_dev, int pos,
                                                    float* h_out_2_dev);
+  void ProposeDraftMultiSlot(int step, const int32_t* toks_host, const float* h_in_dev,
+                             const BatchSlotSlice& mtp_batch, float* h_out_dev,
+                             DraftPair* out_pairs_host);
 
   void SaveGdpSlot(int slot);     // 0..3 zero-replay rollback ring
   void RestoreGdpSlot(int slot);
@@ -355,6 +433,79 @@ class NemoEngine {
   hipEvent_t ev_moe_start_{nullptr};
   hipEvent_t ev_moe_done_{nullptr};
 
+  // Dual-GPU split (TOBU_NEMO_SPLIT_R9700=1): R9700 dense/KV/GDP + iGPU routed MXFP4 experts
+  bool split_r9700_{false};
+  bool split_prof_{false};
+  bool split_pf_bf16_{false};
+  bool split_pf_i2r_bf16_{false};
+  bool split_pf_overlap_{false};
+  bool split_dynamic_lb_{true};
+  bool split_exact_reduce_{true};
+  double split_hot_experts_gb_{0.0};
+  std::string split_route_save_path_;
+  std::string split_route_file_path_;
+  int  dev_dense_{0};
+  int  dev_expert_{0};
+  hipStream_t expert_stream_{nullptr};
+  hipStream_t r9700_xfer_stream_{nullptr};
+  hipEvent_t  ev_pf_r2i_ready_{nullptr};
+  hipEvent_t  ev_pf_d2h_done_{nullptr};
+  hipEvent_t  ev_pf_h2d_done_{nullptr};
+  std::vector<void*> expert_allocs_;
+  std::vector<void*> hot_allocs_;
+  hipMemPool_t       hot_pool_{nullptr};
+  size_t weight_bytes_expert_{0};
+  size_t hot_cache_bytes_{0};
+  int    hot_experts_per_layer_{0};
+  void FreeHotExpertCache();
+  SplitMoeSlot* split_slots_host_{nullptr};
+  SplitMoeSlot* split_slots_dense_{nullptr};
+  SplitMoeSlot* split_slots_expert_{nullptr};
+  static constexpr size_t kSplitFlagsCount  = 40;  // 5 cache lines: [0]=dec r2i, [8]=dec i2r, [16]=pf r2i, [24]=pf i2r, [32]=timeout err
+  static constexpr size_t kSplitErrFlagIdx  = 32;
+  uint64_t*     split_flags_host_{nullptr};
+  uint64_t*     split_flags_dense_{nullptr};
+  uint64_t*     split_flags_expert_{nullptr};
+  SplitFence    fence_;
+  SplitProfRec* split_prof_host_{nullptr};
+  SplitProfRec* split_prof_dense_{nullptr};
+  SplitProfRec* split_prof_expert_{nullptr};
+  uint64_t      split_seq_{0};
+  uint32_t      split_prof_count_{0};
+  // Reading prompts: mapped host buffers, the iGPU works in them directly
+  struct SplitPfHostBuf {
+    float*    h_lat_f32{nullptr};
+    uint16_t* h_lat_bf16{nullptr};
+    int32_t*  h_ids{nullptr};
+    float*    h_w{nullptr};
+    float*    d_igpu_lat_f32{nullptr};
+    uint16_t* d_igpu_lat_bf16{nullptr};
+    int32_t*  d_igpu_ids{nullptr};
+    float*    d_igpu_w{nullptr};
+  };
+  SplitPfHostBuf split_pf_buf_{};
+  uint16_t*     d_split_pf_lat_bf16_{nullptr};
+  uint64_t*     d_pf_seq_{nullptr};        // sequence number on the card, copied behind the data to release the flag
+  // Prefill wall-clock telemetry accumulators (when TOBU_NEMO_SPLIT_PROF=1)
+  uint64_t      pf_prof_layers_{0};
+  double        pf_prof_d2h_ms_{0.0};
+  double        pf_prof_igpu_ms_{0.0};
+  // Scratch of the card for its hot experts while writing
+  MoeGroupedScratch r9700_moe_sc_{};
+  float*        d_r9700_moe_h_{nullptr};
+  PlanarActQ8   d_r9700_pq8_{};
+  uint8_t*      d_pair_on_r9700_{nullptr};
+  int32_t*      d_igpu_exp_ids_{nullptr};
+  uint32_t*     d_route_counts_{nullptr};  // [40 * 512] counted uses per layer and expert (TOBU_NEMO_SPLIT_ROUTE_SAVE)
+  float*        d_expert_moe_h_{nullptr};
+  PlanarActQ8   d_expert_pq8_{};
+  float*        d_expert_lat_{nullptr};
+  int32_t*      d_expert_ids_{nullptr};
+  float*        d_expert_w_{nullptr};
+  float*        h_split_pf_lat_{nullptr};
+  int32_t*      h_split_pf_ids_{nullptr};
+  float*        h_split_pf_w_{nullptr};
+
   // GPU weights
   std::vector<void*> owned_allocs_;
   size_t weight_bytes_gpu_{0};
@@ -365,6 +516,7 @@ class NemoEngine {
   int compact_tail_bands_{0};
   int compact_ctx_cap_{4096};
   int compact_ctx_count_{0};
+  int compact_ctx_slot_{-1};
   bool compact_ctx_extra_{true};
   bool compact_use_for_slot_{false};
   std::vector<uint8_t> token_latin_;
@@ -490,6 +642,8 @@ class NemoEngine {
   uint64_t total_cycles_{0};
   uint64_t total_drafted_{0};
   uint64_t total_accepted_{0};
+
+  bool mtp_cap_depth_{false};  // TOBU_NEMO_MTP_CAP_DEPTH: --draft is the upper limit of the draft depth
 
   // Opt-in HIP-event per-phase profiler (TOBU_NEMO_PROFILE=1)
   struct ProfSpan {

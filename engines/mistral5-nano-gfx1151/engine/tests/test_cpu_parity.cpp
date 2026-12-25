@@ -8,6 +8,10 @@
 //   6. Exact rectangular [d=128, v=64] 3-Householder GDP + in-place rollback ring
 //      vs. llama.cpp padded square [128, 128] GDN reference (< 1e-5 max diff!)
 //   7. Exact DSA Lightning Indexer scoring & causal top-k mask
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -15,10 +19,12 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "adaptive_tree.hpp"
 #include "gguf.hpp"
+#include "ipc_out.hpp"
 #include "lookup.hpp"
 #include "quant.hpp"
 
@@ -325,12 +331,46 @@ static void TestAdaptiveTreePlanner() {
   std::printf("[PASS] TestAdaptiveTreePlanner (cost-model, 1-row prune, depth-7 extend, skip-draft)\n");
 }
 
+// The last frame must never end up inside a reply that another thread has begun, and must not block.
+void TestLastFrame() {
+  auto run = [](bool half_written) {
+    int p[2];
+    CHECK(pipe(p) == 0, "pipe");
+    std::fflush(stdout);
+    const pid_t pid = fork();
+    if (pid == 0) {
+      dup2(p[1], STDOUT_FILENO); close(p[0]); close(p[1]);
+      IpcOut out;
+      std::vector<int32_t> big(1 << 20, 5);  // 4 MB: far more than a pipe holds, the writer blocks in the middle
+      std::thread w;
+      if (half_written) { w = std::thread([&] { out.Write(0, big.data(), static_cast<int32_t>(big.size())); }); usleep(200000); }
+      out.Last(-4);
+      out.Last(-4);
+      _exit(0);
+    }
+    close(p[1]);
+    int st = 0;
+    waitpid(pid, &st, 0);  // nothing was read so far: Last() did not block
+    std::vector<int32_t> got(1 << 18);
+    size_t n = 0;
+    for (ssize_t r; (r = read(p[0], reinterpret_cast<char*>(got.data()) + n, got.size() * 4 - n)) > 0;) n += static_cast<size_t>(r);
+    close(p[0]);
+    got.resize(n / 4);
+    return got;
+  };
+  CHECK((run(false) == std::vector<int32_t>{-4, 0}), "one frame, only once");
+  const auto half = run(true);
+  CHECK(half.size() > 2 && half[0] == 0 && std::find(half.begin(), half.end(), -4) == half.end(), "no frame inside another one");
+  std::printf("[PASS] TestLastFrame\n");
+}
+
 int main(int argc, char** argv) {
   TestMxfp4AndQ8();
   TestReluTanhClamp();
   TestRectangularGdpVsPaddedLlamaRef();
   TestPromptLookupAndIsolation();
   TestAdaptiveTreePlanner();
+  TestLastFrame();
   for (int i = 1; i < argc; ++i) {
     TestRealGgufBinding(argv[i]);
   }

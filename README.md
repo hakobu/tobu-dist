@@ -10,7 +10,7 @@ port** for all engines:
 | edition | model | engine | status |
 |---|---|---|---|
 | **`qwen4-35b-a3b`** (default) | Qwen4-35B-A3B (MoE, unsloth `UD-Q4_K_XL` GGUF, Apache-2.0) | `tobu-q4-35b` (DFlash2 `auto` + Dec-7 MTP + SuffixDecoding) | available, **`v0.10.1`** binary (bit-exact decode +0.8 to +4.1 % over `v0.9.3`) |
-| **`mistral5-nano`** | Mistral 5 Nano Preview (NemoChonk-Nano-95B-A7B, MXFP4 GGUF, built-in MTP, Pixtral vision; Mistral 5 Ecosystem Open-Weight License) | `tobu-mistral5-nano` (new standalone C++/HIP engine) | available, **`v0.10.3`** binary (faster with real sampling, 4 parallel slots, SSD prefix cache) |
+| **`mistral5-nano`** | Mistral 5 Nano Preview (NemoChonk-Nano-95B-A7B, MXFP4 GGUF, built-in MTP, Pixtral vision; Mistral 5 Ecosystem Open-Weight License) | `tobu-mistral5-nano` (new standalone C++/HIP engine) | available, **`v0.11.0`** binary (optional second GPU: Radeon AI PRO R9700; 4 parallel slots, SSD prefix cache) |
 
 `qwen38-flash-next` is still buildable from source; `deepseek-v4.1-flash-1214` (two boxes over USB4) is coming soon.
 `./tobu engines` lists them.
@@ -36,6 +36,9 @@ Mistral 5 Nano: this row was measured on `v0.10.0`, greedy, receipt
 [`nano-v0100-box1-120w-receipt.json`](results/2026-12-mistral5-nano/nano-v0100-box1-120w-receipt.json). `v0.10.3` reads as fast and writes faster. With the
 model's standard sampling, one user, `v0.10.2` → `v0.10.3`: code **44.9 → 77.0 tok/s**, German prose **34.5 → 48.6**, tool call **44.4 → 69.0**; four users
 together **40.8 → 97.3**. Full table and conditions: [`docs/RELEASE-NOTES-v0.10.3.md`](docs/RELEASE-NOTES-v0.10.3.md).
+
+**With a Radeon AI PRO R9700 next to it** (`v0.11.0`, preset `r9700`), the same machine reaches: code 76.9 → 138.9 tok/s, German prose 48.6 → 99.6 tok/s, tool call 68.9 → 128.4 tok/s, four users 99.4 → 206.3 tok/s, reading 24K 2,261 → 6,293 tok/s (standard sampling). One machine tested, reading not bit-identical;
+hardware, setup and self-test: [`docs/R9700.md`](docs/R9700.md).
 
 **vs llama.cpp, Mistral 5 Nano (120 W, same box, same GGUF):** llama.cpp `b13450` Vulkan `llama-bench` reaches
 `pp4096` **544.77 tok/s** and `tg128` **34.21 tok/s**; tobu: **2,422 tok/s** prefill at 4K (**4.4×**) and **77.1 tok/s**

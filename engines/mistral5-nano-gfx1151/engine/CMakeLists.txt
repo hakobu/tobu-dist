@@ -18,7 +18,7 @@ add_library(nemo_core STATIC src/gguf.cpp)
 target_include_directories(nemo_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
 add_executable(test_cpu_parity tests/test_cpu_parity.cpp)
-target_link_libraries(test_cpu_parity PRIVATE nemo_core hip::host)
+target_link_libraries(test_cpu_parity PRIVATE nemo_core hip::host Threads::Threads)
 
 add_executable(tobu-mistral5-nano
   src/main.cpp
@@ -44,3 +44,15 @@ target_compile_options(test_topk_determinism PRIVATE
   $<$<COMPILE_LANGUAGE:HIP>:-O3;-mno-wavefrontsize64;-fno-math-errno;-fno-trapping-math;-ffp-contract=fast;-Wno-unused-command-line-argument>
 )
 target_link_libraries(test_topk_determinism PRIVATE hip::host roc::hipblas)
+
+# The same kernels with the same input on both GPUs (needs the card)
+add_executable(test_arch_parity
+  tests/test_arch_parity.cpp
+  src/kernels.hip.cpp
+)
+target_include_directories(test_arch_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_options(test_arch_parity PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3>
+  $<$<COMPILE_LANGUAGE:HIP>:-O3;-mno-wavefrontsize64;-fno-math-errno;-fno-trapping-math;-ffp-contract=fast;-Wno-unused-command-line-argument>
+)
+target_link_libraries(test_arch_parity PRIVATE hip::host roc::hipblas)

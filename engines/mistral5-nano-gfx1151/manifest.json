@@ -28,11 +28,11 @@
     "build": "engines/mistral5-nano-gfx1151/build.sh",
     "release": {
       "repo": "hakobu/tobu-dist",
-      "tag": "v0.10.3",
+      "tag": "v0.11.0",
       "asset": "tobu-mistral5-nano",
-      "sha256": "8fa16bc43408f61d71440c9a350bcd76141d93dd180ce15789f9ed81ea507cd2",
-      "size_bytes": 2924072,
-      "url": "https://github.com/hakobu/tobu-dist/releases/download/v0.10.3/tobu-mistral5-nano"
+      "sha256": "cc35cd3892dbc7397d0db4ababf1af4ef739ba1ea91cae9a8e1b529b512df7ac",
+      "size_bytes": 5495968,
+      "url": "https://github.com/hakobu/tobu-dist/releases/download/v0.11.0/tobu-mistral5-nano"
     }
   },
   "weights": {
@@ -66,7 +66,8 @@
     "default_preset": "default",
     "presets": {
       "default": "presets/default.env",
-      "fast": "presets/fast.env"
+      "fast": "presets/fast.env",
+      "r9700": "presets/r9700.env"
     }
   },
   "api": {

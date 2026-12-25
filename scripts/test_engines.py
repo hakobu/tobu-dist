@@ -38,7 +38,7 @@ V090_FILES = [
 ]
 V090_HF = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad"
 V0101_Q4_BIN = "30fcf77afee87aec0d6e4a79ed9e3d05d2a8d26b9259b9b036a5084b971c43b5"
-V0103_NANO_BIN = "8fa16bc43408f61d71440c9a350bcd76141d93dd180ce15789f9ed81ea507cd2"
+V0110_NANO_BIN = "cc35cd3892dbc7397d0db4ababf1af4ef739ba1ea91cae9a8e1b529b512df7ac"
 V0100_NANO_HF = "https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF/resolve/5b23cecc099385045e5a93341377e3996b42a536"
 V0100_NANO_FILES = [
     "NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf 52fdf74c8b99e85edf99ba063331668c2001119cc6b1c3d505ac723499928115",
@@ -86,7 +86,11 @@ def main() -> int:
     check("mistral5-nano files without vision", nfiles_novis == V0100_NANO_FILES[:1], str(nfiles_novis))
     ngot = bash_eval(["mistral5-nano"], 'echo "$ED_HF_BASE|$ED_BIN_SHA256|$ED_TAG|$ED_BIN|$ED_RUNTIME|$ED_SERVER_SCRIPT"')
     check("mistral5-nano HF base, binary pin, tag, runtime",
-          ngot == f"{V0100_NANO_HF}|{V0103_NANO_BIN}|v0.10.3|tobu-mistral5-nano|edition-server|engines/mistral5-nano-gfx1151/server/nemo_server.py", ngot)
+          ngot == f"{V0100_NANO_HF}|{V0110_NANO_BIN}|v0.11.0|tobu-mistral5-nano|edition-server|engines/mistral5-nano-gfx1151/server/nemo_server.py", ngot)
+    r9700 = dict(E.preset_lines(E.ENGINES / "mistral5-nano-gfx1151" / "presets" / "r9700.env"))
+    default = dict(E.preset_lines(E.ENGINES / "mistral5-nano-gfx1151" / "presets" / "default.env"))
+    check("mistral5-nano: the second GPU is only in the preset r9700",
+          r9700.get("TOBU_NEMO_SPLIT_R9700") == "1" and not any("SPLIT" in k for k in default), str(default))
     q4url = bash_eval(["qwen4-35b-a3b"], 'echo "$ED_BIN_PENDING|$ED_BIN_URL|$ED_BIN_SIZE"')
     check("qwen4 binary is final (no placeholder), v0.10.1 URL + size",
           q4url == "0|https://github.com/hakobu/tobu-dist/releases/download/v0.10.1/tobu-q4-35b|104436848", q4url)
@@ -100,7 +104,7 @@ def main() -> int:
         check("mistral5-nano binary pin is final", pending == "0" and SHA_OK(nano_rel["sha256"]), str(nano_rel))
         nurl = bash_eval(["mistral5-nano"], 'echo "$ED_BIN_URL|$ED_BIN_SIZE"')
         check("mistral5-nano release URL + size",
-              nurl == "https://github.com/hakobu/tobu-dist/releases/download/v0.10.3/tobu-mistral5-nano|2924072", nurl)
+              nurl == "https://github.com/hakobu/tobu-dist/releases/download/v0.11.0/tobu-mistral5-nano|5495968", nurl)
         check("validate --release passes", not E.validate(release=True), str(E.validate(release=True)))
 
     for _, m in E.entries():
